@@ -7,7 +7,7 @@
 | 预计 | 0.5 天 |
 | 对应需求 | NFR-10 |
 | 对应设计 | [§4 仓库结构](../../task-board-design.md#4-仓库结构) |
-| 状态 | [ ] 未开始 |
+| 状态 | [x] 已完成 |
 
 ## 目标
 
@@ -50,15 +50,15 @@ pub async fn serve(config: AppConfig) -> anyhow::Result<()> { /* axum::serve */ 
 
 ## 验收
 
-- [ ] `cargo build` 通过。
-- [ ] `cargo run -p task-board-backend --bin server -- --port 17820` 启动。
-- [ ] `curl http://127.0.0.1:17820/api/health` 返回 `{"status":"ok"}`。
-- [ ] `cargo tree -p task-board-backend --prefix none | grep '^tauri '` 无输出。
+- [x] `cargo build` 通过。
+- [x] `cargo run -p task-board-backend --bin server -- --port 17820` 启动。
+- [x] `curl http://127.0.0.1:17820/api/health` 返回 `{"status":"ok"}`。
+- [x] `cargo tree -p task-board-backend --prefix none | grep '^tauri '` 无输出。
 
 ## 测试
 
-- `router` 的 `/api/health` 使用 `tower::ServiceExt::oneshot` 测试。
-- 独立 server 的启动/关闭做一次冒烟。
+- [x] `router` 的 `/api/health` 使用 `tower::ServiceExt::oneshot` 测试。
+- [x] 独立 server 的启动/关闭做一次冒烟（监听 `17820`，Ctrl-C 后日志确认停止）。
 
 ## 风险
 

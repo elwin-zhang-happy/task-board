@@ -25,3 +25,6 @@ dist-ssr
 
 # Reference clones kept for reading (nested git repo, ~395M)
 refs/
+
+# Cargo workspace build output
+/target/

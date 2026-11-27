@@ -16,7 +16,7 @@
 - `src-tauri/`：Tauri 2 外壳，用 `tauri-plugin-httpd` 托管后端 Router，只负责窗口与 `api_config`
 - 所有业务数据带 `tenant_id`；MVP 只有一个本地租户，结构上预留服务器与多租户拆分
 
-> 当前状态：`crates/backend` 尚未创建，`src-tauri` 仍是模板壳（只注册了 `greet` 与 opener），`src/` 仍是 Vite 示例页。上面的架构是目标，不是现状。
+> 当前状态：M0-01 已完成。`crates/backend` 可独立构建和运行，提供 `/api/health`；`src-tauri` 已接入 backend 依赖。SQLite、Tauri HTTP 宿主和业务 API 仍待后续实施文档落地。
 
 ## 开发
 
@@ -26,7 +26,9 @@ npm run dev            # 浏览器模式 Vite
 npm run build          # vue-tsc 类型检查 + 生产构建
 npm run tauri dev      # Tauri 桌面窗口
 npm run tauri build    # 桌面安装包
-cd src-tauri && cargo test
+cargo build            # 构建 Cargo workspace
+cargo run -p task-board-backend --bin server -- --port 17820
+cargo test
 ```
 
 Vite 固定端口 `1420`（`strictPort`），不要修改。Rust 检查包括 `cargo check`、`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`。

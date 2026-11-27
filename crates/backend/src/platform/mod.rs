@@ -1,0 +1,6 @@
+//! Platform concerns shared by backend modules.
+
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod tenant;
