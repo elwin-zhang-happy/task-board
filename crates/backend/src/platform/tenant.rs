@@ -85,6 +85,8 @@ pub async fn require_tenant(
         return Err(AppError::TenantNotFound);
     }
 
+    tracing::Span::current().record("tenant_id", tracing::field::display(tenant));
+
     request.extensions_mut().insert(tenant);
     Ok(next.run(request).await)
 }

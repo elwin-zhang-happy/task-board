@@ -7,7 +7,13 @@
 pub mod modules;
 pub mod platform;
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -19,7 +25,7 @@ use serde::Serialize;
 use sqlx_sqlite::SqliteTransaction;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::cors::CorsLayer;
 
 use crate::platform::{
     auth::{ApiToken, require_auth},
@@ -28,6 +34,7 @@ use crate::platform::{
         DatabasePool, WriteTransactionFuture, initialize_database, with_write_tx as run_write_tx,
     },
     error::AppError,
+    request_id,
     tenant::{LOCAL_TENANT_ID, TENANT_HEADER, TenantId, require_tenant},
 };
 
@@ -75,8 +82,8 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// Returns an error when the database cannot be opened, backed up,
-    /// migrated, or seeded.
+    /// Returns an error when the database cannot be opened, backed up, or
+    /// migrated.
     pub async fn initialize(config: AppConfig) -> anyhow::Result<Self> {
         let token = ApiToken::generate()
             .map_err(|error| anyhow::anyhow!("failed to generate local API token: {error}"))?;
@@ -87,8 +94,8 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// Returns an error when the database cannot be opened, backed up,
-    /// migrated, or seeded.
+    /// Returns an error when the database cannot be opened, backed up, or
+    /// migrated.
     pub async fn initialize_with_token(config: AppConfig, token: ApiToken) -> anyhow::Result<Self> {
         let pool = initialize_database(config.database_url()).await?;
         Ok(Self::with_token(config, pool, token))
@@ -147,7 +154,7 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(cors_layer())
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(request_id::track_request))
         .with_state(state)
 }
 
@@ -170,21 +177,57 @@ fn cors_layer() -> CorsLayer {
             Method::OPTIONS,
         ])
         .allow_headers(headers)
+        .expose_headers([HeaderName::from_static(request_id::REQUEST_ID_HEADER)])
         .max_age(Duration::from_secs(3600))
 }
 
 /// Runs the backend on the address configured in [`AppConfig`].
 ///
-/// The server serves all requests using the same [`router`] used by the Tauri
-/// desktop host.
+/// Loads an API token from `api-token` next to the configured database, or
+/// creates a new owner-only file with a generated token when it is missing.
+/// This keeps the standalone server usable across restarts without writing the
+/// secret to the logs. Use [`serve_with_token`] when the host already owns a
+/// token.
 ///
 /// # Errors
 ///
-/// Returns an error when the listener cannot bind or the server fails while
+/// Returns an error when the token file cannot be read or created, the database
+/// cannot be initialized, the listener cannot bind, or the server fails while
 /// processing requests.
 pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
+    let token_path = api_token_path(&config);
+    let api_token = ApiToken::load_or_create(&token_path)?;
+    tracing::info!(path = %token_path.display(), "loaded local API token file");
+    serve_with_token(config, api_token).await
+}
+
+fn api_token_path(config: &AppConfig) -> PathBuf {
+    let fallback = PathBuf::from("api-token");
+    let Ok(options) = sqlx_sqlite::SqliteConnectOptions::from_str(config.database_url()) else {
+        return fallback;
+    };
+    let database_path = options.get_filename();
+    if database_path == Path::new(":memory:") {
+        return fallback;
+    }
+    database_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or(fallback, |parent| parent.join("api-token"))
+}
+
+/// Runs the backend with a caller-supplied API token.
+///
+/// This holds the shared bind/serve logic used by [`serve`] and by hosts that
+/// pin a token. The token is never logged by this function.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be initialized, the listener
+/// cannot bind, or the server fails while processing requests.
+pub async fn serve_with_token(config: AppConfig, api_token: ApiToken) -> anyhow::Result<()> {
     let bind_addr = config.bind_addr();
-    let state = AppState::initialize(config).await?;
+    let state = AppState::initialize_with_token(config, api_token).await?;
     let listener = TcpListener::bind(bind_addr).await?;
     let address = listener.local_addr()?;
 
@@ -338,5 +381,85 @@ mod tests {
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
         );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_errors_carry_matching_request_id() {
+        let pool = DatabasePool::connect_lazy("sqlite::memory:")
+            .expect("in-memory test pool should be configured");
+        let response = router(AppState::new(AppConfig::default(), pool))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/does-not-exist")
+                    .body(Body::empty())
+                    .expect("request should be valid"),
+            )
+            .await
+            .expect("request should complete");
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let request_id = response
+            .headers()
+            .get(request_id::REQUEST_ID_HEADER)
+            .expect("error response should carry a request id")
+            .to_str()
+            .expect("request id should be UTF-8")
+            .to_owned();
+
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("error response body should be readable");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&body).expect("error response should contain JSON");
+        assert_eq!(
+            payload["error"]["request_id"],
+            serde_json::Value::String(request_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_exposes_request_id_header() {
+        let pool = DatabasePool::connect_lazy("sqlite::memory:")
+            .expect("in-memory test pool should be configured");
+        let response = router(AppState::new(AppConfig::default(), pool))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "tauri://localhost")
+                    .body(Body::empty())
+                    .expect("request should be valid"),
+            )
+            .await
+            .expect("request should complete");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some(request_id::REQUEST_ID_HEADER)
+        );
+    }
+
+    #[test]
+    fn token_path_sits_next_to_file_database() {
+        let config = AppConfig::new(
+            "sqlite:///var/lib/task-board/task-board.db",
+            std::net::SocketAddr::from(([127, 0, 0, 1], 17820)),
+        );
+        assert_eq!(
+            api_token_path(&config),
+            PathBuf::from("/var/lib/task-board/api-token")
+        );
+    }
+
+    #[test]
+    fn token_path_falls_back_for_in_memory_database() {
+        let config = AppConfig::new(
+            "sqlite::memory:",
+            std::net::SocketAddr::from(([127, 0, 0, 1], 17820)),
+        );
+        assert_eq!(api_token_path(&config), PathBuf::from("api-token"));
     }
 }

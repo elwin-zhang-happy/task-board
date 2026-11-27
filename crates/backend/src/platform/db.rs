@@ -1,6 +1,7 @@
 //! SQLite connection setup, migrations, backups, and write transactions.
 
 use std::{
+    collections::HashSet,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -9,7 +10,11 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use sqlx::{query::query, query_scalar::query_scalar};
+use sqlx::{
+    migrate::{Migrate, Migrator},
+    query::query,
+    query_scalar::query_scalar,
+};
 use sqlx_sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
     SqliteTransaction,
@@ -30,29 +35,19 @@ const BACKUP_RETENTION: usize = 10;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx_macros::migrate!("./migrations");
 
-const SEED_TENANT_SQL: &str = r#"
-INSERT OR IGNORE INTO tenant (id, name, created_at)
-VALUES ('00000000-0000-0000-0000-000000000001', 'Local', '2026-11-27T00:00:00Z')
-"#;
-
-const SEED_STATUSES_SQL: &str = r#"
-INSERT OR IGNORE INTO status_def (key, name, color, category, position) VALUES
-    ('backlog', '待办池', '#94a3b8', 'unstarted', 1),
-    ('todo', '待开始', '#64748b', 'unstarted', 2),
-    ('in_progress', '进行中', '#3b82f6', 'started', 3),
-    ('in_review', '待验收', '#f59e0b', 'started', 4),
-    ('done', '已完成', '#22c55e', 'done', 5),
-    ('blocked', '阻塞', '#ef4444', 'started', 6),
-    ('cancelled', '已取消', '#6b7280', 'closed', 7)
-"#;
-
-/// Opens the configured database, backs it up, applies migrations, and seeds
-/// the local tenant and system statuses.
+/// Opens the configured database and applies any pending migrations.
 ///
-/// A backup is created before every migration run. If migration or seeding
-/// fails, the pool is closed and the backup is restored before the error is
-/// returned.
+/// A backup is created only when an existing database has pending migrations.
+/// If the migration run fails and a backup was created, the pool is closed and
+/// the backup is restored before the error is returned.
 pub async fn initialize_database(database_url: &str) -> anyhow::Result<DatabasePool> {
+    initialize_database_with_migrator(database_url, &MIGRATOR).await
+}
+
+async fn initialize_database_with_migrator(
+    database_url: &str,
+    migrator: &Migrator,
+) -> anyhow::Result<DatabasePool> {
     let options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
@@ -69,6 +64,25 @@ pub async fn initialize_database(database_url: &str) -> anyhow::Result<DatabaseP
             .with_context(|| format!("failed to create database directory {}", parent.display()))?;
     }
 
+    // Must be measured before the connection is opened: create_if_missing(true)
+    // turns a missing file into an existing one. If the stat fails, assume the
+    // database exists so a pending migration is still backed up.
+    let database_existed = if in_memory {
+        false
+    } else {
+        match tokio::fs::try_exists(&database_path).await {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %database_path.display(),
+                    "could not inspect database file; assuming it exists so a pending migration is backed up"
+                );
+                true
+            }
+        }
+    };
+
     let max_connections = if in_memory { 1 } else { MAX_CONNECTIONS };
     let pool = SqlitePoolOptions::new()
         .max_connections(max_connections)
@@ -76,21 +90,28 @@ pub async fn initialize_database(database_url: &str) -> anyhow::Result<DatabaseP
         .await
         .context("failed to open SQLite database")?;
 
-    let backup_path = if in_memory {
-        None
+    let pending = if in_memory {
+        false
     } else {
-        Some(backup_database(&pool, &database_path).await?)
+        match has_pending_migrations(&pool, migrator).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                pool.close().await;
+                return Err(error);
+            }
+        }
     };
 
-    let initialization_result: anyhow::Result<()> = async {
-        MIGRATOR
-            .run(&pool)
-            .await
-            .context("failed to apply database migrations")?;
-        seed_database(&pool).await?;
-        Ok(())
-    }
-    .await;
+    let backup_path = if database_existed && pending {
+        Some(backup_database(&pool, &database_path).await?)
+    } else {
+        None
+    };
+
+    let initialization_result = migrator
+        .run(&pool)
+        .await
+        .context("failed to apply database migrations");
 
     if let Err(error) = initialization_result {
         pool.close().await;
@@ -111,6 +132,21 @@ pub async fn initialize_database(database_url: &str) -> anyhow::Result<DatabaseP
     }
 
     Ok(pool)
+}
+
+async fn has_pending_migrations(pool: &DatabasePool, migrator: &Migrator) -> anyhow::Result<bool> {
+    let mut connection = pool.acquire().await?;
+    let connection = &mut *connection;
+    connection.ensure_migrations_table().await?;
+    let applied: HashSet<i64> = connection
+        .list_applied_migrations()
+        .await?
+        .into_iter()
+        .map(|migration| migration.version)
+        .collect();
+    Ok(migrator
+        .iter()
+        .any(|migration| !applied.contains(&migration.version)))
 }
 
 /// Runs a write operation in an explicit `BEGIN IMMEDIATE` transaction.
@@ -137,19 +173,6 @@ where
             Err(error)
         }
     }
-}
-
-async fn seed_database(pool: &DatabasePool) -> anyhow::Result<()> {
-    with_write_tx(pool, |transaction| {
-        Box::pin(async move {
-            query(SEED_TENANT_SQL).execute(&mut **transaction).await?;
-            query(SEED_STATUSES_SQL).execute(&mut **transaction).await?;
-            Ok(())
-        })
-    })
-    .await?;
-
-    Ok(())
 }
 
 async fn backup_database(pool: &DatabasePool, database_path: &Path) -> anyhow::Result<PathBuf> {
@@ -319,28 +342,36 @@ mod tests {
     }
 
     fn backups(database_path: &Path) -> Vec<PathBuf> {
-        let mut backups = fs::read_dir(
-            database_path
-                .parent()
-                .expect("database should have a parent")
-                .join("backups"),
-        )
-        .expect("backup directory should exist")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("task-board-") && name.ends_with(".db"))
-        })
-        .collect::<Vec<_>>();
+        let backup_dir = database_path
+            .parent()
+            .expect("database should have a parent")
+            .join("backups");
+        let entries = match fs::read_dir(&backup_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                panic!(
+                    "failed to read backup directory {}: {error}",
+                    backup_dir.display()
+                )
+            }
+        };
+        let mut backups = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("task-board-") && name.ends_with(".db"))
+            })
+            .collect::<Vec<_>>();
         backups.sort();
         backups
     }
 
     #[tokio::test]
     async fn initializes_empty_database_with_required_pragmas_and_schema() {
-        let (_temp_dir, _database_path, pool) = create_database().await;
+        let (_temp_dir, database_path, pool) = create_database().await;
 
         let journal_mode = query_scalar::<_, String>("PRAGMA journal_mode")
             .fetch_one(&pool)
@@ -377,11 +408,16 @@ mod tests {
             assert!(tables.iter().any(|name| name == table), "missing {table}");
         }
 
+        assert!(
+            backups(&database_path).is_empty(),
+            "a brand-new database must not be backed up"
+        );
+
         pool.close().await;
     }
 
     #[tokio::test]
-    async fn repeated_startup_is_idempotent_and_preserves_data_and_backups() {
+    async fn repeated_startup_is_idempotent_and_preserves_data_without_backup() {
         let (temp_dir, database_path, pool) = create_database().await;
 
         query(
@@ -419,33 +455,109 @@ mod tests {
             .expect("status seeds should be queryable");
         assert_eq!(status_count, 7);
 
-        let all_backups = backups(&database_path);
-        assert!(all_backups.len() >= 2);
+        assert!(
+            backups(&database_path).is_empty(),
+            "reopening without pending migrations must not create a backup"
+        );
 
-        let latest_backup = all_backups.last().expect("latest backup should exist");
-        verify_database_integrity(latest_backup)
+        reopened.close().await;
+
+        drop(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn backs_up_once_before_pending_migrations() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let migrations_dir = temp_dir.path().join("migrations");
+        fs::create_dir_all(&migrations_dir).expect("migrations directory should be created");
+        fs::write(
+            migrations_dir.join("0001_init.sql"),
+            "CREATE TABLE widget (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+        )
+        .expect("initial migration should be written");
+
+        let database_path = temp_dir.path().join("task-board.db");
+        let database_url = format!("sqlite://{}", database_path.display());
+
+        let initial_migrator = Migrator::new(migrations_dir.clone())
             .await
-            .expect("latest backup should be valid");
+            .expect("initial migrator should build");
+        let pool = initialize_database_with_migrator(&database_url, &initial_migrator)
+            .await
+            .expect("fresh database should initialize");
+        assert!(
+            backups(&database_path).is_empty(),
+            "first launch must not back up a brand-new database"
+        );
+
+        query("INSERT INTO widget (id, name) VALUES (1, 'before migration')")
+            .execute(&pool)
+            .await
+            .expect("marker row should be inserted");
+        pool.close().await;
+
+        fs::write(
+            migrations_dir.join("0002_add.sql"),
+            "ALTER TABLE widget ADD COLUMN note TEXT;",
+        )
+        .expect("pending migration should be written");
+        let updated_migrator = Migrator::new(migrations_dir.clone())
+            .await
+            .expect("updated migrator should build");
+
+        let reopened = initialize_database_with_migrator(&database_url, &updated_migrator)
+            .await
+            .expect("database with pending migration should reopen");
+
+        let columns = query_scalar::<_, String>("SELECT name FROM pragma_table_info('widget')")
+            .fetch_all(&reopened)
+            .await
+            .expect("migrated schema should be readable");
+        assert!(columns.iter().any(|column| column == "note"));
+
+        let all_backups = backups(&database_path);
+        assert_eq!(all_backups.len(), 1, "exactly one backup should exist");
+        let backup = &all_backups[0];
+        verify_database_integrity(backup)
+            .await
+            .expect("backup should pass integrity_check");
 
         let backup_options = SqliteConnectOptions::new()
-            .filename(latest_backup)
-            .read_only(true)
-            .create_if_missing(false);
+            .filename(backup)
+            .create_if_missing(false)
+            .read_only(true);
         let backup_pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(backup_options)
             .await
-            .expect("latest backup should open");
-        let marker_in_backup =
-            query_scalar::<_, i64>("SELECT count(*) FROM tenant WHERE name = 'Marker'")
+            .expect("backup should open");
+        let marker_count =
+            query_scalar::<_, i64>("SELECT count(*) FROM widget WHERE name = 'before migration'")
                 .fetch_one(&backup_pool)
                 .await
-                .expect("latest backup should contain pre-migration data");
-        assert_eq!(marker_in_backup, 1);
+                .expect("backup should contain the pre-migration row");
+        assert_eq!(marker_count, 1);
+        let backup_columns =
+            query_scalar::<_, String>("SELECT name FROM pragma_table_info('widget')")
+                .fetch_all(&backup_pool)
+                .await
+                .expect("backup schema should be readable");
+        assert!(
+            !backup_columns.iter().any(|column| column == "note"),
+            "backup must be taken before the pending migration applies"
+        );
         backup_pool.close().await;
         reopened.close().await;
 
-        drop(temp_dir);
+        let reopened_again = initialize_database_with_migrator(&database_url, &updated_migrator)
+            .await
+            .expect("database without pending migrations should reopen");
+        assert_eq!(
+            backups(&database_path).len(),
+            1,
+            "reopening without pending migrations must not create another backup"
+        );
+        reopened_again.close().await;
     }
 
     #[tokio::test]

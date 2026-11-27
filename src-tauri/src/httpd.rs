@@ -32,7 +32,7 @@ pub fn stop<R: Runtime>(app: &AppHandle<R>) {
     if let Err(error) = app.httpd().stop_service(SERVICE_LABEL)
         && !matches!(error, HttpdError::ServiceNotFound(_))
     {
-        eprintln!("failed to stop local API service: {error}");
+        tracing::error!(%error, "failed to stop local API service");
     }
 }
 

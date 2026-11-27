@@ -24,7 +24,7 @@ src-tauri/src/lib.rs
 src-tauri/src/httpd.rs
 src-tauri/src/api_config.rs
 src-tauri/src/state.rs
-crates/backend/src/platform/{auth,tenant,error}.rs
+crates/backend/src/platform/{auth,tenant,error,request_id}.rs
 src/platform/tauri.ts
 src/App.vue
 ```
@@ -41,7 +41,7 @@ backend = { path = "../crates/backend" }
 
 2. `lib.rs` 按插件文档注册插件（通常是 `.plugin(tauri_plugin_httpd::init())`）。如果只从 Rust 侧调用 `app.httpd()`，通常不需要额外 JS capability；若使用插件 JS API，再补最小 capability。开工前先做 PoC 确认 0.1.0 可用。
 3. 生成 32 字节随机 token；读取本地租户 id。
-4. 构建 `AppState` 与 `Router`（含 Auth、CORS、Tenant 层）。
+4. 构建 `AppState` 与 `Router`（含 Auth、CORS、Tenant 层）。RequestId 中间件读取或生成 `X-Request-Id`，写入响应头与 JSON 错误体，并记录 `request_id`、`tenant_id`、method、path、status、duration；它替代 `TraceLayer`，避免重复请求日志。CORS 通过 `Access-Control-Expose-Headers` 暴露 `x-request-id`。
 5. `httpd.rs`：
 
 ```rust
@@ -78,10 +78,12 @@ pub async fn start(app: &AppHandle, router: Router) -> Result<u16, String> {
 
 ## 验证记录
 
-- `cargo test -p task-board-backend --offline`：22 个测试通过。
+- `cargo test -p task-board-backend --offline`：29 个测试通过，包含租户/鉴权/CORS、request_id 生成与错误体注入、仅在存在待执行迁移时备份等用例。
 - `cargo test -p task-board --offline`：5 个测试通过，新增真实 TCP 集成测试验证 `backend::router` 的健康检查与 CORS；其余覆盖启动等待、`api_config` ready/error IPC、端口回退与停止释放。
 - `cargo clippy --workspace --all-targets --all-features --offline -- -D warnings`：通过。
 - `npm run build`：通过。
+- 桌面端已初始化 tracing subscriber；backend 的备份、请求与错误日志会在 stderr 输出，`RUST_LOG` 可覆盖默认过滤级别。
+- 独立 `server` 支持 `API_TOKEN` / `--token`；未提供时在数据库同目录创建 0600 的 `api-token` 并复用，不把 token 写入日志。
 - macOS 实机：应用数据目录写入 `task-board.db` 和备份；健康检查返回 200；第二实例退出后仅保留一个 API 监听；退出后端口释放。
 
 ## 风险

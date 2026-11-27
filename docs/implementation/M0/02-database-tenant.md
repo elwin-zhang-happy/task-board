@@ -67,8 +67,8 @@ CREATE INDEX issue_due_idx ON issue (tenant_id, due_date)
 ## 步骤
 
 1. `db.rs`：`SqliteConnectOptions` 开启 WAL、FK、`busy_timeout(5s)`；`max_connections(5)`。
-2. 启动时 `sqlx::migrate!("./migrations")`；迁移前用 SQLite Backup API 或 `VACUUM INTO` 生成 `backups/task-board-<timestamp>.db`，并执行 `PRAGMA integrity_check`；不要直接 `cp` 主库文件。
-3. 种子：本地租户 + 7 个 `status_def`（幂等 `INSERT OR IGNORE`）。
+2. 启动时 `sqlx::migrate!("./migrations")`；仅当检测到待执行迁移时，才在迁移前用 `VACUUM INTO` 生成 `backups/task-board-<timestamp>.db` 并执行 `PRAGMA integrity_check`；不要直接 `cp` 主库文件。全新数据库不备份；已有数据库无待执行迁移时也不备份。
+3. 种子：本地租户 + 7 个 `status_def` 由首个迁移 `0001_init.sql` 写入；运行时不再重复播种，且已应用的迁移文件不可修改（sqlx 校验和）。
 4. `TenantId(Uuid)` newtype；中间件解析 `X-Tenant-ID` 并写入 request extensions。
 5. 缺租户 → `400 tenant_required`；不存在 → `404 tenant_not_found`。
 6. 所有 repo 方法签名带 `TenantId`，不允许无租户查询。

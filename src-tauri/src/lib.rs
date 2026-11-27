@@ -12,8 +12,26 @@ use tauri::{AppHandle, Manager, RunEvent};
 
 use crate::state::{ApiConfig, StartupPhase, StartupState};
 
+/// Installs the process-wide tracing subscriber used by the desktop process.
+///
+/// Without this, `tracing` events emitted by the backend are silently dropped.
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(
+            "info,task_board=info,task_board_backend=info,tauri_plugin_httpd=info",
+        )
+    });
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_tracing();
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main_window(app);
@@ -37,11 +55,11 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 match start_api(&app_handle, backend_config).await {
                     Ok(config) => {
-                        eprintln!("Task Board API listening at {}", config.base_url);
+                        tracing::info!(base_url = %config.base_url, "Task Board API listening");
                         let _ = startup_sender.send(StartupPhase::Ready(config));
                     }
                     Err(error) => {
-                        eprintln!("Task Board API startup failed: {error}");
+                        tracing::error!(%error, "Task Board API startup failed");
                         let _ = startup_sender.send(StartupPhase::Failed(error));
                     }
                 }

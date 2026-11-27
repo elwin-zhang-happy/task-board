@@ -1,7 +1,8 @@
 //! Local API bearer-token authentication.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, io::Write, path::Path, sync::Arc};
 
+use anyhow::Context;
 use axum::{
     extract::{Request, State},
     http::header,
@@ -37,6 +38,68 @@ impl ApiToken {
     /// external secret store. Local desktop startup should use [`Self::generate`].
     pub fn from_secret(secret: impl Into<String>) -> Self {
         Self(secret.into().into())
+    }
+
+    /// Loads a token from `path`, creating a new owner-only file with a
+    /// generated token when the file is missing or empty.
+    ///
+    /// The standalone server uses this so the token survives restarts without
+    /// being written to the logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read or written, or when the
+    /// operating system random source is unavailable.
+    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                let secret = contents.trim();
+                if !secret.is_empty() {
+                    return Ok(Self::from_secret(secret));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err::<Self, _>(error)
+                    .with_context(|| format!("failed to read API token file {}", path.display()));
+            }
+        }
+
+        let token = Self::generate()
+            .map_err(|error| anyhow::anyhow!("failed to generate API token: {error}"))?;
+
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create API token directory {}", parent.display())
+            })?;
+        }
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        let mut file = options
+            .open(path)
+            .with_context(|| format!("failed to create API token file {}", path.display()))?;
+        file.write_all(token.expose().as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .with_context(|| format!("failed to write API token file {}", path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to secure API token file {}", path.display()))?;
+        }
+
+        Ok(token)
     }
 
     /// Returns the secret so the desktop host can inject it into the WebView.
@@ -214,5 +277,47 @@ mod tests {
             .expect("request should complete");
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn token_file_is_created_owner_only_and_reused() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let path = temp_dir.path().join("api-token");
+
+        let first = ApiToken::load_or_create(&path).expect("token file should be created");
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .expect("token file should be readable")
+                .trim(),
+            first.expose()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("token file metadata should be readable")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let second = ApiToken::load_or_create(&path).expect("existing token file should load");
+        assert_eq!(second.expose(), first.expose());
+    }
+
+    #[test]
+    fn empty_token_file_is_replaced() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let path = temp_dir.path().join("api-token");
+        std::fs::write(&path, "  \n").expect("empty token file should be written");
+
+        let token = ApiToken::load_or_create(&path).expect("empty token file should be replaced");
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .expect("token file should be readable")
+                .trim(),
+            token.expose()
+        );
     }
 }
