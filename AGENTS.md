@@ -1,0 +1,48 @@
+# Repository Guidelines
+
+## Project Structure & Module Organization
+
+Task Board is a Tauri 2 desktop application with a Vue 3 and TypeScript frontend.
+
+- `src/`: Vue entry point (`main.ts`), root component (`App.vue`), and local assets.
+- `src-tauri/`: Rust shell, Tauri configuration, capabilities, and icons.
+- `public/`, `docs/`, `refs/`: static assets, project documentation, and read-only references.
+- `dist/`: generated frontend bundle; do not edit manually.
+
+The Axum/SQLite backend described in `docs/` is not yet present. As it is added, keep business rules out of Vue. Do not hand-edit `dist/`, `src-tauri/gen/`, or `src-tauri/target/`.
+
+## Build, Test, and Development Commands
+
+Install Node.js, npm, Rust, and the platform-specific Tauri dependencies first.
+
+```sh
+npm ci                 # Install locked dependencies
+npm run dev            # Run the browser-based Vite dev server
+npm run build          # Type-check with vue-tsc, then build for production
+npm run tauri dev      # Run Vite and the Tauri desktop window
+npm run tauri build    # Build distributable desktop bundles
+cd src-tauri && cargo test
+```
+
+Vite uses port `1420` with `strictPort`; do not change it. Rust checks include `cargo check`, `cargo fmt --check`, and `cargo clippy --all-targets --all-features -- -D warnings`.
+
+## Coding Style & Naming Conventions
+
+- Use two-space indentation and the existing double-quote, semicolon TypeScript style.
+- Use `<script setup lang="ts">` SFCs; name components in PascalCase, composables `useXxx`, and functions/variables in camelCase.
+- Use standard Rust formatting and naming: `snake_case` items, `PascalCase` types, four spaces.
+- No JavaScript linter or formatter is configured; preserve local style and rely on `npm run build`, `cargo fmt`, and `clippy`.
+
+## Testing Guidelines
+
+No frontend test framework or coverage target is configured. Prefer Vitest for Vue/TypeScript and colocated Rust `#[cfg(test)]` tests. Name tests by observable behavior, such as `adds_issue_to_matching_column`. Before submitting, run `npm run build`, `cargo test`, and `cargo clippy`; manually smoke-test desktop UI changes.
+
+## Commit & Pull Request Guidelines
+
+This checkout has no Git metadata, so no project-specific history is available. Use focused Conventional Commits such as `feat(board): add task drag-and-drop` or `fix(tauri): restore window startup`.
+
+Pull requests should explain the change, link the relevant issue or requirement, list verification commands, and include screenshots for UI changes. Call out configuration, capability, migration, and security impacts.
+
+## Configuration & Security
+
+Update `src-tauri/tauri.conf.json` and `src-tauri/capabilities/default.json` deliberately; do not broaden permissions without documenting why. Never commit credentials, local data, or build artifacts.
