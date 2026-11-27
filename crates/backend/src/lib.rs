@@ -184,10 +184,10 @@ fn cors_layer() -> CorsLayer {
 /// Runs the backend on the address configured in [`AppConfig`].
 ///
 /// Loads an API token from `api-token` next to the configured database, or
-/// creates a new owner-only file with a generated token when it is missing.
-/// This keeps the standalone server usable across restarts without writing the
-/// secret to the logs. Use [`serve_with_token`] when the host already owns a
-/// token.
+/// creates a new token file (0600 on Unix) with a generated token when it is
+/// missing. This keeps the standalone server usable across restarts without
+/// writing the secret to the logs. Use [`serve_with_token`] when the host
+/// already owns a token.
 ///
 /// # Errors
 ///

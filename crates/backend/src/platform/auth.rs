@@ -40,8 +40,8 @@ impl ApiToken {
         Self(secret.into().into())
     }
 
-    /// Loads a token from `path`, creating a new owner-only file with a
-    /// generated token when the file is missing or empty.
+    /// Loads a token from `path`, creating a new token file when it is missing
+    /// or empty. On Unix the file is kept owner-only (0600).
     ///
     /// The standalone server uses this so the token survives restarts without
     /// being written to the logs.
@@ -55,6 +55,14 @@ impl ApiToken {
             Ok(contents) => {
                 let secret = contents.trim();
                 if !secret.is_empty() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                            .with_context(|| {
+                                format!("failed to secure API token file {}", path.display())
+                            })?;
+                    }
                     return Ok(Self::from_secret(secret));
                 }
             }
@@ -319,5 +327,26 @@ mod tests {
                 .trim(),
             token.expose()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_token_file_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let path = temp_dir.path().join("api-token");
+        std::fs::write(&path, "existing-token\n").expect("token file should be written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("permissive mode should be set");
+
+        let token = ApiToken::load_or_create(&path).expect("existing token should load");
+        assert_eq!(token.expose(), "existing-token");
+
+        let mode = std::fs::metadata(&path)
+            .expect("token file metadata should be readable")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

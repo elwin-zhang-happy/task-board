@@ -16,16 +16,16 @@ use crate::state::{ApiConfig, StartupPhase, StartupState};
 ///
 /// Without this, `tracing` events emitted by the backend are silently dropped.
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(
-            "info,task_board=info,task_board_backend=info,tauri_plugin_httpd=info",
-        )
-    });
-    let _ = tracing_subscriber::fmt()
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,task_board=info"));
+    if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)
         .with_writer(std::io::stderr)
-        .try_init();
+        .try_init()
+    {
+        eprintln!("failed to initialize tracing: {error}");
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
