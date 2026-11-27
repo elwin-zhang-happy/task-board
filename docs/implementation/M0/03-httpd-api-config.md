@@ -78,7 +78,7 @@ pub async fn start(app: &AppHandle, router: Router) -> Result<u16, String> {
 
 ## 验证记录
 
-- `cargo test -p task-board-backend --offline`：29 个测试通过，包含租户/鉴权/CORS、request_id 生成与错误体注入、仅在存在待执行迁移时备份等用例。
+- `cargo test -p task-board-backend --offline`：34 个测试通过，包含租户/鉴权/CORS、request_id 生成与错误体注入、仅在存在待执行迁移时备份、token 文件创建与权限收紧等用例。
 - `cargo test -p task-board --offline`：5 个测试通过，新增真实 TCP 集成测试验证 `backend::router` 的健康检查与 CORS；其余覆盖启动等待、`api_config` ready/error IPC、端口回退与停止释放。
 - `cargo clippy --workspace --all-targets --all-features --offline -- -D warnings`：通过。
 - `npm run build`：通过。
