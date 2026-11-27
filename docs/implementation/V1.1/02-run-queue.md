@@ -63,19 +63,20 @@ CREATE INDEX ix_run_queue ON run(tenant_id, status, created_at);
 ## 实现步骤
 
 1. 触发事务：校验 → 记录 `issue_revision` → 插入 `queued`；**不修改 issue 状态**，只显示排队徽标 → 入队。
-2. `RunService` 内存队列 + `Semaphore`（按 agent 配置）；Runner 取得 permit 后重新读取 issue，记录 `previous_status` 与最新 `issue_revision`，再把 issue 置为 `in_progress`（CAS），run 置为 `running`。
+2. `RunService` 内存队列 + `Semaphore`（按 agent 配置）；Runner 取得 permit 后重新读取 issue，记录 `previous_status`，用状态 CAS（仍为 `previous_status`）把 issue 置为 `in_progress`（递增 revision），再把更新后的 `issue.revision` 写回 `run.issue_revision`，最后把 run 置为 `running`。若 CAS 失败（排队期间用户已改状态），run → `failed`，`error_code=issue_changed`，不启动子进程，只写评论说明。
 3. 状态机：`queued → running → succeeded/failed/cancelled`。
-4. 取消：排队中的 run 直接 `cancelled`，不改 issue；运行中的 run 写 `cancel_requested_at`，通知 Runner，5 秒后强杀；只有 issue 仍为 `in_progress` 且 revision 未变时才恢复 `previous_status`。
+4. 取消：排队中的 run 直接 `cancelled`，不改 issue；运行中的 run 写 `cancel_requested_at`，通知 Runner，5 秒后强杀；只有 issue 仍为 `in_progress` 且未归档时才恢复 `previous_status`。
 5. 超时：默认 1800 秒，等同取消，`error_code=timeout`。
-6. 启动恢复：`running` → `failed(interrupted)`，issue → `blocked`（CAS）；`queued` 重新入队；CAS 失败只写评论说明。
+6. 启动恢复：`running` → `failed(interrupted)`，issue → `blocked`（仅当仍为 `in_progress` 且未归档）；`queued` 重新入队；状态已变化时只写评论说明。
 7. 退出：同启动恢复逻辑。
 
 ## 验收
 
 - [ ] 连续点击运行 3 次只产生 1 个 run，其余 409。
 - [ ] 排队中的 run 不改变 issue 状态；开始执行后才进入 `in_progress`。
+- [ ] 排队期间用户改状态，run 以 `issue_changed` 失败，不启动子进程。
 - [ ] 两个 issue 可并行到并发上限，超出排队。
-- [ ] 取消后 5 秒内状态为 `cancelled`，issue 恢复（revision 未变时）。
+- [ ] 取消后 5 秒内状态为 `cancelled`，issue 恢复（仍为 `in_progress` 且未归档时）。
 - [ ] 运行期间用户改状态后，取消/finalize 不覆盖用户操作。
 - [ ] 强杀应用后重启，run 为 `failed(interrupted)`。
 - [ ] 跨租户无法触发/查看/取消。

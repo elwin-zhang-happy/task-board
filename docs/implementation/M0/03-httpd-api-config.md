@@ -36,7 +36,7 @@ tauri-plugin-single-instance = "2"
 backend = { path = "../crates/backend" }
 ```
 
-2. `lib.rs` 注册插件：`.plugin(tauri_plugin_httpd::init())`。如果只从 Rust 侧调用 `app.httpd()`，通常不需要额外 JS capability；若使用插件 JS API，再补最小 capability。开工前先做 PoC 确认 0.1.0 可用。
+2. `lib.rs` 按插件文档注册插件（通常是 `.plugin(tauri_plugin_httpd::init())`）。如果只从 Rust 侧调用 `app.httpd()`，通常不需要额外 JS capability；若使用插件 JS API，再补最小 capability。开工前先做 PoC 确认 0.1.0 可用。
 3. 生成 32 字节随机 token；读取本地租户 id。
 4. 构建 `AppState` 与 `Router`（含 Auth、CORS、Tenant 层）。
 5. `httpd.rs`：

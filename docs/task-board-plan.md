@@ -24,7 +24,7 @@
 | M0-05 | [Web 客户端骨架](implementation/M0/05-web-client.md) | apiFetch、Query、列表页 |
 | M1-01 | [Move API 与 position](implementation/M1/01-move-api.md) | 跨列移动、排序、重平衡 |
 | M1-02 | [看板 UI 与拖拽](implementation/M1/02-board-ui.md) | 列、卡片、拖拽、乐观更新 |
-| M2-01 | [任务详情侧栏](implementation/M2/01-issue-detail.md) | 字段编辑、自动保存、归档 |
+| M2-01 | [任务详情侧栏](implementation/M2/01-issue-detail.md) | 字段编辑、自动保存、归档、C/Esc |
 | M3-01 | [标签（项目延后）](implementation/M3/01-labels-projects.md) | 标签 CRUD；项目延后到 v0.3 |
 | M3-02 | [筛选与本地视图](implementation/M3/02-filters-views.md) | 查询参数、URL/localStorage 视图 |
 | M4-01 | [子任务与完成度](implementation/M4/01-subtasks.md) | 父子层级、递归查询 |
@@ -46,10 +46,11 @@ M0-01 → M0-02 → M0-03 → M0-04 → M0-05
                                                         ├─→ M3-01 → M3-02 → M5-01
                                                         │                    └─→ M5-02
                                                         ├─→ M4-01
-                                                        └─→ M4-02 → V1.1-01 → V1.1-02 → V1.1-03 → V1.1-04 → V1.1-05
+                                                        ├─→ M4-02
+                                                        └─→ V1.1-01 → V1.1-02 → V1.1-03 → V1.1-04 → V1.1-05
 ```
 
-M3 与 M4 在 M2 之后可并行；M5 依赖 M3-02；V1.1 需要 M2 与 M4-02（评论表）。若先做 V1.1，必须先把 M4-02 的评论表迁移提前。
+M3 与 M4 在 M2 之后可并行；M5 依赖 M3-02；V1.1 排在 v0.3 之后，整体需要 M2 与 M4-02（评论表）。V1.1-01~03 可在 M4-02 前做，V1.1-04 起需要评论表；若提前 V1.1，必须先把 M4-02 的评论表迁移提前。
 
 发布映射：M0–M2 内部使用；M3 → v0.1；M5 → v0.2；M4（子任务/评论）+ 项目（另起文档）→ v0.3；V1.1 在 v0.3 后或按需提前。M4/M5 的编号不代表发布顺序。
 

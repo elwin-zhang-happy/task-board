@@ -44,7 +44,7 @@ POST /api/issues/batch
 3. 批量接口：
    - 校验所有 id 属于当前租户；
    - 单事务内逐项 `SAVEPOINT` / `ROLLBACK TO`；成功项保留，失败项记录 code；
-   - `status` 变更复用 move 服务，插入目标列首，递增 `revision`；
+   - `status` 变更复用 move 的内部排序函数，不另开事务；目标列首用 `before_id=null`、`after_id=目标列第一项`（空列两者为 null），整个批量仍在单事务 + savepoint 内；
    - 不承诺“整批全成功”，也不静默跳过；返回逐项 outcome。
 4. 前端多选：Shift 范围选择；工具栏显示“已选 N 项”。
 5. 批量编辑后更新缓存并提示跳过原因。

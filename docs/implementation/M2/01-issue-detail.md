@@ -15,7 +15,8 @@
 - 编辑标题、描述、优先级、截止日期、标签；状态通过下拉调用 move。
 - 自动保存（500ms 防抖），失败回滚。
 - 归档确认；编号展示。
-- `Esc` 关闭；关闭前 flush 未提交修改。
+- `C` 打开新建，`Esc` 关闭；输入框聚焦时快捷键不生效。
+- 关闭前 flush 未提交修改。
 
 ## 涉及文件
 
@@ -29,7 +30,7 @@ src/api/issues.ts         # patch / archive
 
 1. `openIssueId` 存 Pinia；点击卡片设置，`Esc`/遮罩清除。
 2. `IssuePanel` 初始化本地 draft，字段变更立即反映在 UI。
-3. 500ms 防抖调 `PATCH /api/issues/{id}`，只传变更的非 `status` 字段。
+3. 500ms 防抖调 `PATCH /api/issues/{id}`，只传变更的非 `status` 字段，并带 `expected_revision`；409 时刷新后重试。
 4. 状态下拉调用 `POST /api/issues/{id}/move`，不能走 PATCH；成功后用返回的 issue + sibling_updates 覆盖缓存。
 5. 保存成功：更新 Query 缓存中的 issue 与列表项。
 6. 保存失败：回滚 draft 到上次已保存值；422 保留输入并显示字段错误。

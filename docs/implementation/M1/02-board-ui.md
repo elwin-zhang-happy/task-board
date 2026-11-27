@@ -31,6 +31,7 @@ src/features/issue/IssuePanel.vue   # 只接入打开动作，内容在 M2
 3. `IssueCard`：两行标题省略、优先级文本+颜色、逾期日期红色。
 4. 拖拽使用 `vue-draggable-plus`：
    - `onEnd` 计算目标状态与前后邻居；
+   - 带上当前 `revision` 或 `expected_status`；
    - 乐观更新缓存；
    - 调 `move`；
    - 失败回滚 + 提示 + 刷新该列。

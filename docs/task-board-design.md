@@ -332,8 +332,8 @@ RETURNING next_number - 1;
 1. 创建任务 + 分配租户内编号。
 2. 移动任务 + 可能的整列重排；`status` 只能通过这条路径修改。
 3. 编辑任务字段（不含 `status`），递增 `revision`。
-4. 归档任务。
-5. V1.1：创建 run + 状态变更 + 评论；回写前校验 `issue.revision`。
+4. 归档任务，递增 `revision`。
+5. V1.1：创建 run + 状态变更 + 评论；回写前校验 issue 仍为 `in_progress` 且 `archived_at IS NULL`。
 
 `PATCH /api/issues/{id}` 不接收 `status`；如果收到必须返回 422。详情面板的状态下拉内部调用 move，而不是 PATCH。
 
@@ -546,6 +546,7 @@ export const getApiConfig = () => invoke<ApiConfig>("api_config");
 | `priority` | `urgent/high/medium/low/none` |
 | `due_date` | `YYYY-MM-DD` 的真实日期或 null；格式与真实日期都要校验 |
 | `before_id` / `after_id` | 同租户、同目标状态；二者不能相同；不能指向被移动任务自身 |
+| `expected_revision` | 可选；用于 PATCH/move 的乐观并发校验，不匹配返回 409 |
 | `label.name` / `label.color` | 名称 1–40 字符；颜色 `#RRGGBB` |
 | 请求体 | 上限 1 MiB；PATCH 字段缺失表示不修改，显式 `null` 表示清空可空字段 |
 
@@ -665,7 +666,8 @@ ALTER TABLE issue ADD COLUMN assignee_id   TEXT;
 ```
 
 - `previous_status` 在 run 真正开始时写入，排队阶段可为空；多次运行互不覆盖。
-- `issue_revision` 是触发时 issue 的 `revision`；finalize 用它做 CAS，用户改过状态或归档时跳过回写。
+- `issue_revision` 在触发时先写当前值，run 进入 `running` 后更新为置 `in_progress` 后的 revision，作为审计快照；finalize 的可写性判定用 `issue.status='in_progress'` 且 `archived_at IS NULL`，避免用户改标题等非状态字段时误判冲突。
+- `run.prompt` 会包含任务描述，按敏感数据保存：限制文件/数据库权限、设置保留期限，必要时加密或只存摘要。
 - 唯一活跃 run 索引包含 `tenant_id`。
 - `run_event` 主键包含租户，回放查询天然隔离。
 - 评论表由 M4-02 唯一拥有；V1.1 不重复建表，只写 agent/system 评论。
@@ -697,13 +699,15 @@ POST /api/issues/{id}/run { agent_id }
 
 Runner 取得 permit
   ├─ 重新读取 issue
-  ├─ previous_status = issue.status；issue_revision = issue.revision
-  ├─ issue → in_progress（CAS）
+  ├─ previous_status = issue.status
+  ├─ issue → in_progress（CAS，递增 revision）
+  ├─ run.issue_revision = 更新后的 issue.revision
   └─ run → running
 ```
 
 - 排队中的 run 不改变任务状态；真正开始执行时才进入 `in_progress`。
-- 取消排队中的 run 不需要恢复状态；取消运行中的 run 只在 issue 仍为 `in_progress` 且 revision 未变时恢复 `previous_status`。
+- 若排队期间用户已改状态，Runner 的 CAS 失败：run → `failed`，`error_code=issue_changed`，不启动子进程，只写评论说明。
+- 取消排队中的 run 不需要恢复状态；取消运行中的 run 只在 issue 仍为 `in_progress` 且未归档时恢复 `previous_status`。
 - 队列 FIFO；`run` 表是持久化真相。
 - 每个 agent 一个 `Semaphore`（默认 1，上限 4）。
 - 同一 issue 一个活跃 run；同一 `session_id` 不可并发。
@@ -771,8 +775,8 @@ issue: 原状态 ─(runner started)─▶ in_progress
 - 评论与状态变更同事务，评论带 `tenant_id`。
 - 成功：摘要 + 分支 + 改动持久化位置（commit 或 patch）+ 变更文件。
 - 失败：error_code + stderr 尾部。
-- 回写前校验 `run.issue_revision == issue.revision`；不一致时跳过状态回写并追加一条评论说明，不能覆盖用户在运行期间的操作。
-- 取消时只在 issue 仍为 `in_progress` 且 revision 未变时恢复 `previous_status`。
+- 回写前校验 issue 仍为 `in_progress` 且 `archived_at IS NULL`；否则跳过状态回写并追加一条评论说明，不能覆盖用户在运行期间的操作。
+- 取消时只在 issue 仍为 `in_progress` 且未归档时恢复 `previous_status`。
 
 ### 8.9 worktree 隔离与清理
 
@@ -793,10 +797,10 @@ git -C "$REPO" worktree add \
 ### 8.10 取消、超时与恢复
 
 - 取消排队中的 run：直接 `cancelled`，不修改 issue 状态。
-- 取消运行中的 run：写 `cancel_requested_at` → 进程组 `SIGTERM` → 5s 后 `SIGKILL` → `wait()`；只有 issue 仍为 `in_progress` 且 revision 未变时才恢复 `previous_status`。
+- 取消运行中的 run：写 `cancel_requested_at` → 进程组 `SIGTERM` → 5s 后 `SIGKILL` → `wait()`；只有 issue 仍为 `in_progress` 且未归档时才恢复 `previous_status`。
 - 超时等同取消，`error_code = timeout`。
-- 退出/崩溃：`running` → `failed(interrupted)`，issue → `blocked`（CAS）；`queued` 下次继续。
-- 启动扫描残留 `running`；CAS 失败时只写评论说明，不覆盖用户操作。
+- 退出/崩溃：`running` → `failed(interrupted)`，issue → `blocked`（仅当仍为 `in_progress` 且未归档）；`queued` 下次继续。
+- 启动扫描残留 `running`；状态已变化时只写评论说明，不覆盖用户操作。
 
 ### 8.11 安全
 
@@ -836,7 +840,7 @@ git -C "$REPO" worktree add \
 
 ### 8.14 失败分类
 
-`cli_not_found` / `not_authenticated` / `spawn_failed` / `worktree_failed` / `parse_error` / `resume_rejected` / `context_exhausted` / `timeout` / `cancelled` / `interrupted` / `exit_nonzero`。
+`cli_not_found` / `not_authenticated` / `spawn_failed` / `worktree_failed` / `parse_error` / `resume_rejected` / `context_exhausted` / `timeout` / `cancelled` / `interrupted` / `issue_changed` / `exit_nonzero`。
 
 `failed(interrupted)` 是简写：数据库里是 `status='failed'`、`error_code='interrupted'`。
 
@@ -955,9 +959,9 @@ INSERT INTO status_def (key, name, color, category, position) VALUES
 - 外键与级联删除保留：SQLite 单写者、迁移简单。
 - `position` 在 `(tenant_id, status)` 内比较。
 - `due_date` 的 GLOB 只做格式兜底；`2026-99-99` 这类值由 service 按真实日期拒绝。
-- `revision` 每次成功写入递增；运行回写和并发更新用它做 CAS。
+- `revision` 每次成功写入递增；并发 PATCH/move 用它做 CAS。
 - 关联表使用 `(tenant_id, issue_id)` / `(tenant_id, label_id)` 复合外键，避免跨租户关联。
-- 保存视图不建服务端表，存 localStorage；后续表（`project`、`issue_comment`、`issue_activity`、`parent_id`）由对应实施文档定义，其中 `issue_comment` 的唯一 owner 是 M4-02。
+- 保存视图不建服务端表，存 localStorage；后续表（`project`、`issue_comment`、`issue_activity`、`parent_id`）由对应实施文档定义。`issue_comment` 的唯一 owner 是 M4-02；`project` 尚无文档，v0.3 落地时新增。
 
 ## 10. 关键流程（MVP）
 
@@ -1049,7 +1053,7 @@ Tauri setup
 3. **CORS 白名单**：Tauri 与开发地址。
 4. **CSP**：生产环境至少 `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-src 'none'; connect-src 'self' http://127.0.0.1:*`；开发环境单独配置 `devCsp` 允许 Vite HMR。不能保留 `csp: null`。
 5. **SQL 参数化**：禁止拼接。
-6. **日志脱敏**：不记录 token、完整描述；记录 tenant id。
+6. **日志脱敏**：不记录 token、完整描述；`run.prompt` 会保存任务描述，按敏感数据保护（权限 0600、保留期限，必要时加密）；记录 tenant id。
 7. **租户隔离**：
    - 本地模式信任 `X-Tenant-ID`（仅一个租户，风险可控）；
    - 服务器模式必须从认证声明取租户，头只用于一致性校验；
@@ -1115,7 +1119,7 @@ E2E 不启动 Tauri，直接连独立后端；这也验证“可拆分”。
 |---|---|---|
 | `tauri-plugin-httpd` 0.1.0 | 维护/文档风险 | 锁定版本；必要时 vendor 200 行核心代码 |
 | 端口冲突 | 启动失败 | 17820–17839 重试；仍失败则提示 |
-| Tauri CORS/CSP | 前端无法访问 | M0 三平台验证；`connect-src` 白名单 |
+| Tauri CORS/CSP | 前端无法访问 | M0 三平台验证；完整 CSP + `connect-src` 白名单 |
 | 租户串数据 | 严重 | `TenantId` newtype + repo 签名 + 跨租户测试 |
 | 服务器模式误信租户头 | 越权 | 租户只从认证声明取；头仅校验 |
 | SQLite 写锁 | 拖拽卡顿 | 写锁串行 + 短事务 |
@@ -1123,7 +1127,7 @@ E2E 不启动 Tauri，直接连独立后端；这也验证“可拆分”。
 | 拖拽库兼容 | 进度 | `vue-draggable-plus`，备用手写 |
 | 乐观更新不一致 | 错位 | 返回完整 issue + sibling_updates；冲突刷新 |
 | PATCH 改状态绕过 move | 排序错乱 | PATCH 禁止 `status`；详情下拉调用 move |
-| 运行回写覆盖用户操作 | 状态被回滚 | `issue.revision` + CAS；运行期间编辑/归档规则 |
+| 运行回写覆盖用户操作 | 状态被回滚 | 状态 CAS（`status` + `archived_at`）；`revision` 用于 PATCH/move 并发 |
 | 把 worktree 当沙箱 | 安全误判 | 明确“受信任的本机执行”；清理前 commit 或保存 patch |
 | WAL 下 cp 备份不完整 | 数据丢失 | Backup API / `VACUUM INTO` + 完整性校验 + 恢复演练 |
 | 迁移失败 | 无法启动 | 迁移前一致性备份；失败按备份恢复 |

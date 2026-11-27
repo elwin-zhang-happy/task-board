@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 所属阶段 | V1.1 |
-| 依赖 | V1.1-03 |
+| 依赖 | V1.1-03 + M4-02（评论表） |
 | 预计 | 2–3 天 |
 | 对应需求 | FR-AG-03、FR-AG-04 |
 | 对应设计 | [§8.7](../../task-board-design.md#87-事件流与回放)、[§8.8](../../task-board-design.md#88-状态机与自动评论) |
@@ -63,10 +63,10 @@ data: {"issue":{...}}
 3. 广播：tokio broadcast → SSE；连接先发 `snapshot`。
 4. 断线：前端重连后拉 `snapshot`，再按 `after_seq` 补齐活跃 run。
 5. 结束事务：
-   - 校验 `run.issue_revision == issue.revision`；不一致时跳过状态回写，只追加评论说明。
+   - 校验 issue 仍为 `in_progress` 且 `archived_at IS NULL`；否则跳过状态回写，只追加评论说明。
    - 成功：issue → `in_review`；评论（摘要 + 分支 + 改动持久化位置：commit 或 patch + 变更文件）。
    - 失败：issue → `blocked`；评论（error_code + 脱敏后的 stderr 尾部）。
-   - 取消：issue → `previous_status`（仅 revision 未变且仍为 `in_progress`）。
+   - 取消：issue → `previous_status`（仅仍为 `in_progress` 且未归档）。
 6. 原始 stdout/stderr 存 `tenants/<tenant>/runs/<run_id>/`，权限 `0600`，按保留期限清理并脱敏。
 
 ## 验收

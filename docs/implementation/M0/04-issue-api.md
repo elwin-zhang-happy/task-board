@@ -35,11 +35,12 @@
    - `list(tenant, filters)`：`WHERE tenant_id = ?` + `archived_at IS NULL`。
    - `get(tenant, id)`：跨租户返回 `None`。
    - `insert(tenant, ...)`：事务内分配编号。
-   - `update(tenant, id, patch)`、`archive(tenant, id)`。
+   - `update(tenant, id, patch)`、`archive(tenant, id)`：成功时递增 `revision`。
 3. `service.rs`：
    - 标题 trim 后 1–200；描述 ≤ 20,000；`due_date` 校验真实日期；请求体上限 1 MiB。
    - status 必须在 `status_def`；priority 枚举校验。
    - `PATCH` 只处理非 `status` 字段；收到 `status` 返回 422，状态变更留给 M1-01 的 move。
+   - `PATCH` 可带 `expected_revision`；不匹配返回 409。
    - 编号：`UPDATE issue_number_counter SET next_number = next_number + 1 WHERE tenant_id = ? RETURNING next_number - 1`。
 4. `api.rs` 注册路由；错误映射 422/404/409。
 
