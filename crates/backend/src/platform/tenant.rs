@@ -16,6 +16,8 @@ use crate::{
     platform::{db::DatabasePool, error::AppError},
 };
 
+const HEALTH_PATH: &str = "/api/health";
+
 /// Header used by the local desktop mode to identify the active tenant.
 pub const TENANT_HEADER: &str = "x-tenant-id";
 
@@ -64,6 +66,10 @@ pub async fn require_tenant(
     mut request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
+    if request.uri().path() == HEALTH_PATH {
+        return Ok(next.run(request).await);
+    }
+
     let tenant_header = request
         .headers()
         .get(TENANT_HEADER)

@@ -11,6 +11,10 @@ use thiserror::Error;
 /// Errors that can cross the HTTP boundary.
 #[derive(Debug, Error)]
 pub enum AppError {
+    /// The request did not include a valid bearer token.
+    #[error("bearer token is missing or invalid")]
+    Unauthorized,
+
     /// The request did not include the tenant header.
     #[error("X-Tenant-ID header is required")]
     TenantRequired,
@@ -39,6 +43,11 @@ pub enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Bearer token is missing or invalid",
+            ),
             Self::TenantRequired => (
                 StatusCode::BAD_REQUEST,
                 "tenant_required",

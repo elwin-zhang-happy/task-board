@@ -1,14 +1,80 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
+mod api_config;
+mod httpd;
+mod state;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use backend::{
+    AppState,
+    platform::{auth::ApiToken, config::AppConfig, tenant::LOCAL_TENANT_ID},
+};
+use tauri::{AppHandle, Manager, RunEvent};
+
+use crate::state::{ApiConfig, StartupPhase, StartupState};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }))
+        .plugin(tauri_plugin_httpd::init())
+        .invoke_handler(tauri::generate_handler![api_config::api_config])
+        .setup(|app| {
+            let app_data_dir = app.path().app_data_dir()?;
+            let database_url = format!(
+                "sqlite://{}?mode=rwc",
+                app_data_dir.join("task-board.db").display()
+            );
+            let backend_config = AppConfig::new(
+                database_url,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), httpd::START_PORT),
+            );
+            let (startup_state, startup_sender) = StartupState::new();
+            app.manage(startup_state);
+
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match start_api(&app_handle, backend_config).await {
+                    Ok(config) => {
+                        eprintln!("Task Board API listening at {}", config.base_url);
+                        let _ = startup_sender.send(StartupPhase::Ready(config));
+                    }
+                    Err(error) => {
+                        eprintln!("Task Board API startup failed: {error}");
+                        let _ = startup_sender.send(StartupPhase::Failed(error));
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Task Board");
+
+    app.run(|app, event| {
+        if matches!(event, RunEvent::ExitRequested { .. }) {
+            httpd::stop(app);
+        }
+    });
+}
+
+async fn start_api(app: &AppHandle, config: AppConfig) -> Result<ApiConfig, String> {
+    let token =
+        ApiToken::generate().map_err(|error| format!("failed to generate API token: {error}"))?;
+    let backend_state = AppState::initialize_with_token(config, token)
+        .await
+        .map_err(|error| format!("failed to initialize backend: {error}"))?;
+    let token = backend_state.api_token().expose().to_owned();
+    let port = httpd::start(app, backend::router(backend_state)).await?;
+
+    Ok(ApiConfig::new(port, token, LOCAL_TENANT_ID.to_string()))
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }

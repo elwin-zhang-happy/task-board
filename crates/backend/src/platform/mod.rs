@@ -1,5 +1,6 @@
 //! Platform concerns shared by backend modules.
 
+pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;

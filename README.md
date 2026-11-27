@@ -1,6 +1,6 @@
 # Task Board
 
-本地优先的任务看板。当前仓库仍是 Tauri 2 + Vue 3 的模板壳；后端、看板 UI 与 HTTP 边界按 `docs/` 中的计划逐步落地。
+本地优先的任务看板。当前仓库基于 Tauri 2 + Vue 3，后端与 HTTP 边界按 `docs/` 中的计划逐步落地。
 
 ## 文档
 
@@ -16,7 +16,7 @@
 - `src-tauri/`：Tauri 2 外壳，用 `tauri-plugin-httpd` 托管后端 Router，只负责窗口与 `api_config`
 - 所有业务数据带 `tenant_id`；MVP 只有一个本地租户，结构上预留服务器与多租户拆分
 
-> 当前状态：M0-01 已完成。`crates/backend` 可独立构建和运行，提供 `/api/health`；`src-tauri` 已接入 backend 依赖。SQLite、Tauri HTTP 宿主和业务 API 仍待后续实施文档落地。
+> 当前状态：M0-01、M0-02 已完成；M0-03 已实现并通过 macOS 冒烟，Windows/Linux 验证待补。`crates/backend` 提供 SQLite 租户基础设施与 `/api/health`，Tauri 外壳通过 `tauri-plugin-httpd` 托管 API，并以前端 `fetch` 验证连接。M0-04 业务 API 与 M0-05 看板 UI 尚未开始。
 
 ## 开发
 

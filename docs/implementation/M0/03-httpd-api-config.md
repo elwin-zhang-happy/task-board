@@ -7,7 +7,7 @@
 | 预计 | 1 天 |
 | 对应需求 | NFR-03、NFR-10 |
 | 对应设计 | [§2.1](../../task-board-design.md#21-运行形态)、[§2.2](../../task-board-design.md#22-采用-tauri-plugin-httpd) |
-| 状态 | [ ] 未开始 |
+| 状态 | [ ] 验证中（实现完成；macOS 已通过，Windows/Linux 冒烟待验证） |
 
 ## 目标
 
@@ -24,6 +24,9 @@ src-tauri/src/lib.rs
 src-tauri/src/httpd.rs
 src-tauri/src/api_config.rs
 src-tauri/src/state.rs
+crates/backend/src/platform/{auth,tenant,error}.rs
+src/platform/tauri.ts
+src/App.vue
 ```
 
 ## 步骤
@@ -52,29 +55,38 @@ pub async fn start(app: &AppHandle, router: Router) -> Result<u16, String> {
 }
 ```
 
-6. `setup` 中用 `tauri::async_runtime::block_on(start(...))`，把配置写入 managed state。
+6. `setup` 中启动异步后端初始化与 `start(...)`；`api_config` 等待启动结果后再返回配置，避免在 `block_on` 中执行数据库迁移。
 7. `api_config` command 只返回配置，不承载业务。
 8. `RunEvent::ExitRequested` 调 `httpd().stop_service("api")`。
 9. CORS 白名单：`tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`、`http://localhost:1420`。
-10. CSP：按设计 §12.4 配置完整策略；生产环境不能保留 `csp: null`，并移除不需要的 `opener:default` 权限。
+10. CSP：按设计 §12.4 配置完整策略；生产环境不能保留 `csp: null`，并移除不需要的 `opener:default` 权限。Windows 窗口显式设置 `useHttpsScheme: false`，保持 `http://tauri.localhost` Origin，避免 HTTPS WebView 访问回环 HTTP API 时被混合内容策略阻断；CORS 仍保留 `https://tauri.localhost` 以兼容未来切换。
 
 ## 验收
 
-- [ ] 应用启动后 `GET /api/health` 可用。
-- [ ] `invoke("api_config")` 返回正确的 base URL、token、tenant id。
-- [ ] 17820 被占用时自动使用 17821，前端仍能连接。
-- [ ] 退出应用后端口释放。
-- [ ] 第二个实例只聚焦已有窗口。
+- [x] 应用启动后 `GET /api/health` 可用。
+- [x] `invoke("api_config")` 返回正确的 base URL、token、tenant id。
+- [x] 17820 被占用时自动使用 17821，前端仍能连接。
+- [x] 退出应用后端口释放。
+- [x] 第二个实例只聚焦已有窗口。
 
 ## 测试
 
-- 三平台（macOS/Windows/Linux）各做一次启动 + `api_config` + health 冒烟。
-- Windows 检查 `https://tauri.localhost` 到 `http://127.0.0.1` 的混合内容与 CORS。
-- 插件版本锁定后，`cargo update` 不会升级到不兼容版本。
+- [x] macOS 启动 + `api_config` IPC 测试 + 真实 health 冒烟。
+- [ ] Windows/Linux 启动 + `api_config` + health 冒烟。
+- [ ] Windows 检查 `http://tauri.localhost` 到 `http://127.0.0.1` 的 CORS，并确认未启用 `useHttpsScheme` 导致混合内容阻断。
+- [x] 插件版本锁定后，`cargo update` 不会升级到不兼容版本。
+
+## 验证记录
+
+- `cargo test -p task-board-backend --offline`：22 个测试通过。
+- `cargo test -p task-board --offline`：5 个测试通过，新增真实 TCP 集成测试验证 `backend::router` 的健康检查与 CORS；其余覆盖启动等待、`api_config` ready/error IPC、端口回退与停止释放。
+- `cargo clippy --workspace --all-targets --all-features --offline -- -D warnings`：通过。
+- `npm run build`：通过。
+- macOS 实机：应用数据目录写入 `task-board.db` 和备份；健康检查返回 200；第二实例退出后仅保留一个 API 监听；退出后端口释放。
 
 ## 风险
 
 - `tauri-plugin-httpd` 是 0.1.0；若卡住，把插件约 200 行核心逻辑 vendor 进 `src-tauri`。
 - 插件不代理请求；前端直接 fetch，不需要 JS 权限。
-- `block_on` 只用于毫秒级的 `listen`，不要在其中做迁移等长任务。
+- 数据库初始化、迁移和 `listen` 在 Tauri async runtime 中执行；`api_config` 等待 ready/failed 状态，避免阻塞主线程。
 - 先做插件注册与 `listen` 的 PoC，再排 M0 其余工作，避免到最后才发现 0.1.0 不可用。

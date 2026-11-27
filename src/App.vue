@@ -1,160 +1,206 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { onMounted, ref } from "vue";
 
-const greetMsg = ref("");
-const name = ref("");
+import { getApiConfig, type ApiConfig } from "./platform/tauri";
 
-async function greet() {
-  // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-  greetMsg.value = await invoke("greet", { name: name.value });
+const config = ref<ApiConfig | null>(null);
+const health = ref("检测中");
+const error = ref("");
+const loading = ref(true);
+
+async function refresh() {
+  loading.value = true;
+  error.value = "";
+
+  try {
+    config.value = await getApiConfig();
+    const response = await fetch(`${config.value.base_url}/api/health`, {
+      headers: {
+        Authorization: `Bearer ${config.value.token}`,
+        "X-Tenant-ID": config.value.tenant_id,
+        "X-Request-Id": crypto.randomUUID(),
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`健康检查失败（HTTP ${response.status}）`);
+    }
+
+    const payload = (await response.json()) as { status?: string };
+    health.value = payload.status === "ok" ? "API 正常" : "API 响应异常";
+  } catch (cause) {
+    health.value = "不可用";
+    error.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    loading.value = false;
+  }
 }
+
+onMounted(refresh);
 </script>
 
 <template>
-  <main class="container">
-    <h1>Welcome to Tauri + Vue</h1>
+  <main class="shell">
+    <section class="card">
+      <p class="eyebrow">Task Board · M0</p>
+      <h1>本地 API</h1>
+      <p class="description">
+        Vue 已通过 <code>api_config</code> 获取本地地址，并使用 HTTP 访问后端。
+      </p>
 
-    <div class="row">
-      <a href="https://vite.dev" target="_blank">
-        <img src="/vite.svg" class="logo vite" alt="Vite logo" />
-      </a>
-      <a href="https://tauri.app" target="_blank">
-        <img src="/tauri.svg" class="logo tauri" alt="Tauri logo" />
-      </a>
-      <a href="https://vuejs.org/" target="_blank">
-        <img src="./assets/vue.svg" class="logo vue" alt="Vue logo" />
-      </a>
-    </div>
-    <p>Click on the Tauri, Vite, and Vue logos to learn more.</p>
+      <dl v-if="config" class="details">
+        <dt>Base URL</dt>
+        <dd>{{ config.base_url }}</dd>
+        <dt>Tenant</dt>
+        <dd>{{ config.tenant_id }}</dd>
+        <dt>Health</dt>
+        <dd :class="{ healthy: health === 'API 正常' }">{{ health }}</dd>
+      </dl>
 
-    <form class="row" @submit.prevent="greet">
-      <input id="greet-input" v-model="name" placeholder="Enter a name..." />
-      <button type="submit">Greet</button>
-    </form>
-    <p>{{ greetMsg }}</p>
+      <p v-if="error" class="error">{{ error }}</p>
+      <button type="button" :disabled="loading" @click="refresh">
+        {{ loading ? "检测中…" : "重新检测" }}
+      </button>
+    </section>
   </main>
 </template>
 
 <style scoped>
-.logo.vite:hover {
-  filter: drop-shadow(0 0 2em #747bff);
+.shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 32px;
 }
 
-.logo.vue:hover {
-  filter: drop-shadow(0 0 2em #249b73);
+.card {
+  width: min(620px, 100%);
+  padding: 40px;
+  border: 1px solid #d8dee9;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 24px 70px rgb(15 23 42 / 10%);
 }
 
+.eyebrow {
+  margin: 0 0 12px;
+  color: #64748b;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+h1 {
+  margin: 0;
+  color: #0f172a;
+  font-size: clamp(36px, 8vw, 58px);
+  letter-spacing: -0.04em;
+}
+
+.description {
+  margin: 18px 0 28px;
+  color: #475569;
+  line-height: 1.7;
+}
+
+.details {
+  display: grid;
+  grid-template-columns: minmax(90px, auto) 1fr;
+  gap: 12px 18px;
+  margin: 0;
+  padding: 22px;
+  border-radius: 14px;
+  background: #f8fafc;
+}
+
+dt {
+  color: #64748b;
+  font-weight: 700;
+}
+
+dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: #0f172a;
+}
+
+.healthy {
+  color: #15803d;
+}
+
+.error {
+  margin: 18px 0 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  color: #991b1b;
+  background: #fef2f2;
+}
+
+button {
+  margin-top: 24px;
+  padding: 11px 18px;
+  border: 0;
+  border-radius: 10px;
+  color: #fff;
+  background: #2563eb;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 700;
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
 </style>
+
 <style>
 :root {
   font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 400;
-
-  color: #0f0f0f;
-  background-color: #f6f6f6;
-
+  color: #0f172a;
+  background:
+    radial-gradient(circle at top left, rgb(219 234 254 / 72%), transparent 40%),
+    #f1f5f9;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  -webkit-text-size-adjust: 100%;
 }
 
-.container {
+body {
   margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
 }
 
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
-}
-
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
-}
-
-.row {
-  display: flex;
-  justify-content: center;
-}
-
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
-}
-
-a:hover {
-  color: #535bf2;
-}
-
-h1 {
-  text-align: center;
-}
-
-input,
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
-}
-
-button {
-  cursor: pointer;
-}
-
-button:hover {
-  border-color: #396cd8;
-}
-button:active {
-  border-color: #396cd8;
-  background-color: #e8e8e8;
-}
-
-input,
-button {
-  outline: none;
-}
-
-#greet-input {
-  margin-right: 5px;
+code {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #e2e8f0;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
+    color: #e2e8f0;
+    background: #0f172a;
   }
 
-  a:hover {
-    color: #24c8db;
+  .card {
+    border-color: #334155;
+    background: rgb(15 23 42 / 88%);
+    box-shadow: 0 24px 70px rgb(0 0 0 / 35%);
   }
 
-  input,
-  button {
-    color: #ffffff;
-    background-color: #0f0f0f98;
+  h1,
+  dd {
+    color: #f8fafc;
   }
-  button:active {
-    background-color: #0f0f0f69;
+
+  .details {
+    background: #1e293b;
+  }
+
+  code {
+    background: #334155;
   }
 }
-
 </style>
