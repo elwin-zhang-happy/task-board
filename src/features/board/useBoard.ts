@@ -18,13 +18,16 @@ import {
 import { listIssueActivity } from "../../api/activity";
 import {
   archiveIssue,
+  batchUpdateIssues,
   BOARD_FILTERS,
   createIssue,
   listIssueChildren,
   listIssues,
   moveIssue,
   updateIssue,
+  type BatchPatch,
   type IssueFilters,
+  type IssueSortKey,
 } from "../../api/issues";
 import { keys } from "../../api/keys";
 import {
@@ -54,6 +57,15 @@ import {
   type SavedView,
   type ViewDisplay,
 } from "./boardViews";
+import {
+  batchSummary,
+  flattenGroups,
+  groupIssues,
+  nextSort,
+  type BoardLayout,
+  type TableColumnKey,
+  type TableGrouping,
+} from "./issueTable";
 import {
   issueFromList,
   mirrorIssues,
@@ -101,6 +113,7 @@ export function useBoard() {
   const creating = ref(false);
   const savingIssueId = ref<string | null>(null);
   const archiving = ref(false);
+  const batchBusy = ref(false);
   const retrying = ref(false);
   const createErrors = ref<Record<string, string>>({});
   const editErrors = ref<Record<string, string>>({});
@@ -145,8 +158,21 @@ export function useBoard() {
     staleTime: 5 * 60_000,
   });
 
-  /** API filters derived from the active board filter. */
-  const issueFilters = computed<IssueFilters>(() => toIssueFilters(ui.filter));
+  /**
+   * API filters derived from the active board filter.
+   *
+   * Table sorting is a whitelisted server query so paging and grouping agree
+   * with the backend order. The board keeps its own board order, which is why
+   * the sort is only sent while the table is showing.
+   */
+  const issueFilters = computed<IssueFilters>(() => {
+    const filters = toIssueFilters(ui.filter);
+    if (ui.layout === "table" && ui.tableSort.key !== null) {
+      filters.sort = ui.tableSort.key;
+      filters.order = ui.tableSort.order;
+    }
+    return filters;
+  });
 
   const issuesQuery = useQuery({
     queryKey: computed(() => keys.issues(tenantId.value, issueFilters.value)),
@@ -239,8 +265,18 @@ export function useBoard() {
         !hidden.has(column.key) && (ui.showEmpty || column.issues.length > 0),
     );
   });
-  /** Cards in rendered board order; `J`/`K` walk this list. */
+  /** Cards in rendered board order. */
   const visibleIssues = computed(() => columns.value.flatMap((column) => column.issues));
+  /** Table rows in rendered group/row order. */
+  const tableRows = computed(() =>
+    flattenGroups(
+      groupIssues(issues.value, ui.tableGrouping, statuses.value, priorities.value),
+    ),
+  );
+  /** Rows the `J`/`K` keyboard navigation walks in the active layout. */
+  const navigableIssues = computed(() =>
+    ui.layout === "table" ? tableRows.value : visibleIssues.value,
+  );
   /** Issue highlighted by keyboard navigation, or `null`. */
   const selectedIssueId = computed(() => ui.selectedIssueId);
   const total = computed(() => issuesQuery.data.value?.total ?? 0);
@@ -340,10 +376,32 @@ export function useBoard() {
   /** Whether the list is refetching; drives the footer's "同步中…" hint. */
   const isRefetching = computed(() => issuesQuery.isFetching.value);
 
-  // A selection must never point at a card the board no longer shows.
-  watch(visibleIssues, (list) => {
+  // A keyboard selection must never point at a card the active layout no
+  // longer shows.
+  watch(navigableIssues, (list) => {
     if (ui.selectedIssueId !== null && !list.some((issue) => issue.id === ui.selectedIssueId)) {
       ui.clearSelection();
+    }
+  });
+
+  // The batch selection follows the table rows; a filter change, refetch, or a
+  // switch back to the board must not leave invisible rows selected.
+  watch([tableRows, () => ui.layout], () => {
+    if (ui.selectedIssueIds.length === 0) {
+      return;
+    }
+    if (ui.layout !== "table") {
+      ui.clearIssueSelection();
+      return;
+    }
+    const visible = new Set(tableRows.value.map((issue) => issue.id));
+    const kept = ui.selectedIssueIds.filter((id) => visible.has(id));
+    if (kept.length !== ui.selectedIssueIds.length) {
+      const anchor =
+        ui.lastSelectedIssueId !== null && visible.has(ui.lastSelectedIssueId)
+          ? ui.lastSelectedIssueId
+          : (kept[kept.length - 1] ?? null);
+      ui.selectIssues(kept, anchor);
     }
   });
 
@@ -575,7 +633,7 @@ export function useBoard() {
    * end; at either end the selection stays put instead of wrapping.
    */
   function moveSelection(delta: 1 | -1): void {
-    const list = visibleIssues.value;
+    const list = navigableIssues.value;
     if (list.length === 0) {
       return;
     }
@@ -591,7 +649,7 @@ export function useBoard() {
 
   /** Opens the highlighted card. */
   function openSelectedIssue(): void {
-    const issue = visibleIssues.value.find(
+    const issue = navigableIssues.value.find(
       (candidate) => candidate.id === ui.selectedIssueId,
     );
     if (issue) {
@@ -1093,6 +1151,102 @@ export function useBoard() {
     ui.setShowEmpty(value);
   }
 
+  /** Switches between the board and the table. */
+  function setLayout(layout: BoardLayout): void {
+    ui.setLayout(layout);
+    if (layout === "board") {
+      ui.clearBatchNotice();
+    }
+  }
+
+  /** Hides or reveals one table column, keeping at least one visible. */
+  function toggleTableColumn(key: TableColumnKey): void {
+    ui.toggleTableColumn(key);
+  }
+
+  /** Cycles the server-side sort for a table header. */
+  function setTableSort(key: IssueSortKey): void {
+    ui.setTableSort(nextSort(ui.tableSort, key));
+  }
+
+  /** Replaces the table grouping. */
+  function setTableGrouping(grouping: TableGrouping): void {
+    ui.setTableGrouping(grouping);
+  }
+
+  /** Replaces the checked table rows and remembers the Shift anchor. */
+  function selectRows(ids: readonly string[], anchor: string | null): void {
+    ui.selectIssues(ids, anchor);
+  }
+
+  /** Drops the checked table rows. */
+  function clearRowSelection(): void {
+    ui.clearIssueSelection();
+  }
+
+  /**
+   * Applies one patch to the checked rows.
+   *
+   * Successful items are folded into the list cache immediately; the server is
+   * still refetched because a status change moves cards and archive changes
+   * counts. Skipped items stay selected so the user can retry just those, and
+   * the summary explains every reason.
+   */
+  async function applyBatch(
+    ids: readonly string[],
+    patch: BatchPatch,
+  ): Promise<void> {
+    if (readOnly.value) {
+      ui.setActionError("本地 API 不可用，暂时无法批量修改任务。");
+      return;
+    }
+    if (ids.length === 0 || batchBusy.value) {
+      return;
+    }
+
+    batchBusy.value = true;
+    ui.clearBatchNotice();
+    const queryKey = keys.issues(tenantId.value, issueFilters.value);
+
+    try {
+      const result = await batchUpdateIssues(ids, patch);
+
+      for (const item of result.results) {
+        if (item.outcome !== "updated" || !item.issue) {
+          continue;
+        }
+        if (patch.archive) {
+          removeCacheIssue(queryClient, tenantId.value, queryKey, item.issue_id);
+        } else {
+          patchCacheIssue(queryClient, tenantId.value, queryKey, item.issue);
+        }
+      }
+
+      const skipped = result.results
+        .filter((item) => item.outcome === "skipped")
+        .map((item) => item.issue_id);
+      ui.selectIssues(skipped, skipped[skipped.length - 1] ?? null);
+      ui.setBatchNotice(batchSummary(result));
+
+      if (
+        patch.archive &&
+        openIssueId.value !== null &&
+        ids.includes(openIssueId.value)
+      ) {
+        closeIssue();
+      }
+
+      await reconcile();
+      if (openIssueId.value) {
+        refreshActivity(openIssueId.value);
+      }
+    } catch (error) {
+      ui.setActionError(`批量操作失败：${errorMessage(error)}`);
+    } finally {
+      batchBusy.value = false;
+    }
+  }
+
   /**
    * Saves the current filter and display as a named local view.
    *
@@ -1178,6 +1332,20 @@ export function useBoard() {
     activeViewName,
     hiddenColumns: computed(() => ui.hiddenColumns),
     showEmpty: computed(() => ui.showEmpty),
+    /** Active layout, persisted locally. */
+    layout: computed(() => ui.layout),
+    /** Visible table columns, in header order. */
+    tableColumns: computed(() => ui.tableColumns),
+    /** Active table sort. */
+    tableSort: computed(() => ui.tableSort),
+    /** Active table grouping. */
+    tableGrouping: computed(() => ui.tableGrouping),
+    /** Issue ids checked for a batch operation. */
+    selectedIssueIds: computed(() => ui.selectedIssueIds),
+    /** Summary of the last batch, or an empty string. */
+    batchNotice: computed(() => ui.batchNotice),
+    /** Whether a batch request is in flight. */
+    batchBusy,
     openIssueId,
     /** Issue highlighted by `J`/`K`, or `null`. */
     selectedIssueId,
@@ -1238,6 +1406,13 @@ export function useBoard() {
     clearFilter,
     toggleColumn,
     setShowEmpty,
+    setLayout,
+    toggleTableColumn,
+    setTableSort,
+    setTableGrouping,
+    selectRows,
+    clearRowSelection,
+    applyBatch,
     applyView,
     saveView,
     deleteView,

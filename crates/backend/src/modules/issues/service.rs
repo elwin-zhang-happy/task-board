@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use sqlx::query::query;
 use sqlx_sqlite::SqliteConnection;
 use time::{Date, Month, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -12,10 +13,11 @@ use crate::{
         activity::{dto::ActivityChange, service as activity},
         issues::{
             dto::{
-                CreateIssue, Issue, IssueList, ListIssuesQuery, MoveIssue, MoveResult,
-                SiblingUpdate, SubtaskProgress, UpdateIssue,
+                BatchItemResult, BatchResult, BatchUpdateIssues, CreateIssue, Issue, IssueList,
+                ListIssuesQuery, MoveIssue, MoveResult, SiblingUpdate, SubtaskProgress,
+                UpdateIssue,
             },
-            repo::{self, ColumnCard, IssueChanges, IssueFilters, IssueRow, NewIssue},
+            repo::{self, ColumnCard, IssueChanges, IssueFilters, IssueRow, IssueSort, NewIssue},
         },
         meta::PRIORITIES,
     },
@@ -33,6 +35,9 @@ const MAX_DESCRIPTION_CHARS: usize = 20_000;
 const MAX_QUERY_CHARS: usize = 200;
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LIMIT: u32 = 2000;
+/// Upper bound on one batch, matching the design's "batch does not open a long
+/// transaction" rule.
+const MAX_BATCH_ISSUES: usize = 200;
 
 /// Accumulates field-level validation errors into a single 422 response.
 #[derive(Default)]
@@ -398,6 +403,43 @@ fn normalize_filter_ids(values: Vec<String>, errors: &mut FieldErrors) -> Vec<St
     ids
 }
 
+/// Parses the whitelisted `sort` query value.
+///
+/// The accepted names map to [`IssueSort`] variants; anything else is rejected
+/// instead of reaching the `ORDER BY` builder.
+fn parse_sort(raw: Option<&str>) -> Result<IssueSort, ()> {
+    match raw
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "board" => Ok(IssueSort::Board),
+        "number" => Ok(IssueSort::Number),
+        "title" => Ok(IssueSort::Title),
+        "status" => Ok(IssueSort::Status),
+        "priority" => Ok(IssueSort::Priority),
+        "due_date" => Ok(IssueSort::DueDate),
+        "created_at" => Ok(IssueSort::CreatedAt),
+        "updated_at" => Ok(IssueSort::UpdatedAt),
+        _ => Err(()),
+    }
+}
+
+/// Parses the `order` query value; returns whether the sort runs descending.
+fn parse_order(raw: Option<&str>) -> Result<bool, ()> {
+    match raw
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "asc" => Ok(false),
+        "desc" => Ok(true),
+        _ => Err(()),
+    }
+}
+
 /// Lists issues for the tenant, validating filters first.
 pub async fn list(
     state: &AppState,
@@ -410,6 +452,8 @@ pub async fn list(
         priority,
         label_id,
         q,
+        sort,
+        order,
         limit,
         offset,
     } = query;
@@ -448,6 +492,21 @@ pub async fn list(
         }
     };
 
+    let sort = match parse_sort(sort.as_deref()) {
+        Ok(sort) => sort,
+        Err(()) => {
+            errors.add("sort", "invalid");
+            IssueSort::Board
+        }
+    };
+    let descending = match parse_order(order.as_deref()) {
+        Ok(descending) => descending,
+        Err(()) => {
+            errors.add("order", "invalid");
+            false
+        }
+    };
+
     errors.finish()?;
 
     let filters = IssueFilters {
@@ -456,6 +515,8 @@ pub async fn list(
         priority: priorities,
         label_id: label_ids,
         q,
+        sort,
+        descending,
         limit: i64::from(limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT)),
         offset: i64::from(offset.unwrap_or(0)),
     };
@@ -1056,4 +1117,381 @@ fn rebalanced_column(column: &[ColumnCard], moved_id: &str, slot: usize) -> Vec<
             position: rebalanced_position(index),
         })
         .collect()
+}
+
+/// A validated batch patch.
+struct BatchChanges {
+    /// Target status; moves each issue to the top of its column.
+    status: Option<String>,
+    /// New priority.
+    priority: Option<String>,
+    /// Replacement label set.
+    label_ids: Option<Vec<String>>,
+    /// Whether to archive instead of editing fields.
+    archive: bool,
+}
+
+impl BatchItemResult {
+    /// Records an issue that the batch changed.
+    fn updated(issue: Issue) -> Self {
+        Self {
+            issue_id: issue.id.clone(),
+            outcome: "updated",
+            code: None,
+            issue: Some(issue),
+        }
+    }
+
+    /// Records an issue that already held every requested value.
+    fn unchanged(issue_id: &str) -> Self {
+        Self {
+            issue_id: issue_id.to_owned(),
+            outcome: "unchanged",
+            code: None,
+            issue: None,
+        }
+    }
+
+    /// Records an issue that could not be updated, with a reason.
+    fn skipped(issue_id: &str, code: &str) -> Self {
+        Self {
+            issue_id: issue_id.to_owned(),
+            outcome: "skipped",
+            code: Some(code.to_owned()),
+            issue: None,
+        }
+    }
+}
+
+/// Turns an item failure into a machine-readable reason.
+///
+/// Validation failures combine the field and its code (`invalid_status`,
+/// `too_long_title`), matching the batch response documented in M5-02.
+fn batch_error_code(error: &AppError) -> String {
+    match error {
+        AppError::NotFound { .. } => "not_found".to_owned(),
+        AppError::Validation { fields } => fields
+            .iter()
+            .next()
+            .map(|(field, code)| format!("{code}_{field}"))
+            .unwrap_or_else(|| "invalid".to_owned()),
+        AppError::RevisionConflict => "revision_conflict".to_owned(),
+        AppError::PositionConflict => "position_conflict".to_owned(),
+        AppError::Database(_) | AppError::Unexpected(_) => "internal".to_owned(),
+        _ => "failed".to_owned(),
+    }
+}
+
+/// Applies a batch patch to many issues in one transaction.
+///
+/// Each issue gets its own savepoint, so a rejected item is rolled back without
+/// discarding the items before it. Cross-tenant identifiers look missing and
+/// are reported per item; the caller always receives one outcome per unique
+/// requested id.
+pub async fn batch_update(
+    state: &AppState,
+    tenant: TenantId,
+    input: BatchUpdateIssues,
+) -> Result<BatchResult, AppError> {
+    let mut errors = FieldErrors::default();
+
+    let mut issue_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in input.issue_ids.unwrap_or_default() {
+        let id = raw.trim().to_owned();
+        if seen.insert(id.clone()) {
+            issue_ids.push(id);
+        }
+    }
+    if issue_ids.is_empty() {
+        errors.add("issue_ids", "required");
+    } else if issue_ids.len() > MAX_BATCH_ISSUES {
+        errors.add("issue_ids", "too_many");
+    }
+
+    let patch = input.patch.unwrap_or_default();
+    let status = match patch.status.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => Some(value.to_owned()),
+        Some(_) => {
+            errors.add("status", "required");
+            None
+        }
+        None => None,
+    };
+    let priority = match patch.priority.as_deref() {
+        Some(value) => {
+            if PRIORITIES.contains(&value) {
+                Some(value.to_owned())
+            } else {
+                errors.add("priority", "invalid");
+                None
+            }
+        }
+        None => None,
+    };
+    let label_ids = patch
+        .label_ids
+        .as_deref()
+        .and_then(|raw| normalize_label_ids(raw, &mut errors));
+    let archive = patch.archive.unwrap_or(false);
+
+    if archive && (status.is_some() || priority.is_some() || label_ids.is_some()) {
+        errors.add("archive", "conflict");
+    }
+    if !archive && status.is_none() && priority.is_none() && label_ids.is_none() {
+        errors.add("patch", "required");
+    }
+
+    if let Some(status) = status.as_deref()
+        && !repo::status_exists(&state.pool, tenant, status).await?
+    {
+        errors.add("status", "unknown");
+    }
+
+    errors.finish()?;
+
+    if let Some(ids) = label_ids.as_deref() {
+        let mut conn = state.pool.acquire().await?;
+        ensure_labels_exist(&mut conn, tenant, ids).await?;
+    }
+
+    let changes = BatchChanges {
+        status,
+        priority,
+        label_ids,
+        archive,
+    };
+
+    state
+        .with_write_tx(|tx| {
+            Box::pin(async move {
+                let conn = &mut **tx;
+                let now = now_rfc3339()?;
+                let mut results = Vec::with_capacity(issue_ids.len());
+
+                for (index, issue_id) in issue_ids.iter().enumerate() {
+                    // The name contains only the loop index, never request data.
+                    let savepoint = format!("issue_batch_{index}");
+                    query(&format!("SAVEPOINT {savepoint}"))
+                        .execute(&mut *conn)
+                        .await?;
+
+                    match batch_item(conn, tenant, issue_id, &changes, &now).await {
+                        Ok(result) => {
+                            query(&format!("RELEASE SAVEPOINT {savepoint}"))
+                                .execute(&mut *conn)
+                                .await?;
+                            results.push(result);
+                        }
+                        Err(error) => {
+                            query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))
+                                .execute(&mut *conn)
+                                .await?;
+                            query(&format!("RELEASE SAVEPOINT {savepoint}"))
+                                .execute(&mut *conn)
+                                .await?;
+                            tracing::debug!(
+                                %issue_id,
+                                error = ?error,
+                                "batch item rejected"
+                            );
+                            results.push(BatchItemResult::skipped(
+                                issue_id,
+                                &batch_error_code(&error),
+                            ));
+                        }
+                    }
+                }
+
+                let updated = results
+                    .iter()
+                    .filter(|result| result.outcome == "updated")
+                    .count() as i64;
+                let unchanged = results
+                    .iter()
+                    .filter(|result| result.outcome == "unchanged")
+                    .count() as i64;
+                let skipped = results.len() as i64 - updated - unchanged;
+
+                Ok(BatchResult {
+                    updated,
+                    unchanged,
+                    skipped,
+                    results,
+                })
+            })
+        })
+        .await
+}
+
+/// Applies the validated patch to one issue inside the batch savepoint.
+async fn batch_item(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    issue_id: &str,
+    patch: &BatchChanges,
+    now: &str,
+) -> Result<BatchItemResult, AppError> {
+    let current = repo::get_any(conn, tenant, issue_id)
+        .await?
+        .ok_or(AppError::NotFound { resource: "issue" })?;
+    if current.archived_at.is_some() {
+        return Ok(BatchItemResult::skipped(issue_id, "archived"));
+    }
+
+    if patch.archive {
+        let updated = repo::archive(conn, tenant, issue_id, now)
+            .await?
+            .ok_or(AppError::NotFound { resource: "issue" })?;
+        activity::record(
+            conn,
+            tenant,
+            issue_id,
+            "archived",
+            serde_json::json!({}),
+            now,
+        )
+        .await?;
+        let issue = hydrate_one(conn, tenant, updated).await?;
+        return Ok(BatchItemResult::updated(issue));
+    }
+
+    let status_change = patch
+        .status
+        .as_deref()
+        .is_some_and(|status| status != current.status);
+    let priority = patch
+        .priority
+        .clone()
+        .unwrap_or_else(|| current.priority.clone());
+    let priority_changed = priority != current.priority;
+
+    let labels_changed = match patch.label_ids.as_deref() {
+        None => false,
+        Some(ids) => {
+            let mut before = repo::label_ids_for_issue(conn, tenant, issue_id).await?;
+            before.sort_unstable();
+            let mut after = ids.to_vec();
+            after.sort_unstable();
+            before != after
+        }
+    };
+
+    if !status_change && !priority_changed && !labels_changed {
+        return Ok(BatchItemResult::unchanged(issue_id));
+    }
+
+    let mut activity_changes = Vec::new();
+    if priority_changed {
+        activity_changes.push(ActivityChange {
+            field: "priority",
+            from: Some(serde_json::Value::String(current.priority.clone())),
+            to: Some(serde_json::Value::String(priority.clone())),
+        });
+    }
+    if labels_changed {
+        activity_changes.push(ActivityChange {
+            field: "labels",
+            from: None,
+            to: None,
+        });
+    }
+
+    let mut row = current;
+    if priority_changed || labels_changed {
+        let changes = IssueChanges {
+            title: &row.title,
+            description: &row.description,
+            priority: &priority,
+            due_date: row.due_date.as_deref(),
+            parent_id: row.parent_id.as_deref(),
+        };
+        row = repo::update(conn, tenant, issue_id, row.revision, &changes, now)
+            .await?
+            .ok_or(AppError::RevisionConflict)?;
+
+        if labels_changed {
+            let ids = patch.label_ids.as_deref().unwrap_or_default();
+            repo::replace_labels(conn, tenant, issue_id, ids).await?;
+        }
+
+        activity::record(
+            conn,
+            tenant,
+            issue_id,
+            "updated",
+            serde_json::json!({ "changes": activity_changes }),
+            now,
+        )
+        .await?;
+    }
+
+    if status_change {
+        let status = patch.status.as_deref().unwrap_or_default();
+        let previous = row.status.clone();
+        row = move_to_column_top(conn, tenant, &row, status, now).await?;
+        activity::record(
+            conn,
+            tenant,
+            issue_id,
+            "moved",
+            serde_json::json!({ "from": previous, "to": status }),
+            now,
+        )
+        .await?;
+    }
+
+    let issue = hydrate_one(conn, tenant, row).await?;
+    Ok(BatchItemResult::updated(issue))
+}
+
+/// Moves one issue to the top of `status` without opening its own transaction.
+///
+/// This is the batch counterpart of [`move_issue`]: the caller owns the write
+/// transaction and the per-item savepoint. The top slot is the same one a
+/// client reports as `before_id = null`, `after_id = current first card`.
+async fn move_to_column_top(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    current: &IssueRow,
+    status: &str,
+    now: &str,
+) -> Result<IssueRow, AppError> {
+    let column = repo::list_column(conn, tenant, status, &current.id).await?;
+    let first_position = column.first().map(|card| card.position);
+
+    let position = match position_between(None, first_position) {
+        Some(position) => position,
+        None => {
+            // A degenerate neighbour (non-finite position) forces a rebalance,
+            // exactly like a drag onto the top slot. The moved card lands on the
+            // first renumbered value.
+            let plan = rebalanced_column(&column, &current.id, 0);
+            let mut moved = None;
+            for entry in plan {
+                if entry.id == current.id {
+                    moved = Some(entry.position);
+                } else if entry.previous != Some(entry.position) {
+                    repo::update_position(conn, tenant, status, &entry.id, entry.position).await?;
+                }
+            }
+            moved.ok_or_else(|| {
+                AppError::Unexpected(anyhow::anyhow!(
+                    "moved issue missing from its rebalanced column"
+                ))
+            })?
+        }
+    };
+
+    repo::apply_move(
+        conn,
+        tenant,
+        &current.id,
+        current.revision,
+        status,
+        position,
+        now,
+    )
+    .await?
+    .ok_or(AppError::RevisionConflict)
 }

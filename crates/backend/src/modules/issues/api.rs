@@ -10,7 +10,10 @@ use axum::{
 use crate::{
     AppState,
     modules::issues::{
-        dto::{CreateIssue, Issue, IssueList, ListIssuesQuery, MoveIssue, MoveResult, UpdateIssue},
+        dto::{
+            BatchResult, BatchUpdateIssues, CreateIssue, Issue, IssueList, ListIssuesQuery,
+            MoveIssue, MoveResult, UpdateIssue,
+        },
         service,
     },
     platform::{
@@ -24,6 +27,9 @@ use crate::{
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/issues", get(list).post(create))
+        // Static routes must be registered before the `{id}` catch-all so
+        // `/api/issues/batch` is never parsed as an issue identifier.
+        .route("/api/issues/batch", axum::routing::post(batch_update))
         .route(
             "/api/issues/{id}",
             get(get_one).patch(update).delete(delete),
@@ -47,6 +53,18 @@ async fn create(
 ) -> Result<(StatusCode, Json<Issue>), AppError> {
     let issue = service::create(&state, tenant, input).await?;
     Ok((StatusCode::CREATED, Json(issue)))
+}
+
+/// Applies one patch to many issues, returning a per-issue outcome.
+///
+/// A partially failed batch still answers `200`: successful items are saved,
+/// rejected items carry a reason, and the client can retry only those.
+async fn batch_update(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    ApiJson(input): ApiJson<BatchUpdateIssues>,
+) -> Result<Json<BatchResult>, AppError> {
+    Ok(Json(service::batch_update(&state, tenant, input).await?))
 }
 
 async fn get_one(
@@ -121,6 +139,19 @@ mod tests {
         .expect("tenant should be inserted");
     }
 
+    async fn add_label(state: &AppState, id: &str, name: &str) {
+        query(
+            "INSERT INTO label (id, tenant_id, name, color, created_at) \
+             VALUES (?, ?, ?, '#ef4444', '2026-11-27T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind(name)
+        .execute(&state.pool)
+        .await
+        .expect("label should be inserted");
+    }
+
     async fn create(app: &Router, tenant: TenantId, body: Value) -> (StatusCode, Value) {
         send(
             app.clone(),
@@ -185,6 +216,14 @@ mod tests {
                 tenant,
                 Some(body),
             ),
+        )
+        .await
+    }
+
+    async fn batch_issues(app: &Router, tenant: TenantId, body: Value) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            request(Method::POST, "/api/issues/batch", tenant, Some(body)),
         )
         .await
     }
@@ -2579,5 +2618,378 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(unchanged["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn batch_updates_status_priority_and_labels() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state.clone());
+
+        let (_, first) = create(&app, LOCAL_TENANT_ID, json!({ "title": "A" })).await;
+        let (_, second) = create(&app, LOCAL_TENANT_ID, json!({ "title": "B" })).await;
+        let first_id = created_id(&first);
+        let second_id = created_id(&second);
+
+        let label_id = "01930000-0000-7000-8000-000000000010";
+        add_label(&state, label_id, "bug").await;
+
+        let (status, payload) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [first_id, second_id],
+                "patch": {
+                    "status": "todo",
+                    "priority": "high",
+                    "label_ids": [label_id]
+                }
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["updated"], json!(2));
+        assert_eq!(payload["unchanged"], json!(0));
+        assert_eq!(payload["skipped"], json!(0));
+        assert_eq!(payload["results"][0]["outcome"], "updated");
+        assert_eq!(payload["results"][0]["issue"]["labels"][0]["name"], "bug");
+
+        for id in [&first_id, &second_id] {
+            let (status, issue) = get_issue(&app, LOCAL_TENANT_ID, id).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(issue["status"], "todo");
+            assert_eq!(issue["priority"], "high");
+            assert_eq!(issue["labels"][0]["id"], json!(label_id));
+        }
+
+        // Both cards moved into the same column; the move logic must keep the
+        // stored positions distinct.
+        let (_, todo) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(todo["total"], json!(2));
+        let positions = todo["items"]
+            .as_array()
+            .expect("items should be an array")
+            .iter()
+            .map(|item| item["position"].as_f64().expect("position"))
+            .collect::<Vec<_>>();
+        assert_eq!(positions.len(), 2);
+        assert_ne!(positions[0], positions[1]);
+    }
+
+    #[tokio::test]
+    async fn batch_reports_archived_cross_tenant_and_missing_issues() {
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+
+        let (_, mine) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Mine" })).await;
+        let mine_id = created_id(&mine);
+        let (_, gone) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Gone" })).await;
+        let gone_id = created_id(&gone);
+        let (status, _) = delete_issue(&app, LOCAL_TENANT_ID, &gone_id).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, theirs) = create(&app, TENANT2, json!({ "title": "Theirs" })).await;
+        let theirs_id = created_id(&theirs);
+        let missing_id = "01930000-0000-7000-8000-0000000000ff";
+
+        let (status, payload) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [mine_id, gone_id, theirs_id, missing_id],
+                "patch": { "priority": "low" }
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["updated"], json!(1));
+        assert_eq!(payload["skipped"], json!(3));
+        assert_eq!(payload["results"][0]["outcome"], "updated");
+        assert_eq!(payload["results"][1]["outcome"], "skipped");
+        assert_eq!(payload["results"][1]["code"], "archived");
+        assert_eq!(payload["results"][2]["code"], "not_found");
+        assert_eq!(payload["results"][3]["code"], "not_found");
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &mine_id).await;
+        assert_eq!(fetched["priority"], "low");
+
+        // The other tenant's issue was not touched.
+        let (_, foreign) = get_issue(&app, TENANT2, &created_id(&theirs)).await;
+        assert_eq!(foreign["priority"], "none");
+        assert_eq!(foreign["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn batch_with_no_eligible_issues_writes_nothing() {
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+
+        let (_, theirs) = create(&app, TENANT2, json!({ "title": "Theirs" })).await;
+        let theirs_id = created_id(&theirs);
+
+        let (status, payload) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [theirs_id],
+                "patch": { "priority": "urgent" }
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["updated"], json!(0));
+        assert_eq!(payload["skipped"], json!(1));
+        assert_eq!(payload["results"][0]["code"], "not_found");
+
+        let (_, foreign) = get_issue(&app, TENANT2, &created_id(&theirs)).await;
+        assert_eq!(foreign["priority"], "none");
+        assert_eq!(foreign["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn batch_reports_unchanged_items_without_bumping_revision() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Same", "priority": "high" }),
+        )
+        .await;
+        let id = created_id(&created);
+
+        let (status, payload) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [id],
+                "patch": { "priority": "high" }
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["updated"], json!(0));
+        assert_eq!(payload["unchanged"], json!(1));
+        assert_eq!(payload["results"][0]["outcome"], "unchanged");
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &created_id(&created)).await;
+        assert_eq!(fetched["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn batch_archive_updates_list_and_reports_already_archived() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, first) = create(&app, LOCAL_TENANT_ID, json!({ "title": "First" })).await;
+        let (_, second) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Second" })).await;
+        let first_id = created_id(&first);
+        let second_id = created_id(&second);
+
+        let (status, payload) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [first_id, second_id],
+                "patch": { "archive": true }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["updated"], json!(2));
+
+        let (_, active) = list_issues(&app, LOCAL_TENANT_ID, "").await;
+        assert_eq!(active["total"], json!(0));
+        let (_, all) = list_issues(&app, LOCAL_TENANT_ID, "include_archived=true").await;
+        assert_eq!(all["total"], json!(2));
+
+        let (_, archived) = get_issue(&app, LOCAL_TENANT_ID, &created_id(&first)).await;
+        assert!(!archived["archived_at"].is_null());
+
+        let (status, second_pass) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [created_id(&first)],
+                "patch": { "archive": true }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second_pass["skipped"], json!(1));
+        assert_eq!(second_pass["results"][0]["code"], "archived");
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_invalid_requests_before_writing() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "One" })).await;
+        let id = created_id(&created);
+
+        let (status, error) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "issue_ids": [], "patch": { "priority": "low" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "issue_ids", "required");
+
+        let too_many = (0..201)
+            .map(|index| format!("01930000-0000-7000-8000-{index:012}"))
+            .collect::<Vec<_>>();
+        let (status, error) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "issue_ids": too_many, "patch": { "priority": "low" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "issue_ids", "too_many");
+
+        let (status, error) =
+            batch_issues(&app, LOCAL_TENANT_ID, json!({ "issue_ids": [id] })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "patch", "required");
+
+        let (status, error) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "issue_ids": [id], "patch": { "priority": "blocker" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "priority", "invalid");
+
+        let (status, error) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "issue_ids": [id], "patch": { "status": "shipping" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "status", "unknown");
+
+        let (status, error) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [id],
+                "patch": {
+                    "label_ids": ["01930000-0000-7000-8000-000000000099"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "label_ids", "unknown");
+
+        let (status, error) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "issue_ids": [id],
+                "patch": { "archive": true, "priority": "low" }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "archive", "conflict");
+
+        // Every rejection above was synchronous, so the issue is untouched.
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &id).await;
+        assert_eq!(fetched["priority"], "none");
+        assert_eq!(fetched["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn list_sorts_by_whitelisted_columns() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "title": "Beta",
+                "status": "todo",
+                "priority": "medium",
+                "due_date": "2026-12-02"
+            }),
+        )
+        .await;
+        create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "title": "alpha",
+                "status": "backlog",
+                "priority": "urgent"
+            }),
+        )
+        .await;
+        create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({
+                "title": "Gamma",
+                "status": "done",
+                "priority": "low",
+                "due_date": "2026-12-01"
+            }),
+        )
+        .await;
+
+        for (query, expected) in [
+            ("sort=title", ["alpha", "Beta", "Gamma"]),
+            ("sort=title&order=desc", ["Gamma", "Beta", "alpha"]),
+            ("sort=priority", ["alpha", "Beta", "Gamma"]),
+            ("sort=status", ["alpha", "Beta", "Gamma"]),
+            ("sort=status&order=desc", ["Gamma", "Beta", "alpha"]),
+            ("sort=number&order=desc", ["Gamma", "alpha", "Beta"]),
+            ("sort=due_date", ["Gamma", "Beta", "alpha"]),
+            ("sort=due_date&order=desc", ["Beta", "Gamma", "alpha"]),
+        ] {
+            let (status, payload) = list_issues(&app, LOCAL_TENANT_ID, query).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert_eq!(titles_of(&payload), expected, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_rejects_unknown_sort_and_order_values() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        create(&app, LOCAL_TENANT_ID, json!({ "title": "One" })).await;
+
+        let (status, error) = list_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            "sort=title%3B%20DROP%20TABLE%20issue",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "sort", "invalid");
+
+        let (status, error) = list_issues(&app, LOCAL_TENANT_ID, "sort=labels").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "sort", "invalid");
+
+        let (status, error) = list_issues(&app, LOCAL_TENANT_ID, "sort=title&order=sideways").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "order", "invalid");
+
+        // The table survived the injection attempt.
+        let (status, payload) = list_issues(&app, LOCAL_TENANT_ID, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["total"], json!(1));
     }
 }
