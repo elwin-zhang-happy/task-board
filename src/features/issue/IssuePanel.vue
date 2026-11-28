@@ -3,7 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { errorMessage } from "../../api/errors";
 import type { CreateLabelInput, UpdateLabelInput } from "../../api/labels";
-import type { Issue, Label, StatusDefinition } from "../../api/schemas";
+import type {
+  Activity,
+  Comment,
+  Issue,
+  Label,
+  StatusDefinition,
+} from "../../api/schemas";
+import CommentTimeline from "./CommentTimeline.vue";
 import IssueFields from "./IssueFields.vue";
 import SubtaskSection from "./SubtaskSection.vue";
 import { useIssueDraft, type DraftPatch, type IssueDraft } from "./useIssueDraft";
@@ -23,6 +30,24 @@ const props = defineProps<{
   subtasksPending?: boolean;
   /** Subtask query failure, if any. */
   subtasksError?: string;
+  /** Comments of this issue, replies included. */
+  comments: readonly Comment[];
+  /** Whether the comment query is still loading. */
+  commentsPending?: boolean;
+  /** Comment query failure, if any. */
+  commentsError?: string;
+  /** Backend-recorded activity of this issue. */
+  activity: readonly Activity[];
+  /** Whether the activity query is still loading. */
+  activityPending?: boolean;
+  /** Activity query failure, if any. */
+  activityError?: string;
+  /** Adds a comment or a one-level reply. */
+  addComment: (body: string, parentId?: string | null) => Promise<void>;
+  /** Replaces a comment body. */
+  editComment: (commentId: string, body: string) => Promise<void>;
+  /** Deletes a comment and its replies. */
+  deleteComment: (commentId: string) => Promise<void>;
   /** Disables writes while the local API is unavailable. */
   readOnly?: boolean;
   /** Whether an archive request is in flight. */
@@ -184,6 +209,20 @@ onBeforeUnmount(() => {
         :read-only="readOnly"
         :statuses="statuses"
         :add="createSubtask"
+      />
+
+      <CommentTimeline
+        :comments="comments"
+        :comments-pending="commentsPending"
+        :comments-error="commentsError"
+        :activity="activity"
+        :activity-pending="activityPending"
+        :activity-error="activityError"
+        :statuses="statuses"
+        :read-only="readOnly"
+        :add-comment="addComment"
+        :edit-comment="editComment"
+        :delete-comment="deleteComment"
       />
 
       <div class="panel-status" role="status" aria-live="polite">

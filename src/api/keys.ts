@@ -13,5 +13,9 @@ export const keys = {
   issue: (tenantId: string, id: string) => ["issue", tenantId, id] as const,
   issueChildren: (tenantId: string, id: string) =>
     ["issue-children", tenantId, id] as const,
+  issueComments: (tenantId: string, id: string) =>
+    ["issue-comments", tenantId, id] as const,
+  issueActivity: (tenantId: string, id: string) =>
+    ["issue-activity", tenantId, id] as const,
   labels: (tenantId: string) => ["labels", tenantId] as const,
 };

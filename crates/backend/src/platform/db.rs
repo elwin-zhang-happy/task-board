@@ -724,4 +724,81 @@ mod tests {
 
         pool.close().await;
     }
+
+    #[tokio::test]
+    async fn comment_foreign_keys_reject_cross_tenant_issue_and_parent() {
+        let (_temp_dir, _database_path, pool) = create_database().await;
+        let now = "2026-11-27T00:00:00Z";
+        let tenant_one = "00000000-0000-0000-0000-000000000001";
+        let tenant_two = "00000000-0000-0000-0000-000000000002";
+
+        for tenant in [tenant_one, tenant_two] {
+            query("INSERT OR IGNORE INTO tenant (id, name, created_at) VALUES (?1, 'Test', ?2)")
+                .bind(tenant)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .expect("tenant should be inserted");
+        }
+
+        for (id, tenant, number) in [("issue-1", tenant_one, 1), ("issue-2", tenant_two, 1)] {
+            query(
+                "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?4)",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(number)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("issue should be inserted");
+        }
+
+        let insert_comment = |id: &'static str,
+                              tenant: &'static str,
+                              issue: &'static str,
+                              parent: Option<&'static str>| {
+            let query = query(
+                "INSERT INTO issue_comment
+                 (id, tenant_id, issue_id, parent_id, author_type, author_name, body, metadata,
+                  created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'user', NULL, 'body', NULL, ?, ?)",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(issue)
+            .bind(parent)
+            .bind(now)
+            .bind(now);
+            query.execute(&pool)
+        };
+
+        assert!(
+            insert_comment("cross-issue", tenant_one, "issue-2", None)
+                .await
+                .is_err(),
+            "a comment cannot point at another tenant's issue"
+        );
+
+        insert_comment("root-1", tenant_one, "issue-1", None)
+            .await
+            .expect("a same-tenant issue should be accepted");
+        insert_comment("root-2", tenant_two, "issue-2", None)
+            .await
+            .expect("a same-tenant issue should be accepted");
+
+        assert!(
+            insert_comment("cross-parent", tenant_one, "issue-1", Some("root-2"))
+                .await
+                .is_err(),
+            "a reply cannot point at another tenant's comment"
+        );
+
+        insert_comment("reply-1", tenant_one, "issue-1", Some("root-1"))
+            .await
+            .expect("a same-tenant parent comment should be accepted");
+
+        pool.close().await;
+    }
 }

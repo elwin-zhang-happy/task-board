@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     modules::{
+        activity::{dto::ActivityChange, service as activity},
         issues::{
             dto::{
                 CreateIssue, Issue, IssueList, ListIssuesQuery, MoveIssue, MoveResult,
@@ -349,6 +350,15 @@ pub async fn create(
                     repo::insert(conn, tenant, &new).await?;
                 }
                 repo::replace_labels(conn, tenant, &id, &label_ids).await?;
+                activity::record(
+                    conn,
+                    tenant,
+                    &id,
+                    "created",
+                    serde_json::json!({ "status": &status, "priority": &priority }),
+                    &now,
+                )
+                .await?;
                 let row = repo::get_any(conn, tenant, &id).await?.ok_or_else(|| {
                     AppError::Unexpected(anyhow::anyhow!("created issue missing"))
                 })?;
@@ -625,6 +635,50 @@ pub async fn update(
                     return Ok(current);
                 }
 
+                let mut activity_changes = Vec::new();
+                if title != current.title {
+                    activity_changes.push(ActivityChange {
+                        field: "title",
+                        from: Some(serde_json::Value::String(current.title.clone())),
+                        to: Some(serde_json::Value::String(title.clone())),
+                    });
+                }
+                if description != current.description {
+                    activity_changes.push(ActivityChange {
+                        field: "description",
+                        from: None,
+                        to: None,
+                    });
+                }
+                if priority != current.priority {
+                    activity_changes.push(ActivityChange {
+                        field: "priority",
+                        from: Some(serde_json::Value::String(current.priority.clone())),
+                        to: Some(serde_json::Value::String(priority.clone())),
+                    });
+                }
+                if due_date != current.due_date {
+                    activity_changes.push(ActivityChange {
+                        field: "due_date",
+                        from: Some(serde_json::json!(current.due_date)),
+                        to: Some(serde_json::json!(due_date)),
+                    });
+                }
+                if parent_id != current.parent_id {
+                    activity_changes.push(ActivityChange {
+                        field: "parent_id",
+                        from: Some(serde_json::json!(current.parent_id)),
+                        to: Some(serde_json::json!(parent_id)),
+                    });
+                }
+                if labels_changed {
+                    activity_changes.push(ActivityChange {
+                        field: "labels",
+                        from: None,
+                        to: None,
+                    });
+                }
+
                 if parent_id != current.parent_id
                     && let Some(parent) = parent_id.as_deref()
                 {
@@ -662,6 +716,18 @@ pub async fn update(
                     repo::replace_labels(conn, tenant, &id, ids).await?;
                 }
 
+                if !activity_changes.is_empty() {
+                    activity::record(
+                        conn,
+                        tenant,
+                        &id,
+                        "updated",
+                        serde_json::json!({ "changes": activity_changes }),
+                        &now,
+                    )
+                    .await?;
+                }
+
                 hydrate_one(conn, tenant, row).await
             })
         })
@@ -686,7 +752,18 @@ pub async fn archive(state: &AppState, tenant: TenantId, id: &str) -> Result<Iss
 
                 let now = now_rfc3339()?;
                 match repo::archive(conn, tenant, &id, &now).await? {
-                    Some(row) => hydrate_one(conn, tenant, row).await,
+                    Some(row) => {
+                        activity::record(
+                            conn,
+                            tenant,
+                            &id,
+                            "archived",
+                            serde_json::json!({}),
+                            &now,
+                        )
+                        .await?;
+                        hydrate_one(conn, tenant, row).await
+                    }
                     None => Ok(current),
                 }
             })
@@ -893,6 +970,18 @@ pub async fn move_issue(
                 )
                 .await?
                 .ok_or(AppError::RevisionConflict)?;
+
+                if current.status != status {
+                    activity::record(
+                        conn,
+                        tenant,
+                        &id,
+                        "moved",
+                        serde_json::json!({ "from": &current.status, "to": &status }),
+                        &now,
+                    )
+                    .await?;
+                }
 
                 let issue = hydrate_one(conn, tenant, updated).await?;
 
