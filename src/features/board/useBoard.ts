@@ -14,15 +14,25 @@ import {
   archiveIssue,
   createIssue,
   listIssues,
+  moveIssue,
   updateIssue,
   type IssueFilters,
 } from "../../api/issues";
 import { keys } from "../../api/keys";
 import { getHealth, getMeta } from "../../api/meta";
 import { newRequestId } from "../../api/requestId";
-import type { Issue } from "../../api/schemas";
+import type { Issue, StatusDefinition } from "../../api/schemas";
 import { useUiStore } from "../../stores/ui";
 import { buildColumns, sortByPosition } from "./boardGroups";
+import {
+  applyDrop,
+  applyMoveResponse,
+  isDraggableIssue,
+  resolveDrop,
+  rollbackPlacement as rollbackPlacementInList,
+  type BoardDrop,
+  type DropSlot,
+} from "./boardDrops";
 
 /** Status used by the toolbar's "新建任务" button (`FR-04`). */
 export const TOP_CREATE_STATUS = "todo";
@@ -62,6 +72,14 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
   const retrying = ref(false);
   const createErrors = ref<Record<string, string>>({});
   const editErrors = ref<Record<string, string>>({});
+  /**
+   * Tail of each issue's move chain.
+   *
+   * Move requests for the same issue run one after another so two quick drags
+   * cannot race: the second request's anchors are resolved against the cache
+   * the first one already updated. Different issues move in parallel.
+   */
+  const moveChains = new Map<string, Promise<void>>();
 
   // `api_config` is the only IPC call; everything else is HTTP through apiFetch.
   const configQuery = useQuery({
@@ -104,14 +122,25 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
   });
 
   const tenantName = computed(() => metaQuery.data.value?.tenant.name ?? "");
-  const statuses = computed(() => metaQuery.data.value?.statuses ?? []);
+  const statuses = computed<StatusDefinition[]>(() => metaQuery.data.value?.statuses ?? []);
   const priorities = computed(() =>
     metaQuery.data.value?.priorities?.length
       ? metaQuery.data.value.priorities
       : [...FALLBACK_PRIORITIES],
   );
   const issues = computed(() => issuesQuery.data.value?.items ?? []);
-  const columns = computed(() => buildColumns(statuses.value, issues.value));
+  const allColumns = computed(() => buildColumns(statuses.value, issues.value));
+  /**
+   * Columns actually rendered.
+   *
+   * `FR-12` (column hiding) lands in M3-02; the store field exists now so the
+   * filter has a home. A column the metadata did not describe has no entry to
+   * hide by, so it always renders.
+   */
+  const columns = computed(() => {
+    const hidden = new Set(ui.hiddenColumns);
+    return allColumns.value.filter((column) => !hidden.has(column.key));
+  });
   const total = computed(() => issuesQuery.data.value?.total ?? 0);
 
   const isPending = computed(
@@ -338,6 +367,129 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     }
   }
 
+  /** Opens the detail panel; the panel itself lands with M2-01. */
+  function openIssue(issue: Issue): void {
+    if (!isDraggableIssue(issue)) {
+      return;
+    }
+    ui.openIssue(issue.id);
+  }
+
+  /** Highlights the column a drag is hovering, or clears it with `null`. */
+  function setDragOverColumn(columnKey: string | null): void {
+    ui.setDragOverColumn(columnKey);
+  }
+
+  /**
+   * Applies a drop reported by a column's Sortable list.
+   *
+   * The cache is updated immediately and the request is queued behind any move
+   * already in flight for the same issue. A rejected move puts the card back
+   * where it was and refreshes the list rather than trusting a stale cache.
+   */
+  function submitDrop(drop: BoardDrop): void {
+    if (readOnly.value) {
+      ui.setActionError("本地 API 不可用，暂时无法移动任务。");
+      return;
+    }
+
+    const queryKey = keys.issues(tenantId.value, filters);
+    const cached = queryClient.getQueryData<IssueListCache>(queryKey);
+    if (!cached) {
+      return;
+    }
+
+    const outcome = resolveDrop(cached.items, drop, statuses.value.map((item) => item.key));
+    if (outcome.kind === "stale") {
+      ui.setActionError(`移动失败：${outcome.reason}。`);
+      void reconcile();
+      return;
+    }
+    if (outcome.kind === "noop") {
+      return;
+    }
+
+    enqueueMove(queryKey, outcome.slot);
+  }
+
+  /**
+   * Runs one move and its cache updates, serialized per issue.
+   *
+   * The snapshot for a rollback is taken inside the chain, right before the
+   * optimistic write, so it reflects any earlier move that already settled.
+   */
+  function enqueueMove(
+    queryKey: ReturnType<typeof keys.issues>,
+    slot: DropSlot,
+  ): void {
+    const previous = moveChains.get(slot.issueId) ?? Promise.resolve();
+    const next = previous.then(() => runMove(queryKey, slot));
+    moveChains.set(slot.issueId, next);
+    void next.finally(() => {
+      if (moveChains.get(slot.issueId) === next) {
+        moveChains.delete(slot.issueId);
+      }
+    });
+  }
+
+  async function runMove(
+    queryKey: ReturnType<typeof keys.issues>,
+    slot: DropSlot,
+  ): Promise<void> {
+    // Later drops for the same card make the earlier anchors meaningless.
+    const current = queryClient.getQueryData<IssueListCache>(queryKey)?.items
+      .find((issue) => issue.id === slot.issueId);
+    // The card can be gone if an archive finished first; nothing to move.
+    if (!current || !isDraggableIssue(current)) {
+      return;
+    }
+
+    queryClient.setQueryData(queryKey, (previous: IssueListCache | undefined) =>
+      previous
+        ? { ...previous, items: applyDrop(previous.items, slot) }
+        : previous,
+    );
+
+    try {
+      const result = await moveIssue(slot.issueId, {
+        status: slot.status,
+        before_id: slot.beforeId,
+        after_id: slot.afterId,
+        expected_status: current.status,
+        expected_revision: current.revision,
+      });
+      queryClient.setQueryData(queryKey, (previous: IssueListCache | undefined) =>
+        previous
+          ? { ...previous, items: applyMoveResponse(previous.items, result) }
+          : previous,
+      );
+      // A rebalance renumbered the column; the response only lists siblings,
+      // so a refetch keeps every other position honest. Ordinary moves are
+      // already fully described by the optimistic update and its echo.
+      if (result.sibling_updates.length > 0) {
+        void reconcile();
+      }
+    } catch (error) {
+      rollbackPlacement(queryKey, current);
+      ui.setActionError(`移动失败，请重试：${errorMessage(error)}`);
+      // A 409 means the column changed under us; either way, the server is the
+      // only trustworthy order after a rejected move, so refresh the board.
+      void reconcile();
+    }
+  }
+
+  /** Puts the card back where it stood before the rejected move. */
+  function rollbackPlacement(
+    queryKey: ReturnType<typeof keys.issues>,
+    previous: Issue,
+  ): void {
+    queryClient.setQueryData(queryKey, (list: IssueListCache | undefined) =>
+      list
+        ? { ...list, items: rollbackPlacementInList(list.items, previous) }
+        : list,
+    );
+  }
+
   /**
    * Refetches the list in the background after a successful write.
    *
@@ -369,6 +521,8 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     archiving,
     createErrors,
     editErrors,
+    openIssueId: computed(() => ui.openIssueId),
+    dragOverColumn: computed(() => ui.dragOverColumn),
     // Actions
     retryAll,
     openColumnCreator,
@@ -377,6 +531,10 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     submitCreate,
     submitEdit,
     submitArchive,
+    openIssue,
+    closeIssue: () => ui.closeIssue(),
+    submitDrop,
+    setDragOverColumn,
   };
 }
 

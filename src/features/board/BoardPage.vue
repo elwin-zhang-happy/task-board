@@ -20,6 +20,8 @@ const {
   archiving,
   createErrors,
   editErrors,
+  openIssueId,
+  dragOverColumn,
   retryAll,
   openColumnCreator,
   openTopCreator,
@@ -27,6 +29,10 @@ const {
   submitCreate,
   submitEdit,
   submitArchive,
+  openIssue,
+  closeIssue,
+  submitDrop,
+  setDragOverColumn,
 } = useBoard();
 </script>
 
@@ -83,9 +89,12 @@ const {
             :creating="ui.creatingColumn === column.key"
             :editing-id="ui.editingIssueId"
             :archiving-id="ui.archivingIssueId"
+            :open-id="openIssueId"
             :creating-busy="creating"
             :saving="savingIssueId !== null"
             :archiving="archiving"
+            :read-only="readOnly"
+            :drag-over="dragOverColumn"
             :create-errors="createErrors"
             :edit-errors="editErrors"
             @start-create="openColumnCreator"
@@ -97,10 +106,23 @@ const {
             @archive="(issue) => ui.requestArchive(issue.id)"
             @confirm-archive="submitArchive"
             @cancel-archive="ui.cancelArchive()"
+            @open="openIssue"
+            @drop="submitDrop"
+            @drag-over="setDragOverColumn"
+            @drag-out="setDragOverColumn(null)"
           />
         </div>
       </template>
     </main>
+
+    <!--
+      Detail panel slot. M1-02 only needs the "open" action to work end to end;
+      the panel's content lands in M2-01, which owns IssuePanel.vue.
+    -->
+    <aside v-if="openIssueId" class="issue-panel-placeholder" aria-label="任务详情">
+      <p>详情面板将在 M2-01 实现。</p>
+      <button type="button" @click="closeIssue">关闭</button>
+    </aside>
 
     <footer class="footer">
       <span>{{ total }} 个任务</span>
@@ -331,6 +353,36 @@ h1 {
   height: 100%;
   align-items: stretch;
   gap: 14px;
+  /* The request asks for horizontal-only scrolling; wide boards pan aside. */
+  min-width: min-content;
+}
+
+.issue-panel-placeholder {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.issue-panel-placeholder p {
+  margin: 0;
+}
+
+.issue-panel-placeholder button {
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text);
+  background: var(--surface-soft);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
 }
 
 .footer {

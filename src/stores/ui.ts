@@ -17,6 +17,18 @@ export const useUiStore = defineStore("ui", {
     editingIssueId: null as string | null,
     /** Issue id awaiting archive confirmation, or `null`. */
     archivingIssueId: null as string | null,
+    /** Issue id whose detail panel is open, or `null`. M2-01 owns the content. */
+    openIssueId: null as string | null,
+    /** Status key a dragged card is currently hovering over, or `null`. */
+    dragOverColumn: null as string | null,
+    /**
+     * Status keys hidden from the board.
+     *
+     * Reserved for `FR-12`: M3-02 owns the toggle UI and the localStorage
+     * persistence, so nothing writes here yet and the board renders every
+     * column the metadata describes.
+     */
+    hiddenColumns: [] as string[],
     /** Last operation failure, shown in a banner above the board. */
     actionError: "" as string,
   }),
@@ -24,6 +36,7 @@ export const useUiStore = defineStore("ui", {
     /** Opens a creator for `columnKey`; `null` means the toolbar's `todo` creator. */
     startCreate(columnKey: string | null) {
       this.actionError = "";
+      this.openIssueId = null;
       this.creatingColumn = columnKey;
       this.creatingAtTop = columnKey === null;
     },
@@ -36,6 +49,7 @@ export const useUiStore = defineStore("ui", {
     startEdit(issueId: string) {
       this.actionError = "";
       this.editingIssueId = issueId;
+      this.openIssueId = null;
       this.creatingColumn = null;
       this.creatingAtTop = false;
     },
@@ -51,6 +65,23 @@ export const useUiStore = defineStore("ui", {
     /** Dismisses the archive confirmation. */
     cancelArchive() {
       this.archivingIssueId = null;
+    },
+    /** Opens the detail panel for `issueId`, closing any transient control. */
+    openIssue(issueId: string) {
+      this.actionError = "";
+      this.openIssueId = issueId;
+      this.editingIssueId = null;
+      this.archivingIssueId = null;
+      this.creatingColumn = null;
+      this.creatingAtTop = false;
+    },
+    /** Closes the detail panel. */
+    closeIssue() {
+      this.openIssueId = null;
+    },
+    /** Records which column a drag is hovering, or clears it with `null`. */
+    setDragOverColumn(columnKey: string | null) {
+      this.dragOverColumn = columnKey;
     },
     /** Records an operation failure for visible feedback. */
     setActionError(message: string) {

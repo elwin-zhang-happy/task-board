@@ -92,7 +92,7 @@ pub fn position_between(before: Option<f64>, after: Option<f64>) -> Option<f64>;
 
 ## 验证记录
 
-- `cargo test -p task-board-backend --offline`：107 个测试通过；move 相关覆盖空列、列首/列尾/中间、25 次同槽位插入触发重排、跨租户 issue 与锚点、自身/重复锚点、缺失/非法 status、幂等、`position_conflict` 各分支、删除邻居、`expected_revision` / `expected_status`、归档 issue、租户隔离、重启后顺序、重排不改 sibling revision、两组并发移动。
+- `cargo test -p task-board-backend --offline`：107 个测试通过（补丁后 108 个）；move 相关覆盖空列、列首/列尾/中间、25 次同槽位插入触发重排、跨租户 issue 与锚点、自身/重复锚点、缺失/非法 status、幂等、`position_conflict` 各分支、删除邻居、`expected_revision` / `expected_status`、归档 issue、租户隔离、重启后顺序、重排不改 sibling revision、两组并发移动。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features --offline -- -D warnings`：通过。
 - 真实 server 冒烟（临时库 + `--token`）：空列 move 2024→1024、同列插入列首得 0、列表顺序正确；自身锚点 422、未知锚点 404、`expected_revision` 不匹配 409 `revision_conflict`、重放同一请求返回同一 issue；`sibling_updates` 在未触发重排时为空。
 
@@ -101,7 +101,21 @@ pub fn position_between(before: Option<f64>, after: Option<f64>) -> Option<f64>;
 - `labels` 仍固定返回 `[]`（M3-01 实现）。
 - 409 的稳定机器码：乐观并发为 `revision_conflict`（沿用 M0-04），位置失效为 `position_conflict`。
 
+## 补充修正（M1-02 期间发现）
+
+同列内**从下方拖到上方**时，卡片曾原地不动却被当作「已在目标槽位」的重放：
+
+- `service.rs` 的 `insertion_index` 用 `position()` 取「第一张排在目标卡之前的卡」
+  的下标，正确语义应是「排在目标卡之前的卡片数量」。列首的卡片总会让下标算成 0，
+  于是任何位于列首下方的卡片都被误判为已在列首槽位。
+- 改为 `filter(...).count()`，返回卡片在「含自身」的列表中的真实下标。
+- 新增集成测试 `move_reorders_within_the_same_column`（同列上移、下移、重放幂等）。
+  既有测试只覆盖「从其他列移入」，因此未发现该缺陷。
+- 对外契约不变：`before_id` / `after_id` 的语义、409 机器码、重放幂等、
+  `sibling_updates` 行为都与上文一致。
+
 ## 风险
 
 - 不要在前端计算 position；前端只上报邻居。
 - 重排只影响同一租户同一列，不要全表更新。
+- 同列移动的重放判定依赖「含自身下标」，修改该函数时要用同列上移/下移用例回归。

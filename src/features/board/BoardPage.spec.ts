@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
+import { nextTick } from "vue";
 import { createPinia } from "pinia";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
@@ -45,6 +46,7 @@ const apiMock = vi.hoisted(() => ({
   createIssue: vi.fn(),
   updateIssue: vi.fn(),
   archiveIssue: vi.fn(),
+  moveIssue: vi.fn(),
   getMeta: vi.fn(),
   getHealth: vi.fn(),
   resolveApiConfig: vi.fn(),
@@ -59,6 +61,7 @@ vi.mock("../../api/issues", async (importOriginal) => {
     createIssue: apiMock.createIssue,
     updateIssue: apiMock.updateIssue,
     archiveIssue: apiMock.archiveIssue,
+    moveIssue: apiMock.moveIssue,
   };
 });
 
@@ -76,16 +79,21 @@ vi.mock("../../api/config", () => ({
   resetApiConfig: apiMock.resetApiConfig,
 }));
 
+/** The wrapper mounted by the current test, unmounted in `afterEach`. */
+let activeWrapper: ReturnType<typeof mountBoard> | undefined;
+
 function mountBoard() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 0, gcTime: Infinity } },
   });
-  return mount(BoardPage, {
+  const wrapper = mount(BoardPage, {
     global: {
       plugins: [createPinia(), [VueQueryPlugin, { queryClient }]],
     },
     attachTo: document.body,
   });
+  activeWrapper = wrapper;
+  return wrapper;
 }
 
 /**
@@ -99,6 +107,7 @@ class FakeBackend {
   items: Issue[] = [];
   createError: unknown;
   archiveError: unknown;
+  moveError: unknown;
   private nextNumber = 1;
 
   list(): { items: Issue[]; total: number } {
@@ -142,14 +151,133 @@ class FakeBackend {
     this.items = this.items.filter((item) => item.id !== id);
     return { ...existing, archived_at: "2026-11-28T00:00:00Z" };
   }
+
+  /** Mirrors the backend: the moved card lands between its anchors. */
+  async move(
+    id: string,
+    input: {
+      status: string;
+      before_id: string | null;
+      after_id: string | null;
+      expected_status?: string;
+      expected_revision?: number;
+    },
+  ): Promise<{ issue: Issue; sibling_updates: { id: string; position: number }[] }> {
+    if (this.moveError) {
+      throw this.moveError;
+    }
+    const existing = this.items.find((item) => item.id === id);
+    if (!existing) {
+      throw new Error(`missing issue ${id}`);
+    }
+    const column = this.items
+      .filter((item) => item.status === input.status && item.id !== id)
+      .sort((left, right) => left.position - right.position);
+    const before = column.find((item) => item.id === input.before_id);
+    const after = column.find((item) => item.id === input.after_id);
+    let position: number;
+    if (before && after) {
+      position = (before.position + after.position) / 2;
+    } else if (before) {
+      position = before.position + 1024;
+    } else if (after) {
+      position = after.position - 1024;
+    } else {
+      position = 1024;
+    }
+    const moved = {
+      ...existing,
+      status: input.status,
+      position,
+      revision: existing.revision + 1,
+    };
+    this.items = this.items.map((item) => (item.id === id ? moved : item));
+    return { issue: moved, sibling_updates: [] };
+  }
 }
 
 const backend = new FakeBackend();
+
+/**
+ * Finds the mounted Sortable instance for a column's card list.
+ *
+ * Drag gestures are simulated at the Sortable level rather than through
+ * pointer events: happy-dom has no layout, so SortableJS's hit-testing cannot
+ * run, but its `onEnd` contract — item, from/to containers, target index —
+ * is exactly what the component consumes.
+ *
+ * SortableJS stashes itself on the list element under a timestamped key
+ * (`"Sortable" + Date.now()`), so the instance is found by that prefix.
+ */
+function sortableFor(wrapper: ReturnType<typeof mountBoard>, columnLabel: string) {
+  const body = wrapper.find(`section[aria-label="${columnLabel}"] .column-body`);
+  const element = body.element as unknown as Record<string, unknown>;
+  const key = Object.keys(element).find((name) => name.startsWith("Sortable"));
+  const sortable = key ? (element[key] as { options: { onEnd?: (event: Record<string, unknown>) => void } }) : undefined;
+  if (!sortable) {
+    throw new Error(`no Sortable found for column ${columnLabel}`);
+  }
+  return sortable;
+}
+
+/**
+ * Simulates a drop by handing Sortable its `end` event.
+ *
+ * The shape mirrors what SortableJS really dispatches: `item` is the dragged
+ * card element (read back through `data-issue-id`), and `from`/`to` are the
+ * list containers, which carry `data-status`. The gesture's settle is the
+ * caller's job: a test that holds a request open must not settle, or the next
+ * gesture would race the response.
+ */
+async function gesture(
+  wrapper: ReturnType<typeof mountBoard>,
+  options: {
+    issueId: string;
+    fromLabel: string;
+    toLabel: string;
+    newIndex: number;
+  },
+): Promise<void> {
+  const from = wrapper.find(`section[aria-label="${options.fromLabel}"] .column-body`);
+  const to = wrapper.find(`section[aria-label="${options.toLabel}"] .column-body`);
+  // A real drag moves the card node into the target list and the library then
+  // restores it into the source list before `onEnd`, so `item` is a live
+  // element that really sits in the source list at callback time.
+  const card = wrapper
+    .find(`section[aria-label="${options.fromLabel}"]`)
+    .findAll("article.card")
+    .find((element) => element.attributes("data-issue-id") === options.issueId);
+  sortableFor(wrapper, options.fromLabel).options.onEnd?.({
+    item: card?.element ?? null,
+    from: from.element,
+    to: to.element,
+    newDraggableIndex: options.newIndex,
+  });
+  // The dev server flushes microtasks between pointer events too; one tick
+  // applies the optimistic update without waiting for a request.
+  await nextTick();
+}
+
+/** Simulates a drop and waits for the resulting request and refetch to settle. */
+async function drag(
+  wrapper: ReturnType<typeof mountBoard>,
+  options: {
+    issueId: string;
+    fromLabel: string;
+    toLabel: string;
+    newIndex: number;
+  },
+): Promise<void> {
+  await gesture(wrapper, options);
+  await flushPromises();
+  await flushPromises();
+}
 
 function seed(items: Issue[]): void {
   backend.items = items;
   backend.createError = undefined;
   backend.archiveError = undefined;
+  backend.moveError = undefined;
 }
 
 beforeEach(() => {
@@ -169,13 +297,30 @@ beforeEach(() => {
     backend.update(id, patch),
   );
   apiMock.archiveIssue.mockImplementation((id: string) => backend.archive(id));
+  apiMock.moveIssue.mockImplementation(
+    (
+      id: string,
+      input: {
+        status: string;
+        before_id: string | null;
+        after_id: string | null;
+        expected_status?: string;
+        expected_revision?: number;
+      },
+    ) => backend.move(id, input),
+  );
 });
 
 afterEach(() => {
+  // Unmount first: each mounted board owns a live Sortable per column, and
+  // leaving them attached would leak document-level listeners into later tests.
+  activeWrapper?.unmount();
+  activeWrapper = undefined;
   apiMock.listIssues.mockReset();
   apiMock.createIssue.mockReset();
   apiMock.updateIssue.mockReset();
   apiMock.archiveIssue.mockReset();
+  apiMock.moveIssue.mockReset();
   apiMock.getMeta.mockReset();
   apiMock.getHealth.mockReset();
   apiMock.resolveApiConfig.mockReset();
@@ -401,5 +546,296 @@ describe("BoardPage", () => {
       "用户输入的内容",
     );
     expect(wrapper.find(".field-error").text()).toBe("too_long");
+  });
+});
+
+describe("BoardPage drag and drop", () => {
+  it("moves a card across columns and posts the reported neighbours", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, position: 1024 }),
+      makeIssue({ id: "b", status: "todo", number: 2, position: 2048 }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await drag(wrapper, { issueId: "a", fromLabel: "待开始", toLabel: "进行中", newIndex: 0 });
+
+    expect(apiMock.moveIssue).toHaveBeenCalledTimes(1);
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({
+        status: "in_progress",
+        before_id: null,
+        after_id: null,
+        expected_status: "todo",
+      }),
+    );
+
+    const inProgress = wrapper.find('section[aria-label="进行中"]');
+    expect(inProgress.findAll("article.card")).toHaveLength(1);
+    expect(inProgress.find("article.card").text()).toContain("Issue a");
+    expect(wrapper.find('section[aria-label="待开始"]').findAll("article.card")).toHaveLength(1);
+  });
+
+  it("leaves the moved card in exactly one column after a cross-column drop", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, position: 1024 }),
+      makeIssue({ id: "b", status: "todo", number: 2, position: 2048 }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await drag(wrapper, { issueId: "a", fromLabel: "待开始", toLabel: "进行中", newIndex: 0 });
+    await flushPromises();
+
+    // A real drop leaves a stale node in the source list unless the column
+    // removes it; the card then renders twice until a reload. happy-dom's
+    // renderer happens to drop that node on its own, so this test guards the
+    // invariant rather than reproducing the browser-only failure.
+    const total = wrapper
+      .findAll('section[aria-label] article.card')
+      .filter((card) => card.attributes("data-issue-id") === "a");
+    expect(total).toHaveLength(1);
+    expect(total[0]!.element.closest("section")?.getAttribute("aria-label")).toBe("进行中");
+  });
+
+  it("reports the cards above and below the drop slot when reordering a column", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, position: 1024 }),
+      makeIssue({ id: "b", status: "todo", number: 2, position: 2048 }),
+      makeIssue({ id: "c", status: "todo", number: 3, position: 3072 }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    // Drag "a" to the bottom of the same column: index 2 without "a".
+    await drag(wrapper, { issueId: "a", fromLabel: "待开始", toLabel: "待开始", newIndex: 2 });
+
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ status: "todo", before_id: "c", after_id: null }),
+    );
+
+    const todo = wrapper.find('section[aria-label="待开始"]');
+    expect(todo.findAll("article.card").map((card) => card.attributes("aria-label"))).toEqual([
+      expect.stringContaining("Issue b"),
+      expect.stringContaining("Issue c"),
+      expect.stringContaining("Issue a"),
+    ]);
+  });
+
+  it("does not call the API when a card is dropped back where it started", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, position: 1024 }),
+      makeIssue({ id: "b", status: "todo", number: 2, position: 2048 }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await drag(wrapper, { issueId: "b", fromLabel: "待开始", toLabel: "待开始", newIndex: 1 });
+
+    expect(apiMock.moveIssue).not.toHaveBeenCalled();
+  });
+
+  it("puts the card back and shows a message when the move is rejected", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, position: 1024 }),
+      makeIssue({ id: "b", status: "todo", number: 2, position: 2048 }),
+    ]);
+    backend.moveError = new ApiError({
+      status: 409,
+      code: "position_conflict",
+      message: "Issue position is stale",
+    });
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await drag(wrapper, { issueId: "a", fromLabel: "待开始", toLabel: "进行中", newIndex: 0 });
+    await flushPromises();
+
+    // Back in its original column, at its original order.
+    const todo = wrapper.find('section[aria-label="待开始"]');
+    expect(todo.findAll("article.card").map((card) => card.attributes("aria-label"))).toEqual([
+      expect.stringContaining("Issue a"),
+      expect.stringContaining("Issue b"),
+    ]);
+    expect(wrapper.find('section[aria-label="进行中"]').findAll("article.card")).toHaveLength(0);
+    expect(wrapper.find(".action-error").text()).toContain("移动失败，请重试");
+  });
+
+  it("serializes rapid drags of the same card instead of interleaving them", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, position: 1024 })]);
+
+    // Hold the first request open so the second drag arrives while it runs.
+    let releaseFirst: () => void = () => {};
+    const firstRequest = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    apiMock.moveIssue.mockImplementationOnce(async () => {
+      await firstRequest;
+      return backend.move("a", {
+        status: "in_progress",
+        before_id: null,
+        after_id: null,
+      });
+    });
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    // First gesture applies its optimistic update and starts the request, but
+    // does not settle: the request is held open.
+    await gesture(wrapper, { issueId: "a", fromLabel: "待开始", toLabel: "进行中", newIndex: 0 });
+    const cached = wrapper.find('section[aria-label="进行中"]');
+    expect(cached.findAll("article.card")).toHaveLength(1);
+    await nextTick();
+
+    // The card now renders in its optimistic column, so the second drag starts
+    // there — a real second drag sees the same thing.
+    await gesture(wrapper, { issueId: "a", fromLabel: "进行中", toLabel: "已完成", newIndex: 0 });
+
+    // Only the first request is in flight; the second is queued behind it.
+    expect(apiMock.moveIssue).toHaveBeenCalledTimes(1);
+
+    releaseFirst();
+    await flushPromises();
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.moveIssue).toHaveBeenCalledTimes(2);
+    expect(apiMock.moveIssue.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ status: "done", before_id: null, after_id: null }),
+    );
+  });
+
+  it("moves a card dropped on an empty column", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, position: 1024 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    expect(wrapper.find('section[aria-label="已完成"]').find(".empty").exists()).toBe(true);
+
+    await drag(wrapper, { issueId: "a", fromLabel: "待开始", toLabel: "已完成", newIndex: 0 });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ status: "done", before_id: null, after_id: null }),
+    );
+
+    // The target column's derived state is what the next render reads; the DOM
+    // alone cannot tell, because Sortable has already moved the card node.
+    const done = wrapper.find('section[aria-label="已完成"]');
+    expect(done.find(".count").text()).toBe("1");
+    expect(done.find(".empty").exists()).toBe(false);
+  });
+});
+
+describe("BoardPage card interaction", () => {
+  it("opens the detail panel when a card is clicked", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("article.card").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(true);
+  });
+
+  it("makes cards focusable and opens them from the keyboard", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    const card = wrapper.find("article.card");
+    expect(card.attributes("tabindex")).toBe("0");
+
+    await card.trigger("keydown", { key: "Enter" });
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(true);
+
+    await wrapper.find("aside button").trigger("click");
+
+    await card.trigger("keydown", { key: " " });
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(true);
+  });
+
+  it("does not open the panel from the card's action buttons", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    const editButton = wrapper.findAll("button").find((button) => button.text() === "编辑");
+    await editButton!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(false);
+    expect(wrapper.find("form.editor").exists()).toBe(true);
+  });
+
+  it("starts drags from the grip and never from the card's controls", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    const sortable = sortableFor(wrapper, "待开始") as unknown as {
+      options: { filter: string; handle: string };
+    };
+    const { filter, handle } = sortable.options;
+
+    /** Mirrors SortableJS's filter check: walk outward from the press target. */
+    function filtered(target: Element | null, container: Element): boolean {
+      return filter.split(",").some((part) => {
+        let node: Element | null = target;
+        while (node && node !== container) {
+          if (node.matches(part.trim())) {
+            return true;
+          }
+          node = node.parentElement;
+        }
+        return false;
+      });
+    }
+
+    /** Mirrors SortableJS's handle check. */
+    function onHandle(target: Element | null, container: Element): boolean {
+      let node: Element | null = target;
+      while (node && node !== container) {
+        if (node.matches(handle)) {
+          return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    }
+
+    const section = wrapper.find('section[aria-label="待开始"]').element;
+    const card = wrapper.find("article.card").element;
+    const grip = wrapper.find(".drag-handle").element;
+    const editButton = wrapper.find('section[aria-label="待开始"] button.edit').element;
+
+    // A press on the grip starts a drag; the grip itself is not filtered.
+    expect(onHandle(grip, section)).toBe(true);
+    expect(filtered(grip, section)).toBe(false);
+    // The card body is not a drag handle, so it stays a click target.
+    expect(onHandle(card, section)).toBe(false);
+    // A press on 编辑 must not start a drag or become filtered into one.
+    expect(onHandle(editButton, section)).toBe(false);
+    expect(filtered(editButton, section)).toBe(true);
   });
 });
