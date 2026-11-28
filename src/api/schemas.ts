@@ -106,6 +106,17 @@ export const moveResultSchema = z.object({
   sibling_updates: z.array(siblingUpdateSchema),
 });
 
+/** One full-text search result: the issue plus its highlighted excerpt. */
+export const searchHitSchema = z.object({
+  issue: issueSchema,
+  snippet: z.string(),
+});
+
+/** Response body of `GET /api/search`. */
+export const searchResponseSchema = z.object({
+  items: z.array(searchHitSchema),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -119,3 +130,5 @@ export type Issue = z.infer<typeof issueSchema>;
 export type IssueList = z.infer<typeof issueListSchema>;
 export type SiblingUpdate = z.infer<typeof siblingUpdateSchema>;
 export type MoveResult = z.infer<typeof moveResultSchema>;
+export type SearchHit = z.infer<typeof searchHitSchema>;
+export type SearchResponse = z.infer<typeof searchResponseSchema>;
