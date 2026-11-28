@@ -533,24 +533,35 @@ mod tests {
         let app = crate::router(state.clone());
         let id = make_agent(&app, LOCAL_TENANT_ID, fixture.agent_body("Busy")).await;
 
-        // V1.1-02 owns the real table; this minimal copy proves the guard.
-        query(
-            "CREATE TABLE run (
-                id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL,
-                agent_id TEXT NOT NULL,
-                status TEXT NOT NULL
-            )",
+        let (status, issue) = send(
+            app.clone(),
+            request(
+                Method::POST,
+                "/api/issues",
+                LOCAL_TENANT_ID,
+                Some(json!({ "title": "Active run" })),
+            ),
         )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let issue_id = issue["id"]
+            .as_str()
+            .expect("created issue should have an id");
+
+        query(
+            "INSERT INTO run \
+             (id, tenant_id, issue_id, agent_id, status, prompt, previous_status, \
+              issue_revision, created_at, updated_at) \
+             VALUES ('run-1', ?, ?, ?, 'queued', 'prompt', 'backlog', 0, ?, ?)",
+        )
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind(issue_id)
+        .bind(&id)
+        .bind("2026-11-29T00:00:00Z")
+        .bind("2026-11-29T00:00:00Z")
         .execute(&state.pool)
         .await
-        .expect("run table should be created");
-        query("INSERT INTO run (id, tenant_id, agent_id, status) VALUES ('run-1', ?, ?, 'queued')")
-            .bind(LOCAL_TENANT_ID.to_string())
-            .bind(&id)
-            .execute(&state.pool)
-            .await
-            .expect("queued run should be inserted");
+        .expect("queued run should be inserted");
 
         let (status, payload) = delete_agent(&app, LOCAL_TENANT_ID, &id).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -560,6 +571,17 @@ mod tests {
             .execute(&state.pool)
             .await
             .expect("run should be finished");
+        let (status, payload) = delete_agent(&app, LOCAL_TENANT_ID, &id).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            payload["error"]["code"], "agent_has_runs",
+            "history keeps the agent alive; the user should disable it"
+        );
+
+        query("DELETE FROM run WHERE id = 'run-1'")
+            .execute(&state.pool)
+            .await
+            .expect("run history should be removable in the test");
         let (status, _) = delete_agent(&app, LOCAL_TENANT_ID, &id).await;
         assert_eq!(status, StatusCode::OK);
     }

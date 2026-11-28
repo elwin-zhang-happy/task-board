@@ -2,10 +2,15 @@ mod api_config;
 mod httpd;
 mod state;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use backend::{
     AppState,
+    modules::runs::RunService,
     platform::{auth::ApiToken, config::AppConfig, tenant::LOCAL_TENANT_ID},
 };
 use tauri::{AppHandle, Manager, RunEvent};
@@ -72,9 +77,30 @@ pub fn run() {
 
     app.run(|app, event| {
         if matches!(event, RunEvent::ExitRequested { .. }) {
+            shutdown_runs(app);
             httpd::stop(app);
         }
     });
+}
+
+/// Marks active runs interrupted before the process exits.
+///
+/// Startup recovery covers hard kills; this makes a graceful exit produce the
+/// same state immediately.
+fn shutdown_runs(app: &AppHandle) {
+    let Some(runs) = app.try_state::<Arc<RunService>>() else {
+        return;
+    };
+    let manager = Arc::clone(&runs);
+    let reconciled = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), manager.shutdown()).await
+    });
+
+    match reconciled {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "failed to reconcile runs on exit"),
+        Err(_) => tracing::warn!("timed out reconciling runs on exit"),
+    }
 }
 
 async fn start_api(app: &AppHandle, config: AppConfig) -> Result<ApiConfig, String> {
@@ -84,6 +110,7 @@ async fn start_api(app: &AppHandle, config: AppConfig) -> Result<ApiConfig, Stri
         .await
         .map_err(|error| format!("failed to initialize backend: {error}"))?;
     let token = backend_state.api_token().expose().to_owned();
+    app.manage(Arc::clone(&backend_state.runs));
     let port = httpd::start(app, backend::router(backend_state)).await?;
 
     Ok(ApiConfig::new(port, token, LOCAL_TENANT_ID.to_string()))

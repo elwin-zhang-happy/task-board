@@ -1,0 +1,973 @@
+//! HTTP routes for runs.
+
+use axum::{
+    Json, Router,
+    extract::{Extension, Path, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+
+use crate::{
+    AppState,
+    modules::runs::dto::{ListRunsQuery, Run, RunList, TriggerRun},
+    platform::{
+        error::AppError,
+        extract::{ApiJson, ApiQuery},
+        tenant::TenantId,
+    },
+};
+
+/// Returns the run routes.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/issues/{id}/run", post(trigger))
+        .route("/api/runs", get(list))
+        .route("/api/runs/{id}", get(get_one))
+        .route("/api/runs/{id}/cancel", post(cancel))
+}
+
+async fn trigger(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<TriggerRun>,
+) -> Result<(StatusCode, Json<Run>), AppError> {
+    let run = state.runs.trigger(tenant, &id, input.agent_id).await?;
+    Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+async fn list(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    ApiQuery(query): ApiQuery<ListRunsQuery>,
+) -> Result<Json<RunList>, AppError> {
+    Ok(Json(state.runs.list(tenant, query).await?))
+}
+
+async fn get_one(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<Json<Run>, AppError> {
+    Ok(Json(state.runs.get(tenant, &id).await?))
+}
+
+async fn cancel(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<Json<Run>, AppError> {
+    Ok(Json(state.runs.cancel(tenant, &id).await?))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use axum::{Router, http::Method};
+    use serde_json::{Value, json};
+    use sqlx::query::query;
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        AppState,
+        modules::runs::executor::{RunContext, RunExecutor, RunFuture, RunOutcome},
+        platform::{
+            auth::ApiToken,
+            config::AppConfig,
+            tenant::{LOCAL_TENANT_ID, TenantId},
+        },
+        test_support::{self, TOKEN, request, send, state},
+    };
+
+    const TENANT2: TenantId = TenantId(Uuid::from_u128(2));
+
+    /// A temporary git working tree plus an executable fake CLI.
+    struct Fixture {
+        _temp_dir: TempDir,
+        repo: PathBuf,
+        cli: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+            let repo = temp_dir.path().join("repo");
+            fs::create_dir_all(repo.join(".git")).expect("git directory should be created");
+
+            let bin_dir = temp_dir.path().join("bin");
+            fs::create_dir_all(&bin_dir).expect("bin directory should be created");
+            let cli = bin_dir.join("claude");
+            fs::write(&cli, "#!/bin/sh\necho '9.9.9 (fake)'\n")
+                .expect("fake CLI should be written");
+            let mut permissions = fs::metadata(&cli)
+                .expect("fake CLI should exist")
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&cli, permissions).expect("fake CLI should be executable");
+
+            Self {
+                _temp_dir: temp_dir,
+                repo,
+                cli,
+            }
+        }
+
+        fn repo_path(&self) -> &str {
+            self.repo.to_str().expect("repo path is UTF-8")
+        }
+
+        fn cli_path(&self) -> &str {
+            self.cli.to_str().expect("CLI path is UTF-8")
+        }
+    }
+
+    /// Executor that records which runs reached it and then holds them until
+    /// they are cancelled.
+    #[derive(Default)]
+    struct RecordingExecutor {
+        executed: Mutex<Vec<String>>,
+    }
+
+    impl RunExecutor for RecordingExecutor {
+        fn execute(&self, mut context: RunContext) -> RunFuture {
+            self.executed
+                .lock()
+                .expect("execution log should lock")
+                .push(context.run_id.clone());
+
+            Box::pin(async move {
+                loop {
+                    if *context.cancel.borrow() {
+                        return RunOutcome::cancelled();
+                    }
+                    if context.cancel.changed().await.is_err() {
+                        return RunOutcome::cancelled();
+                    }
+                }
+            })
+        }
+    }
+
+    struct SucceedingExecutor;
+
+    impl RunExecutor for SucceedingExecutor {
+        fn execute(&self, _context: RunContext) -> RunFuture {
+            Box::pin(async { RunOutcome::succeeded() })
+        }
+    }
+
+    struct FailingExecutor;
+
+    impl RunExecutor for FailingExecutor {
+        fn execute(&self, _context: RunContext) -> RunFuture {
+            Box::pin(async { RunOutcome::failed("exit_nonzero", "the agent failed") })
+        }
+    }
+
+    async fn add_tenant(state: &AppState, tenant: TenantId) {
+        query(
+            "INSERT OR IGNORE INTO tenant (id, name, created_at) \
+             VALUES (?, 'Other', '2026-11-29T00:00:00Z')",
+        )
+        .bind(tenant.to_string())
+        .execute(&state.pool)
+        .await
+        .expect("tenant should be inserted");
+    }
+
+    async fn create_issue(app: &Router, tenant: TenantId, title: &str) -> String {
+        create_issue_in_status(app, tenant, title, None).await
+    }
+
+    async fn create_issue_in_status(
+        app: &Router,
+        tenant: TenantId,
+        title: &str,
+        status: Option<&str>,
+    ) -> String {
+        let mut body = json!({ "title": title });
+        if let Some(status) = status {
+            body["status"] = json!(status);
+        }
+        let (code, issue) = send(
+            app.clone(),
+            request(Method::POST, "/api/issues", tenant, Some(body)),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "issue setup failed: {issue}");
+        issue["id"]
+            .as_str()
+            .expect("created issue should have an id")
+            .to_owned()
+    }
+
+    async fn create_agent(
+        app: &Router,
+        tenant: TenantId,
+        fixture: &Fixture,
+        concurrency: i64,
+        timeout_secs: i64,
+    ) -> String {
+        let body = json!({
+            "name": "Runner",
+            "repo_path": fixture.repo_path(),
+            "cli_path": fixture.cli_path(),
+            "concurrency": concurrency,
+            "timeout_secs": timeout_secs,
+        });
+        let (code, agent) = send(
+            app.clone(),
+            request(Method::POST, "/api/agents", tenant, Some(body)),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "agent setup failed: {agent}");
+        agent["id"]
+            .as_str()
+            .expect("created agent should have an id")
+            .to_owned()
+    }
+
+    async fn trigger(
+        app: &Router,
+        tenant: TenantId,
+        issue_id: &str,
+        agent_id: &str,
+    ) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            request(
+                Method::POST,
+                &format!("/api/issues/{issue_id}/run"),
+                tenant,
+                Some(json!({ "agent_id": agent_id })),
+            ),
+        )
+        .await
+    }
+
+    async fn list_runs(app: &Router, tenant: TenantId, query: &str) -> (StatusCode, Value) {
+        let uri = if query.is_empty() {
+            "/api/runs".to_owned()
+        } else {
+            format!("/api/runs?{query}")
+        };
+        send(app.clone(), request(Method::GET, &uri, tenant, None)).await
+    }
+
+    async fn get_run(app: &Router, tenant: TenantId, id: &str) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            request(Method::GET, &format!("/api/runs/{id}"), tenant, None),
+        )
+        .await
+    }
+
+    async fn cancel_run(app: &Router, tenant: TenantId, id: &str) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            request(
+                Method::POST,
+                &format!("/api/runs/{id}/cancel"),
+                tenant,
+                None,
+            ),
+        )
+        .await
+    }
+
+    async fn issue_status(app: &Router, tenant: TenantId, id: &str) -> String {
+        let (code, issue) = send(
+            app.clone(),
+            request(Method::GET, &format!("/api/issues/{id}"), tenant, None),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "issue lookup failed: {issue}");
+        issue["status"]
+            .as_str()
+            .expect("issue should have a status")
+            .to_owned()
+    }
+
+    async fn move_issue(app: &Router, tenant: TenantId, id: &str, status: &str) -> StatusCode {
+        let (code, payload) = send(
+            app.clone(),
+            request(
+                Method::POST,
+                &format!("/api/issues/{id}/move"),
+                tenant,
+                Some(json!({ "status": status })),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "move failed: {payload}");
+        code
+    }
+
+    async fn list_comments(app: &Router, tenant: TenantId, issue_id: &str) -> Value {
+        let (code, payload) = send(
+            app.clone(),
+            request(
+                Method::GET,
+                &format!("/api/issues/{issue_id}/comments"),
+                tenant,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "comment lookup failed: {payload}");
+        payload
+    }
+
+    async fn wait_for_run(app: &Router, tenant: TenantId, run_id: &str, wanted: &[&str]) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let (code, run) = get_run(app, tenant, run_id).await;
+            assert_eq!(code, StatusCode::OK, "run lookup failed: {run}");
+            if wanted.contains(&run["status"].as_str().unwrap_or_default()) {
+                return run;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "run {run_id} did not reach {wanted:?}; last: {run}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_for_counts(
+        app: &Router,
+        tenant: TenantId,
+        running: usize,
+        queued: usize,
+    ) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let (code, list) = list_runs(app, tenant, "").await;
+            assert_eq!(code, StatusCode::OK);
+            let items = list["items"].as_array().expect("items should be an array");
+            let running_now = items
+                .iter()
+                .filter(|item| item["status"] == "running")
+                .count();
+            let queued_now = items
+                .iter()
+                .filter(|item| item["status"] == "queued")
+                .count();
+            if running_now == running && queued_now == queued {
+                return list;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wanted running={running} queued={queued}, got running={running_now} queued={queued_now}: {list}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn run_id(payload: &Value) -> String {
+        payload["id"]
+            .as_str()
+            .expect("run should have an id")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn concurrent_triggers_create_exactly_one_active_run() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Race").await;
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let app = app.clone();
+            let issue = issue.clone();
+            let agent = agent.clone();
+            tasks.push(tokio::spawn(async move {
+                trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await.0
+            }));
+        }
+
+        let mut accepted = 0;
+        let mut conflicts = 0;
+        for task in tasks {
+            match task.await.expect("trigger task should finish") {
+                StatusCode::ACCEPTED => accepted += 1,
+                StatusCode::CONFLICT => conflicts += 1,
+                other => panic!("unexpected trigger status {other}"),
+            }
+        }
+        assert_eq!(accepted, 1, "only one trigger may queue a run");
+        assert_eq!(conflicts, 2, "the other triggers must report a conflict");
+
+        let (code, list) = list_runs(&app, LOCAL_TENANT_ID, "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(list["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn queued_runs_do_not_touch_the_issue_until_they_start() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let issue_a = create_issue(&app, LOCAL_TENANT_ID, "A").await;
+        let issue_b = create_issue(&app, LOCAL_TENANT_ID, "B").await;
+        let issue_c = create_issue(&app, LOCAL_TENANT_ID, "C").await;
+
+        let (code, run_a) = trigger(&app, LOCAL_TENANT_ID, &issue_a, &agent).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "trigger A failed: {run_a}");
+        let run_a_id = run_id(&run_a);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_a_id, &["running"]).await;
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue_a).await,
+            "in_progress"
+        );
+
+        let (code, run_b) = trigger(&app, LOCAL_TENANT_ID, &issue_b, &agent).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "trigger B failed: {run_b}");
+        let run_b_id = run_id(&run_b);
+        let (code, run_c) = trigger(&app, LOCAL_TENANT_ID, &issue_c, &agent).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "trigger C failed: {run_c}");
+        let run_c_id = run_id(&run_c);
+
+        assert_eq!(run_b["status"], "queued");
+        assert_eq!(run_c["status"], "queued");
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue_b).await,
+            "backlog",
+            "a queued run must not change the issue"
+        );
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue_c).await,
+            "backlog"
+        );
+
+        // Cancelling a queued run removes it without touching the issue.
+        let (code, cancelled) = cancel_run(&app, LOCAL_TENANT_ID, &run_c_id).await;
+        assert_eq!(code, StatusCode::OK, "cancel queued failed: {cancelled}");
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue_c).await,
+            "backlog"
+        );
+
+        // Freeing A's permit starts B, in FIFO order.
+        let (code, _) = cancel_run(&app, LOCAL_TENANT_ID, &run_a_id).await;
+        assert_eq!(code, StatusCode::OK);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_a_id, &["cancelled"]).await;
+        let started_b = wait_for_run(&app, LOCAL_TENANT_ID, &run_b_id, &["running"]).await;
+        assert_eq!(started_b["previous_status"], "backlog");
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue_b).await,
+            "in_progress",
+            "the issue enters in_progress only when the run starts"
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_the_issue_while_queued_fails_with_issue_changed() {
+        let fixture = Fixture::new();
+        let executor = Arc::new(RecordingExecutor::default());
+        let (_temp_dir, state) = test_support::state_with_executor(executor.clone()).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let issue_a = create_issue(&app, LOCAL_TENANT_ID, "A").await;
+        let issue_b = create_issue_in_status(&app, LOCAL_TENANT_ID, "B", Some("todo")).await;
+
+        let (_, run_a) = trigger(&app, LOCAL_TENANT_ID, &issue_a, &agent).await;
+        let run_a_id = run_id(&run_a);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_a_id, &["running"]).await;
+
+        let (_, run_b) = trigger(&app, LOCAL_TENANT_ID, &issue_b, &agent).await;
+        let run_b_id = run_id(&run_b);
+        assert_eq!(run_b["status"], "queued");
+
+        move_issue(&app, LOCAL_TENANT_ID, &issue_b, "done").await;
+
+        let (code, _) = cancel_run(&app, LOCAL_TENANT_ID, &run_a_id).await;
+        assert_eq!(code, StatusCode::OK);
+
+        let failed = wait_for_run(&app, LOCAL_TENANT_ID, &run_b_id, &["failed"]).await;
+        assert_eq!(failed["error_code"], "issue_changed");
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue_b).await,
+            "done",
+            "the user's status change must win"
+        );
+        assert!(
+            !executor
+                .executed
+                .lock()
+                .expect("execution log should lock")
+                .contains(&run_b_id),
+            "an issue_changed run must never reach the executor"
+        );
+
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue_b).await;
+        assert!(
+            comments["items"]
+                .as_array()
+                .expect("comments should be an array")
+                .iter()
+                .any(|comment| comment["author_type"] == "system"
+                    && comment["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains("排队期间"))),
+            "the failed start must explain itself: {comments}"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_agent_concurrency_queues_the_overflow() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 2, 1800).await;
+
+        let mut run_ids = Vec::new();
+        for index in 0..3 {
+            let issue = create_issue(&app, LOCAL_TENANT_ID, &format!("Task {index}")).await;
+            let (code, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+            assert_eq!(code, StatusCode::ACCEPTED, "trigger failed: {run}");
+            run_ids.push(run_id(&run));
+        }
+
+        let list = wait_for_counts(&app, LOCAL_TENANT_ID, 2, 1).await;
+        let running = list["items"]
+            .as_array()
+            .expect("items should be an array")
+            .iter()
+            .find(|item| item["status"] == "running")
+            .map(run_id)
+            .expect("two runs should be running");
+
+        let (code, _) = cancel_run(&app, LOCAL_TENANT_ID, &running).await;
+        assert_eq!(code, StatusCode::OK);
+
+        // One permit frees up and the queued run takes it.
+        wait_for_counts(&app, LOCAL_TENANT_ID, 2, 0).await;
+    }
+
+    #[tokio::test]
+    async fn queued_runs_start_in_fifo_order() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state.clone());
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let mut runs = Vec::new();
+        for title in ["A", "B", "C"] {
+            let issue = create_issue(&app, LOCAL_TENANT_ID, title).await;
+            let (code, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+            assert_eq!(code, StatusCode::ACCEPTED, "trigger failed: {run}");
+            runs.push(run_id(&run));
+        }
+
+        wait_for_counts(&app, LOCAL_TENANT_ID, 1, 2).await;
+
+        let (_, _) = cancel_run(&app, LOCAL_TENANT_ID, &runs[0]).await;
+        wait_for_run(&app, LOCAL_TENANT_ID, &runs[0], &["cancelled"]).await;
+        wait_for_advance(&app, &state, &runs[1], "running").await;
+        let still_queued = wait_for_run(&app, LOCAL_TENANT_ID, &runs[2], &["queued"]).await;
+        assert_eq!(still_queued["status"], "queued");
+
+        let (_, _) = cancel_run(&app, LOCAL_TENANT_ID, &runs[1]).await;
+        wait_for_run(&app, LOCAL_TENANT_ID, &runs[1], &["cancelled"]).await;
+        wait_for_advance(&app, &state, &runs[2], "running").await;
+    }
+
+    /// Polls one run and includes the scheduler's in-memory state if it does
+    /// not advance, which makes queue stalls diagnosable.
+    async fn wait_for_advance(app: &Router, state: &AppState, run_id: &str, wanted: &str) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let (_, run) = get_run(app, LOCAL_TENANT_ID, run_id).await;
+            if run["status"] == wanted {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "run {run_id} stayed {} instead of {wanted}; {}; run={run}",
+                    run["status"],
+                    state.runs.debug_state().await
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_running_run_restores_the_previous_status() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Cancel me", Some("todo")).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["running"]).await;
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "in_progress"
+        );
+
+        let (code, _) = cancel_run(&app, LOCAL_TENANT_ID, &run_id).await;
+        assert_eq!(code, StatusCode::OK);
+
+        let cancelled = wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["cancelled"]).await;
+        assert!(
+            cancelled["cancel_requested_at"].is_string(),
+            "the running run must record the cancellation request: {cancelled}"
+        );
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "todo",
+            "cancelling restores the status captured at trigger time"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_does_not_overwrite_a_user_status_change() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Stay done", Some("todo")).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["running"]).await;
+
+        move_issue(&app, LOCAL_TENANT_ID, &issue, "done").await;
+        let (code, _) = cancel_run(&app, LOCAL_TENANT_ID, &run_id).await;
+        assert_eq!(code, StatusCode::OK);
+
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["cancelled"]).await;
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "done",
+            "finalize must not overwrite the user's move"
+        );
+
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue).await;
+        assert!(
+            comments["items"]
+                .as_array()
+                .expect("comments should be an array")
+                .iter()
+                .any(|comment| comment["author_type"] == "system"
+                    && comment["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains("未覆盖当前状态"))),
+            "the skipped restore must be explained: {comments}"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_fails_the_run_and_restores_the_issue() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1).await;
+
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Slow", Some("todo")).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+
+        let failed = wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["failed"]).await;
+        assert_eq!(failed["error_code"], "timeout");
+        assert!(failed["ended_at"].is_string());
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "todo",
+            "a timeout behaves like a cancel for the issue state"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_run_moves_the_issue_to_review() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) =
+            test_support::state_with_executor(Arc::new(SucceedingExecutor)).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Ship it", Some("todo")).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+
+        let succeeded = wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["succeeded"]).await;
+        assert_eq!(succeeded["exit_code"], 0);
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "in_review"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_run_blocks_the_issue() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(FailingExecutor)).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Break it", Some("todo")).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+
+        let failed = wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["failed"]).await;
+        assert_eq!(failed["error_code"], "exit_nonzero");
+        assert_eq!(issue_status(&app, LOCAL_TENANT_ID, &issue).await, "blocked");
+    }
+
+    #[tokio::test]
+    async fn lists_and_filters_run_history() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) =
+            test_support::state_with_executor(Arc::new(SucceedingExecutor)).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 2, 1800).await;
+
+        let issue_a = create_issue(&app, LOCAL_TENANT_ID, "A").await;
+        let issue_b = create_issue(&app, LOCAL_TENANT_ID, "B").await;
+        let (_, run_a) = trigger(&app, LOCAL_TENANT_ID, &issue_a, &agent).await;
+        let (_, run_b) = trigger(&app, LOCAL_TENANT_ID, &issue_b, &agent).await;
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id(&run_a), &["succeeded"]).await;
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id(&run_b), &["succeeded"]).await;
+
+        let (code, all) = list_runs(&app, LOCAL_TENANT_ID, "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(all["total"], 2);
+        assert_eq!(
+            all["items"][0]["id"], run_b["id"],
+            "history is newest first"
+        );
+
+        let (code, by_issue) =
+            list_runs(&app, LOCAL_TENANT_ID, &format!("issue_id={issue_a}")).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(by_issue["total"], 1);
+        assert_eq!(by_issue["items"][0]["issue_id"], issue_a);
+
+        let (code, by_status) = list_runs(&app, LOCAL_TENANT_ID, "status=succeeded").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(by_status["total"], 2);
+
+        let (code, invalid) = list_runs(&app, LOCAL_TENANT_ID, "status=bogus").await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(invalid["error"]["fields"]["status"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn trigger_requires_an_available_cli() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "No CLI").await;
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        fs::remove_file(&fixture.cli).expect("fake CLI should be removable");
+
+        let (code, payload) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(payload["error"]["code"], "agent_cli_unavailable");
+
+        let (_, list) = list_runs(&app, LOCAL_TENANT_ID, "").await;
+        assert_eq!(list["total"], 0, "a rejected trigger must not queue a run");
+    }
+
+    #[tokio::test]
+    async fn archived_issues_cannot_be_triggered() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Archived").await;
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let (code, _) = send(
+            app.clone(),
+            request(
+                Method::DELETE,
+                &format!("/api/issues/{issue}"),
+                LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+
+        let (code, payload) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(payload["error"]["code"], "issue_archived");
+    }
+
+    #[tokio::test]
+    async fn another_tenant_cannot_trigger_view_or_cancel() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Private").await;
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["running"]).await;
+
+        let (code, _) = trigger(&app, TENANT2, &issue, &agent).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        let (code, _) = get_run(&app, TENANT2, &run_id).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        let (code, _) = cancel_run(&app, TENANT2, &run_id).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        let (code, list) = list_runs(&app, TENANT2, "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(list["total"], 0, "another tenant must not see the run");
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_interrupts_running_runs() {
+        let fixture = Fixture::new();
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let database_url = test_support::database_url(&temp_dir);
+        let state = test_support::state_at(&database_url).await;
+        let app = crate::router(state.clone());
+
+        let issue_blocked =
+            create_issue_in_status(&app, LOCAL_TENANT_ID, "Running", Some("todo")).await;
+        let issue_changed =
+            create_issue_in_status(&app, LOCAL_TENANT_ID, "Changed", Some("todo")).await;
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let now = "2026-11-29T00:00:00Z";
+        query(
+            "UPDATE issue SET status = 'in_progress', revision = revision + 1, updated_at = ? \
+             WHERE tenant_id = ? AND id = ?",
+        )
+        .bind(now)
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind(&issue_blocked)
+        .execute(&state.pool)
+        .await
+        .expect("issue should enter in_progress");
+
+        // The second issue was moved by the user during the run; recovery must
+        // leave it alone and explain why.
+        query(
+            "UPDATE issue SET status = 'done', revision = revision + 1, updated_at = ? \
+             WHERE tenant_id = ? AND id = ?",
+        )
+        .bind(now)
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind(&issue_changed)
+        .execute(&state.pool)
+        .await
+        .expect("issue should move to done");
+
+        for (run_id, issue_id) in [
+            ("run-interrupted", issue_blocked.as_str()),
+            ("run-overwritten", issue_changed.as_str()),
+        ] {
+            query(
+                "INSERT INTO run \
+                 (id, tenant_id, issue_id, agent_id, status, prompt, previous_status, \
+                  issue_revision, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, 'running', 'prompt', 'todo', 2, ?, ?)",
+            )
+            .bind(run_id)
+            .bind(LOCAL_TENANT_ID.to_string())
+            .bind(issue_id)
+            .bind(&agent)
+            .bind(now)
+            .bind(now)
+            .execute(&state.pool)
+            .await
+            .expect("running run should be inserted");
+        }
+
+        let restarted = AppState::initialize_with_token(
+            AppConfig::new(
+                database_url,
+                "127.0.0.1:0".parse().expect("bind address should parse"),
+            ),
+            ApiToken::from_secret(TOKEN),
+        )
+        .await
+        .expect("restarted state should initialize");
+        let restarted_app = crate::router(restarted);
+
+        let (_, interrupted) = get_run(&restarted_app, LOCAL_TENANT_ID, "run-interrupted").await;
+        assert_eq!(interrupted["status"], "failed");
+        assert_eq!(interrupted["error_code"], "interrupted");
+        assert_eq!(
+            issue_status(&restarted_app, LOCAL_TENANT_ID, &issue_blocked).await,
+            "blocked",
+            "an interrupted run blocks the issue"
+        );
+
+        let (_, overwritten) = get_run(&restarted_app, LOCAL_TENANT_ID, "run-overwritten").await;
+        assert_eq!(overwritten["status"], "failed");
+        assert_eq!(overwritten["error_code"], "interrupted");
+        assert_eq!(
+            issue_status(&restarted_app, LOCAL_TENANT_ID, &issue_changed).await,
+            "done",
+            "recovery must not overwrite the user's status"
+        );
+
+        let comments = list_comments(&restarted_app, LOCAL_TENANT_ID, &issue_changed).await;
+        assert!(
+            comments["items"]
+                .as_array()
+                .expect("comments should be an array")
+                .iter()
+                .any(|comment| comment["author_type"] == "system"
+                    && comment["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains("上次运行被中断"))),
+            "recovery must explain the skipped write-back: {comments}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_is_idempotent() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Once").await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["running"]).await;
+
+        let (code, first) = cancel_run(&app, LOCAL_TENANT_ID, &run_id).await;
+        assert_eq!(code, StatusCode::OK);
+        let first_cancelled = wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["cancelled"]).await;
+
+        let (code, second) = cancel_run(&app, LOCAL_TENANT_ID, &run_id).await;
+        assert_eq!(code, StatusCode::OK, "second cancel failed: {second}");
+        assert_eq!(second["status"], "cancelled");
+        assert_eq!(
+            second["cancel_requested_at"], first_cancelled["cancel_requested_at"],
+            "a repeated cancel must keep the original request timestamp"
+        );
+        assert_eq!(second["ended_at"], first_cancelled["ended_at"]);
+        assert_eq!(first["status"], "running");
+    }
+}

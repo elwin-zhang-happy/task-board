@@ -28,15 +28,22 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tower_http::{catch_panic::CatchPanicLayer, cors::CorsLayer};
 
-use crate::platform::{
-    auth::{ApiToken, require_auth},
-    config::AppConfig,
-    db::{
-        DatabasePool, WriteTransactionFuture, initialize_database, with_write_tx as run_write_tx,
+use crate::{
+    modules::runs::{
+        RunService,
+        executor::{HoldExecutor, RunExecutor},
     },
-    error::AppError,
-    request_id,
-    tenant::{LOCAL_TENANT_ID, TENANT_HEADER, TenantId, require_tenant},
+    platform::{
+        auth::{ApiToken, require_auth},
+        config::AppConfig,
+        db::{
+            DatabasePool, WriteTransactionFuture, initialize_database,
+            with_write_tx as run_write_tx,
+        },
+        error::AppError,
+        request_id,
+        tenant::{LOCAL_TENANT_ID, TENANT_HEADER, TenantId, require_tenant},
+    },
 };
 
 const ALLOWED_ORIGINS: [&str; 4] = [
@@ -57,17 +64,35 @@ pub struct AppState {
     pub local_tenant: TenantId,
     /// Serializes application-level write work before acquiring SQLite's writer lock.
     pub write_lock: Arc<Mutex<()>>,
+    /// Persistent run queue and its in-memory scheduler.
+    pub runs: Arc<RunService>,
     config: AppConfig,
 }
 
 impl AppState {
     /// Creates application state with an explicit API token.
     pub fn with_token(config: AppConfig, pool: DatabasePool, api_token: ApiToken) -> Self {
+        Self::with_executor(config, pool, api_token, Arc::new(HoldExecutor))
+    }
+
+    /// Creates application state with a caller-supplied run executor.
+    ///
+    /// V1.1-03 supplies the worktree/CLI runtime here; tests use it to hold or
+    /// complete runs deterministically.
+    pub fn with_executor(
+        config: AppConfig,
+        pool: DatabasePool,
+        api_token: ApiToken,
+        executor: Arc<dyn RunExecutor>,
+    ) -> Self {
+        let write_lock = Arc::new(Mutex::new(()));
+        let runs = RunService::new(pool.clone(), Arc::clone(&write_lock), executor);
         Self {
             pool,
             api_token,
             local_tenant: LOCAL_TENANT_ID,
-            write_lock: Arc::new(Mutex::new(())),
+            write_lock,
+            runs,
             config,
         }
     }
@@ -92,7 +117,18 @@ impl AppState {
     /// migrated.
     pub async fn initialize_with_token(config: AppConfig, token: ApiToken) -> anyhow::Result<Self> {
         let pool = initialize_database(config.database_url()).await?;
-        Ok(Self::with_token(config, pool, token))
+        let state = Self::with_token(config, pool, token);
+        // Runs left `running` by a previous process are reconciled before the
+        // API starts serving; queued runs are picked up by the scheduler.
+        state.runs.recover().await?;
+        Ok(state)
+    }
+
+    /// Reconciles active runs as interrupted and stops the scheduler.
+    ///
+    /// Hosts call this on graceful shutdown; startup recovery covers crashes.
+    pub async fn shutdown_runs(&self) -> Result<(), AppError> {
+        self.runs.shutdown().await
     }
 
     /// Returns the SQLite connection pool.
@@ -129,6 +165,7 @@ impl fmt::Debug for AppState {
             .field("api_token", &self.api_token)
             .field("local_tenant", &self.local_tenant)
             .field("write_lock", &self.write_lock)
+            .field("runs", &self.runs)
             .field("config", &self.config)
             .finish()
     }
@@ -147,6 +184,7 @@ pub fn router(state: AppState) -> Router {
         .merge(modules::labels::api::routes())
         .merge(modules::comments::api::routes())
         .merge(modules::activity::api::routes())
+        .merge(modules::runs::api::routes())
         .merge(modules::search::api::routes())
         .layer(axum::extract::DefaultBodyLimit::max(1_048_576))
         .layer(middleware::from_fn_with_state(
@@ -243,9 +281,13 @@ pub async fn serve_with_token(config: AppConfig, api_token: ApiToken) -> anyhow:
 
     tracing::info!(%address, "backend listening");
 
-    axum::serve(listener, router(state))
+    axum::serve(listener, router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    if let Err(error) = state.shutdown_runs().await {
+        tracing::warn!(%error, "failed to reconcile runs during shutdown");
+    }
 
     tracing::info!("backend stopped");
     Ok(())
@@ -309,6 +351,22 @@ pub(crate) mod test_support {
     pub(crate) async fn state() -> (TempDir, AppState) {
         let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
         let state = state_at(&database_url(&temp_dir)).await;
+        (temp_dir, state)
+    }
+
+    /// Creates an isolated temporary database with a caller-supplied run
+    /// executor.
+    pub(crate) async fn state_with_executor(executor: Arc<dyn RunExecutor>) -> (TempDir, AppState) {
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let pool = initialize_database(&database_url(&temp_dir))
+            .await
+            .expect("database should initialize");
+        let state = AppState::with_executor(
+            AppConfig::default(),
+            pool,
+            ApiToken::from_secret(TOKEN),
+            executor,
+        );
         (temp_dir, state)
     }
 
