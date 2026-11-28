@@ -10,7 +10,7 @@ use axum::{
 use crate::{
     AppState,
     modules::issues::{
-        dto::{CreateIssue, Issue, IssueList, ListIssuesQuery, UpdateIssue},
+        dto::{CreateIssue, Issue, IssueList, ListIssuesQuery, MoveIssue, MoveResult, UpdateIssue},
         service,
     },
     platform::{
@@ -28,6 +28,7 @@ pub fn routes() -> Router<AppState> {
             "/api/issues/{id}",
             get(get_one).patch(update).delete(delete),
         )
+        .route("/api/issues/{id}/move", axum::routing::post(move_one))
 }
 
 async fn list(
@@ -70,6 +71,15 @@ async fn delete(
     Path(id): Path<String>,
 ) -> Result<Json<Issue>, AppError> {
     Ok(Json(service::archive(&state, tenant, &id).await?))
+}
+
+async fn move_one(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<MoveIssue>,
+) -> Result<Json<MoveResult>, AppError> {
+    Ok(Json(service::move_issue(&state, tenant, &id, input).await?))
 }
 
 #[cfg(test)]
@@ -150,6 +160,33 @@ mod tests {
             format!("/api/issues?{query}")
         };
         send(app.clone(), request(Method::GET, &uri, tenant, None)).await
+    }
+
+    async fn move_issue(
+        app: &Router,
+        tenant: TenantId,
+        id: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            request(
+                Method::POST,
+                &format!("{}/move", issue_uri(id)),
+                tenant,
+                Some(body),
+            ),
+        )
+        .await
+    }
+
+    fn titles_of(payload: &Value) -> Vec<String> {
+        payload["items"]
+            .as_array()
+            .expect("items should be an array")
+            .iter()
+            .map(|item| item["title"].as_str().expect("title").to_owned())
+            .collect()
     }
 
     fn created_id(payload: &Value) -> String {
@@ -1143,5 +1180,775 @@ mod tests {
                 .as_str()
                 .is_some_and(|id| !id.is_empty())
         );
+    }
+
+    // ---- move -----------------------------------------------------------
+
+    #[tokio::test]
+    async fn move_into_empty_column_uses_initial_position() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Move me" })).await;
+        let id = created_id(&created);
+
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &id,
+            json!({ "status": "in_progress", "before_id": null, "after_id": null }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["issue"]["status"], "in_progress");
+        assert_eq!(payload["issue"]["position"], json!(1024.0));
+        assert_eq!(payload["issue"]["revision"], json!(1));
+        assert_eq!(payload["sibling_updates"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn move_orders_top_bottom_and_middle() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, anchor) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Anchor", "status": "todo" }),
+        )
+        .await;
+        let anchor_id = created_id(&anchor);
+        let (_, moved) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Moved" })).await;
+        let moved_id = created_id(&moved);
+
+        // Three cards already in the target column: the moved card can be
+        // placed above `Anchor`, between `Anchor` and `After`, and below `After`.
+        let (_, after) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "After", "status": "todo" }),
+        )
+        .await;
+        let after_id = created_id(&after);
+
+        // Top: `after_id` names the card below the slot. The moved card comes
+        // from another column and lands above `Anchor` at `1024 - 1024`.
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &moved_id,
+            json!({ "status": "todo", "before_id": null, "after_id": anchor_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["issue"]["position"], json!(0.0));
+        assert_eq!(payload["issue"]["revision"], json!(1));
+
+        // Repeating the same move is a no-op: same position, same revision.
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &moved_id,
+            json!({ "status": "todo", "before_id": null, "after_id": anchor_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["issue"]["position"], json!(0.0));
+        assert_eq!(payload["issue"]["revision"], json!(1));
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(titles_of(&list), ["Moved", "Anchor", "After"]);
+
+        // Middle: `before_id` names the card above the slot.
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &moved_id,
+            json!({ "status": "todo", "before_id": anchor_id, "after_id": after_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["issue"]["position"], json!(1536.0));
+        assert_eq!(payload["issue"]["revision"], json!(2));
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(titles_of(&list), ["Anchor", "Moved", "After"]);
+
+        // Bottom: `after_id` is null at the end of the column.
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &moved_id,
+            json!({ "status": "todo", "before_id": after_id, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["issue"]["position"], json!(3072.0));
+        assert_eq!(payload["issue"]["revision"], json!(3));
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(titles_of(&list), ["Anchor", "After", "Moved"]);
+    }
+
+    #[tokio::test]
+    async fn repeated_inserts_at_one_slot_rebalance_and_keep_order() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, top) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Top", "status": "todo" }),
+        )
+        .await;
+        let top_id = created_id(&top);
+        let (_, bottom) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Bottom", "status": "todo" }),
+        )
+        .await;
+        let bottom_id = created_id(&bottom);
+
+        let mut inserted = Vec::new();
+        let mut rebalanced = false;
+        // Each insert lands directly under `Top`, bounded above by the previous
+        // newest insert. The gap above it halves each time, so one of these
+        // inserts must exhaust it and renumber the column.
+        let mut above = top_id.clone();
+        for index in 0..25 {
+            let (_, created) = create(
+                &app,
+                LOCAL_TENANT_ID,
+                json!({ "title": format!("Insert {index}") }),
+            )
+            .await;
+            let id = created_id(&created);
+
+            let (status, payload) = move_issue(
+                &app,
+                LOCAL_TENANT_ID,
+                &id,
+                json!({ "status": "todo", "before_id": above, "after_id": bottom_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "insert {index} should succeed");
+            inserted.push(id.clone());
+            above = id;
+
+            if !payload["sibling_updates"]
+                .as_array()
+                .expect("sibling_updates should be an array")
+                .is_empty()
+            {
+                assert!(
+                    !rebalanced,
+                    "only one insert should need a rebalance, not {index}"
+                );
+                rebalanced = true;
+            }
+        }
+        assert!(
+            rebalanced,
+            "inserting 25 cards at one slot should exhaust the gap and rebalance"
+        );
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        let titles = titles_of(&list);
+        assert_eq!(titles.first().map(String::as_str), Some("Top"));
+        assert_eq!(titles.last().map(String::as_str), Some("Bottom"));
+        // Each insert was placed directly under `Top`, so `Insert 0` ends up
+        // right below it and every later insert is pushed one slot further down.
+        let expected: Vec<String> = std::iter::once("Top".to_owned())
+            .chain(inserted.iter().map(|id| {
+                list["items"]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .find(|item| item["id"] == json!(id))
+                    .and_then(|item| item["title"].as_str())
+                    .expect("inserted issue should be listed")
+                    .to_owned()
+            }))
+            .chain(std::iter::once("Bottom".to_owned()))
+            .collect();
+        assert_eq!(titles, expected);
+
+        // The positions stay strictly increasing so a restart preserves order.
+        let positions = list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["position"].as_f64().expect("position"))
+            .collect::<Vec<_>>();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[tokio::test]
+    async fn move_missing_issue_returns_not_found() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &Uuid::now_v7().to_string(),
+            json!({ "status": "todo" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn move_cross_tenant_issue_returns_not_found() {
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Mine" })).await;
+        let id = created_id(&created);
+
+        let (status, error) = move_issue(&app, TENANT2, &id, json!({ "status": "todo" })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["code"], "not_found");
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &id).await;
+        assert_eq!(fetched["status"], "backlog");
+        assert_eq!(fetched["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn move_anchor_from_another_tenant_returns_not_found() {
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+
+        let (_, mine) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Mine", "status": "todo" }),
+        )
+        .await;
+        let mine_id = created_id(&mine);
+        let (_, theirs) = create(&app, TENANT2, json!({ "title": "Theirs" })).await;
+        let theirs_id = created_id(&theirs);
+
+        for field in ["before_id", "after_id"] {
+            let mut body = json!({ "status": "todo", "before_id": null, "after_id": null });
+            body[field] = json!(theirs_id);
+            let (status, error) = move_issue(&app, LOCAL_TENANT_ID, &mine_id, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{field} should be hidden");
+            assert_eq!(error["error"]["code"], "not_found");
+        }
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &mine_id).await;
+        assert_eq!(fetched["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn move_self_or_duplicate_anchor_is_rejected() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Self" })).await;
+        let id = created_id(&created);
+
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &id,
+            json!({ "status": "todo", "before_id": id, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "before_id", "self");
+
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &id,
+            json!({ "status": "todo", "before_id": id, "after_id": id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // The self-check runs first, so the duplicate check never sees this pair.
+        assert_field_error(&error, "before_id", "self");
+        assert_field_error(&error, "after_id", "self");
+
+        let (_, anchor) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Anchor", "status": "todo" }),
+        )
+        .await;
+        let anchor_id = created_id(&anchor);
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &id,
+            json!({ "status": "todo", "before_id": anchor_id, "after_id": anchor_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "before_id", "duplicate");
+        assert_field_error(&error, "after_id", "duplicate");
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &id).await;
+        assert_eq!(fetched["revision"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn move_rejects_missing_or_unknown_status() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Status" })).await;
+        let id = created_id(&created);
+
+        let (status, error) = move_issue(&app, LOCAL_TENANT_ID, &id, json!({})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "status", "required");
+
+        let (status, error) =
+            move_issue(&app, LOCAL_TENANT_ID, &id, json!({ "status": "nope" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "status", "unknown");
+    }
+
+    #[tokio::test]
+    async fn move_is_idempotent_and_bumps_revision_once() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Retry" })).await;
+        let id = created_id(&created);
+
+        let body = json!({ "status": "done", "before_id": null, "after_id": null });
+        let (status, first) = move_issue(&app, LOCAL_TENANT_ID, &id, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["issue"]["revision"], json!(1));
+
+        let (status, second) = move_issue(&app, LOCAL_TENANT_ID, &id, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["issue"], first["issue"]);
+        assert_eq!(second["sibling_updates"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn move_conflicts_return_position_conflict() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, one) = create(&app, LOCAL_TENANT_ID, json!({ "title": "One" })).await;
+        let one_id = created_id(&one);
+        let (_, two) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Two" })).await;
+        let two_id = created_id(&two);
+        let (_, three) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Three" })).await;
+        created_id(&three);
+        let (_, four) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Four" })).await;
+        let four_id = created_id(&four);
+
+        // Non-adjacent anchors: `Three` sits between `Two` and `Four`.
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &one_id,
+            json!({ "status": "backlog", "before_id": two_id, "after_id": four_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "position_conflict");
+
+        // An anchor that is not in the target column.
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &one_id,
+            json!({ "status": "todo", "before_id": two_id, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "position_conflict");
+
+        // Two null anchors do not describe the top of a non-empty column.
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &one_id,
+            json!({ "status": "backlog", "before_id": null, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "position_conflict");
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &one_id).await;
+        assert_eq!(fetched["revision"], json!(0));
+        assert_eq!(fetched["position"], json!(1024.0));
+    }
+
+    #[tokio::test]
+    async fn move_deleted_neighbour_returns_conflict() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, anchor) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Anchor", "status": "todo" }),
+        )
+        .await;
+        let anchor_id = created_id(&anchor);
+        let (_, moved) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Moved" })).await;
+        let moved_id = created_id(&moved);
+
+        let (status, _) = delete_issue(&app, LOCAL_TENANT_ID, &anchor_id).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &moved_id,
+            json!({ "status": "todo", "before_id": anchor_id, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "position_conflict");
+    }
+
+    #[tokio::test]
+    async fn move_expected_guards_reject_stale_requests() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Guarded" })).await;
+        let id = created_id(&created);
+
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &id,
+            json!({ "status": "todo", "expected_revision": 5 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "revision_conflict");
+
+        let (status, error) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &id,
+            json!({ "status": "todo", "expected_status": "done" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "revision_conflict");
+
+        let (status, moved) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &id,
+            json!({ "status": "todo", "expected_revision": 0, "expected_status": "backlog" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(moved["issue"]["revision"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn move_rejects_archived_issue() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Archived" })).await;
+        let id = created_id(&created);
+        delete_issue(&app, LOCAL_TENANT_ID, &id).await;
+
+        let (status, error) =
+            move_issue(&app, LOCAL_TENANT_ID, &id, json!({ "status": "todo" })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn move_isolated_per_tenant() {
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+
+        create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Mine", "status": "todo" }),
+        )
+        .await;
+        let (_, theirs) = create(&app, TENANT2, json!({ "title": "Theirs" })).await;
+        let theirs_id = created_id(&theirs);
+
+        let (status, payload) = move_issue(
+            &app,
+            TENANT2,
+            &theirs_id,
+            json!({ "status": "backlog", "before_id": null, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["issue"]["position"], json!(1024.0));
+
+        // Same tenant, other column: the position starts at 1024 again and the
+        // moved card does not disturb the first tenant's column.
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(list["items"][0]["position"], json!(1024.0));
+        assert_eq!(list["total"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn move_order_survives_restart() {
+        let (temp_dir, state) = state().await;
+        let database_url = test_support::database_url(&temp_dir);
+        let app = crate::router(state.clone());
+        let (_, anchor) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Anchor", "status": "todo" }),
+        )
+        .await;
+        let anchor_id = created_id(&anchor);
+        let (_, moved) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Moved" })).await;
+        let moved_id = created_id(&moved);
+
+        let (status, _) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &moved_id,
+            json!({ "status": "todo", "before_id": null, "after_id": anchor_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        state.pool.close().await;
+
+        let restarted = test_support::state_at(&database_url).await;
+        let app = crate::router(restarted);
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(titles_of(&list), ["Moved", "Anchor"]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_moves_of_different_cards_keep_the_column_consistent() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        // Four anchors occupy `todo`; two outside cards are moved concurrently
+        // into two genuinely disjoint slots (A/B and C/D). Neither request
+        // touches the other's anchors, so both must succeed.
+        let mut anchors = Vec::new();
+        for index in 0..4 {
+            let (_, created) = create(
+                &app,
+                LOCAL_TENANT_ID,
+                json!({ "title": format!("Anchor {index}"), "status": "todo" }),
+            )
+            .await;
+            anchors.push(created_id(&created));
+        }
+
+        let mut movers = Vec::new();
+        for index in 0..2 {
+            let (_, created) = create(
+                &app,
+                LOCAL_TENANT_ID,
+                json!({ "title": format!("Mover {index}") }),
+            )
+            .await;
+            movers.push(created_id(&created));
+        }
+
+        let moves = [
+            (movers[0].clone(), anchors[0].clone(), anchors[1].clone()),
+            (movers[1].clone(), anchors[2].clone(), anchors[3].clone()),
+        ];
+        let mut tasks = Vec::new();
+        for (id, before, after) in moves {
+            let app = app.clone();
+            tasks.push(tokio::spawn(async move {
+                move_issue(
+                    &app,
+                    LOCAL_TENANT_ID,
+                    &id,
+                    json!({ "status": "todo", "before_id": before, "after_id": after }),
+                )
+                .await
+                .0
+            }));
+        }
+
+        for task in tasks {
+            let status = task.await.expect("move task should finish");
+            assert_eq!(status, StatusCode::OK, "disjoint slots should both succeed");
+        }
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(list["total"], json!(6));
+        let positions = list["items"]
+            .as_array()
+            .expect("items should be an array")
+            .iter()
+            .map(|item| item["position"].as_f64().expect("position"))
+            .collect::<Vec<_>>();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "positions must stay strictly ordered after concurrent moves"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_moves_into_one_slot_report_conflicts() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        // Eight cards race into the single slot between `Top` and `Bottom`.
+        // Exactly one may win; the rest must report `409 position_conflict`
+        // because their neighbours are no longer adjacent.
+        let (_, top) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Top", "status": "todo" }),
+        )
+        .await;
+        let top_id = created_id(&top);
+        let (_, bottom) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Bottom", "status": "todo" }),
+        )
+        .await;
+        let bottom_id = created_id(&bottom);
+
+        let mut ids = Vec::new();
+        for index in 0..8 {
+            let (_, created) = create(
+                &app,
+                LOCAL_TENANT_ID,
+                json!({ "title": format!("Racer {index}") }),
+            )
+            .await;
+            ids.push(created_id(&created));
+        }
+
+        let mut tasks = Vec::new();
+        for id in ids {
+            let app = app.clone();
+            let above = top_id.clone();
+            let below = bottom_id.clone();
+            tasks.push(tokio::spawn(async move {
+                move_issue(
+                    &app,
+                    LOCAL_TENANT_ID,
+                    &id,
+                    json!({ "status": "todo", "before_id": above, "after_id": below }),
+                )
+                .await
+            }));
+        }
+
+        let mut succeeded = 0;
+        for task in tasks {
+            let (status, payload) = task.await.expect("move task should finish");
+            match status {
+                StatusCode::OK => {
+                    succeeded += 1;
+                    assert_eq!(payload["issue"]["status"], "todo");
+                }
+                StatusCode::CONFLICT => {
+                    assert_eq!(payload["error"]["code"], "position_conflict");
+                }
+                other => panic!("unexpected concurrent move status {other}"),
+            }
+        }
+        assert_eq!(succeeded, 1, "only one racer may win the contested slot");
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        // The two anchors plus the single racer that won the slot; losers stay
+        // in `backlog`.
+        assert_eq!(list["total"], json!(3));
+        let positions = list["items"]
+            .as_array()
+            .expect("items should be an array")
+            .iter()
+            .map(|item| item["position"].as_f64().expect("position"))
+            .collect::<Vec<_>>();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "positions must stay strictly ordered after a contested slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_rebalance_does_not_bump_sibling_revisions() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state.clone());
+
+        let (_, top) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Top", "status": "todo" }),
+        )
+        .await;
+        let top_id = created_id(&top);
+        let (_, bottom) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Bottom", "status": "todo" }),
+        )
+        .await;
+        let bottom_id = created_id(&bottom);
+
+        // Force the gap below 1e-3, then insert there to trigger a rebalance.
+        query("UPDATE issue SET position = 1024.0 WHERE id = ?")
+            .bind(&top_id)
+            .execute(&state.pool)
+            .await
+            .expect("top position should be narrowed");
+        query("UPDATE issue SET position = 1024.0005 WHERE id = ?")
+            .bind(&bottom_id)
+            .execute(&state.pool)
+            .await
+            .expect("bottom position should be narrowed");
+
+        let (_, created) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Middle" })).await;
+        let middle_id = created_id(&created);
+
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &middle_id,
+            json!({ "status": "todo", "before_id": top_id, "after_id": bottom_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let siblings = payload["sibling_updates"]
+            .as_array()
+            .expect("sibling_updates should be an array");
+        assert_eq!(
+            siblings.len(),
+            2,
+            "both narrow anchors should be renumbered"
+        );
+        assert_eq!(payload["issue"]["position"], json!(1025.0));
+        assert_eq!(payload["issue"]["revision"], json!(1));
+
+        // Sibling cards keep revision 0: a rebalance is not a user edit.
+        for id in [&top_id, &bottom_id] {
+            let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, id).await;
+            assert_eq!(fetched["revision"], json!(0));
+        }
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(titles_of(&list), ["Top", "Middle", "Bottom"]);
+        assert_eq!(list["items"][0]["position"], json!(1.0));
+        assert_eq!(list["items"][2]["position"], json!(2049.0));
     }
 }

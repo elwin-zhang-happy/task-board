@@ -32,6 +32,10 @@ pub enum AppError {
     #[error("issue was modified by another request")]
     RevisionConflict,
 
+    /// The requested anchor is no longer adjacent, so the position is stale.
+    #[error("issue position is stale")]
+    PositionConflict,
+
     /// The request did not include the tenant header.
     #[error("X-Tenant-ID header is required")]
     TenantRequired,
@@ -75,6 +79,11 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "revision_conflict",
                 "Issue was modified by another request",
+            ),
+            Self::PositionConflict => (
+                StatusCode::CONFLICT,
+                "position_conflict",
+                "Issue position is stale; refresh the board and retry",
             ),
             Self::TenantRequired => (
                 StatusCode::BAD_REQUEST,
