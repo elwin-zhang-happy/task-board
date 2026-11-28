@@ -929,6 +929,22 @@ describe("BoardPage", () => {
     expect(wrapper.find(".banner").exists()).toBe(false);
   });
 
+  it("disables write actions when the API configuration cannot be loaded", async () => {
+    apiMock.resolveApiConfig.mockRejectedValue(
+      new Error("无法获取 API 配置：Tauri 中请通过 api_config"),
+    );
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    expect(wrapper.find(".banner").text()).toContain("无法获取本地 API 配置");
+    const createButton = wrapper
+      .findAll("button")
+      .find((button) => button.text() === "新建任务");
+    expect(createButton).toBeDefined();
+    expect(createButton?.attributes("disabled")).toBeDefined();
+  });
+
   it("creates an issue from a column header and leaves it in that column", async () => {
     const wrapper = mountBoard();
     await flushPromises();

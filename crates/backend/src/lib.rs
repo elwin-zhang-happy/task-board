@@ -200,8 +200,17 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn handle_panic(_payload: Box<dyn Any + Send + 'static>) -> axum::response::Response {
+fn handle_panic(payload: Box<dyn Any + Send + 'static>) -> axum::response::Response {
     use axum::response::IntoResponse;
+
+    // Keep the panic message in the log: the HTTP body is deliberately generic,
+    // so without this the only record of what broke is "request handler panicked".
+    let detail = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    tracing::error!(panic = detail, "request handler panicked");
 
     AppError::Unexpected(anyhow::anyhow!("request handler panicked")).into_response()
 }

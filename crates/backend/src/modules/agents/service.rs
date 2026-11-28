@@ -418,11 +418,13 @@ pub async fn update(
         },
         cli_path: match input.cli_path {
             None => None,
-            Some(None) => Some(default_cli_path().await),
+            // Clearing the path stores NULL; the next probe resolves it again
+            // from PATH and the common install locations.
+            Some(None) => Some(None),
             Some(Some(raw)) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
-                    Some(default_cli_path().await)
+                    Some(None)
                 } else {
                     match validate_cli_path(trimmed).await {
                         Ok(path) => Some(Some(path)),

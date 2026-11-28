@@ -363,11 +363,17 @@ export function useBoard() {
   });
 
   /**
-   * Blocks write actions whenever any board query is failing, so the UI never
-   * offers a write that the unavailable backend cannot accept (`FR-08`).
+   * Blocks write actions whenever the API configuration or any board query is
+   * failing, so the UI never offers a write that the unavailable backend cannot
+   * accept (`FR-08`). A failed `api_config` also disables every query, so it
+   * would otherwise leave the write controls enabled while nothing can load.
    */
   const readOnly = computed(
-    () => issuesQuery.isError.value || metaQuery.isError.value || healthQuery.isError.value,
+    () =>
+      configQuery.isError.value ||
+      issuesQuery.isError.value ||
+      metaQuery.isError.value ||
+      healthQuery.isError.value,
   );
 
   /** Last operation failure, shown in its own banner so it is dismissible. */

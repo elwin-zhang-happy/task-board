@@ -167,6 +167,49 @@ describe("SettingsPage", () => {
     expect(page.text()).toContain("已保存");
   });
 
+  it("shows the resolved absolute path after probing an empty CLI field", async () => {
+    apiMock.listAgents.mockResolvedValue({
+      items: [makeAgent({ cli_path: null })],
+      total: 1,
+    });
+
+    const page = mountPage();
+    await settle();
+
+    const input = page.get('[data-test="agent-cli"]').element as HTMLInputElement;
+    expect(input.value).toBe("/usr/local/bin/claude");
+  });
+
+  it("shows the API configuration failure instead of loading forever", async () => {
+    apiMock.resolveApiConfig.mockRejectedValue(
+      new Error("无法获取 API 配置：Tauri 中请通过 api_config"),
+    );
+
+    const page = mountPage();
+    await settle();
+
+    expect(page.text()).toContain("无法获取本地 API 配置");
+    expect(page.text()).not.toContain("加载中…");
+    expect(apiMock.listAgents).not.toHaveBeenCalled();
+  });
+
+  it("blocks a direct form submit until the first enable is confirmed", async () => {
+    const page = mountPage();
+    await settle();
+
+    await page.get('[data-test="agent-new"]').trigger("click");
+    await page.get('[data-test="agent-name"]').setValue("New agent");
+    await page.get('[data-test="agent-repo"]').setValue("/tmp/repo");
+    await page.get('[data-test="agent-enabled"]').setValue(true);
+    await nextTick();
+
+    await page.get('[data-test="agent-form"]').trigger("submit");
+    await flushPromises();
+
+    expect(apiMock.createAgent).not.toHaveBeenCalled();
+    expect(page.text()).toContain("我了解风险");
+  });
+
   it("requires the safety confirmation before the first enable", async () => {
     const page = mountPage();
     await settle();

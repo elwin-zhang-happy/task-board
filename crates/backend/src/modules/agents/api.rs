@@ -454,6 +454,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn patch_can_clear_the_cli_path() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let cli = fixture.bin_dir.join("claude-plain");
+        fs::write(&cli, "#!/bin/sh\n").expect("fake CLI file should be written");
+        let canonical = fs::canonicalize(&cli).expect("CLI path should canonicalize");
+
+        let mut body = fixture.agent_body("Coder");
+        body["cli_path"] = json!(cli.to_str().expect("cli path"));
+        let (status, created) = create_agent(&app, LOCAL_TENANT_ID, body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            created["cli_path"],
+            json!(canonical.to_str().expect("canonical path"))
+        );
+        let id = created["id"].as_str().expect("id").to_owned();
+
+        let (status, updated) =
+            patch_agent(&app, LOCAL_TENANT_ID, &id, json!({ "cli_path": null })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["cli_path"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn patch_rejects_null_for_non_nullable_fields() {
         let fixture = Fixture::new();
         let (_temp_dir, state) = state().await;

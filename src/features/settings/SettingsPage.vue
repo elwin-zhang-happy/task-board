@@ -206,6 +206,11 @@ async function runProbe(id: string | null | undefined = draft.value?.id): Promis
     const result = await probe(id);
     if (draft.value?.id === id) {
       probeResult.value = result;
+      // The backend persists the resolved path; mirror it so the field shows
+      // where the CLI was found even when the user left it empty.
+      if (result.installed && result.path && draft.value.cli_path.trim() === "") {
+        draft.value.cli_path = result.path;
+      }
     }
   } catch (error) {
     actionError.value = `探测失败：${errorMessage(error)}`;
@@ -305,6 +310,9 @@ function buildPayload(): CreateAgentInput | null {
 }
 
 async function save(): Promise<void> {
+  if (saving.value || needsRiskConfirm.value) {
+    return;
+  }
   const payload = buildPayload();
   if (!payload || !draft.value) {
     return;
@@ -355,11 +363,12 @@ async function confirmDelete(): Promise<void> {
     if (draft.value?.id !== id) {
       return;
     }
-    notice.value = "已删除";
     draft.value = null;
     if (agents.value.length > 0) {
+      // Selecting a neighbour clears transient state, so announce after it.
       select(agents.value[0]);
     }
+    notice.value = "已删除";
   } catch (error) {
     deleteConfirm.value = false;
     actionError.value =
@@ -386,6 +395,7 @@ async function confirmDelete(): Promise<void> {
     <div class="settings-body">
       <aside class="agent-list" aria-label="智能体列表">
         <p v-if="isPending" class="muted list-note">加载中…</p>
+        <p v-else-if="banner" class="muted list-note">配置加载失败。</p>
         <p v-else-if="agents.length === 0" class="muted list-note">
           还没有智能体配置。新建一个，把它指向本机的 git 仓库。
         </p>

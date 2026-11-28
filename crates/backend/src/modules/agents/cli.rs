@@ -169,22 +169,32 @@ fn probe_failure(path: Option<String>, error: &str) -> ProbeResult {
 /// Extracts a version token from `--version` output.
 ///
 /// The CLI prints `2.1.332 (Claude Code)` today; older wrappers print a plain
-/// line, which is returned as-is.
+/// line, which is returned as-is. Wrappers may print a warning before the
+/// version, so every line is checked before falling back to the first one.
 fn parse_version(text: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    for token in line.split_whitespace() {
-        let token =
-            token.trim_matches(|character: char| !character.is_ascii_digit() && character != '.');
-        if token.contains('.')
-            && token.contains(|character: char| character.is_ascii_digit())
-            && token
-                .chars()
-                .all(|character| character.is_ascii_digit() || character == '.')
-        {
-            return Some(token.to_owned());
+    let mut first_line = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if first_line.is_none() {
+            first_line = Some(line);
+        }
+        if let Some(version) = line.split_whitespace().find_map(version_token) {
+            return Some(version.to_owned());
         }
     }
-    Some(line.to_owned())
+    first_line.map(str::to_owned)
+}
+
+/// Returns `word` as a version-looking token (`1.2.3`) after trimming
+/// surrounding punctuation.
+fn version_token(word: &str) -> Option<&str> {
+    let token =
+        word.trim_matches(|character: char| !character.is_ascii_digit() && character != '.');
+    (token.contains('.')
+        && token.contains(|character: char| character.is_ascii_digit())
+        && token
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.'))
+    .then_some(token)
 }
 
 /// Runs a minimal, budget-capped call so a user can verify the connection.
@@ -368,6 +378,14 @@ mod tests {
         );
         assert_eq!(parse_version("claude v1.0.0\n"), Some("1.0.0".into()));
         assert_eq!(parse_version("\n\n"), None);
+    }
+
+    #[test]
+    fn skips_warning_lines_before_the_version() {
+        assert_eq!(
+            parse_version("warning: legacy wrapper detected\n2.1.332 (Claude Code)"),
+            Some("2.1.332".into())
+        );
     }
 
     #[test]

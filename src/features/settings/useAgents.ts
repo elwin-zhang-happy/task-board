@@ -45,10 +45,15 @@ export function useAgents() {
 
   const agents = computed<Agent[]>(() => agentsQuery.data.value?.items ?? []);
   const isPending = computed(
-    () => configQuery.isPending.value || agentsQuery.isPending.value,
+    () =>
+      configQuery.isPending.value ||
+      (configReady.value && agentsQuery.isPending.value),
   );
   const isRefetching = computed(() => agentsQuery.isRefetching.value);
   const banner = computed(() => {
+    if (configQuery.isError.value) {
+      return `无法获取本地 API 配置：${errorMessage(configQuery.error.value)}`;
+    }
     if (!agentsQuery.isError.value) {
       return "";
     }
