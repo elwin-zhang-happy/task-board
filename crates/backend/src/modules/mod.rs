@@ -1,3 +1,4 @@
 //! Business modules exposed by the backend HTTP API.
 
+pub mod issues;
 pub mod meta;

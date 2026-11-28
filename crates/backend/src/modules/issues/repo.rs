@@ -1,0 +1,372 @@
+//! Tenant-guarded SQL and row mapping for issues.
+
+use sqlx::{
+    query::query, query_as::query_as, query_builder::QueryBuilder, query_scalar::query_scalar,
+};
+use sqlx_sqlite::{Sqlite, SqliteConnection};
+
+use crate::{
+    modules::issues::dto::Issue,
+    platform::{db::DatabasePool, tenant::TenantId},
+};
+
+/// Row tuple matching the 13 issue columns selected by the queries below.
+#[allow(clippy::type_complexity)]
+pub type IssueRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    f64,
+    i64,
+    Option<String>,
+    String,
+    String,
+);
+
+/// Values required to insert a new issue.
+pub struct NewIssue<'a> {
+    /// Pre-generated issue UUID.
+    pub id: &'a str,
+    /// Tenant-local number.
+    pub number: i64,
+    /// Trimmed title.
+    pub title: &'a str,
+    /// Description.
+    pub description: &'a str,
+    /// Initial status key.
+    pub status: &'a str,
+    /// Priority name.
+    pub priority: &'a str,
+    /// Due date (`YYYY-MM-DD`) when set.
+    pub due_date: Option<&'a str>,
+    /// Board position within the status column.
+    pub position: f64,
+    /// RFC 3339 timestamp used for `created_at` and `updated_at`.
+    pub now: &'a str,
+}
+
+/// Mutable issue fields applied by a PATCH.
+pub struct IssueChanges<'a> {
+    /// New title.
+    pub title: &'a str,
+    /// New description.
+    pub description: &'a str,
+    /// New priority.
+    pub priority: &'a str,
+    /// New due date; `None` clears the column.
+    pub due_date: Option<&'a str>,
+}
+
+/// Filters accepted by [`list`].
+#[derive(Debug, Default)]
+pub struct IssueFilters {
+    /// Include archived issues.
+    pub include_archived: bool,
+    /// Restrict to one status key.
+    pub status: Option<String>,
+    /// Restrict to one priority name.
+    pub priority: Option<String>,
+    /// Restrict to issues carrying this label UUID.
+    pub label_id: Option<String>,
+    /// Case-insensitive substring over title and description.
+    pub q: Option<String>,
+    /// Maximum rows to return.
+    pub limit: i64,
+    /// Rows to skip.
+    pub offset: i64,
+}
+
+const SELECT_ANY: &str = "\
+SELECT id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
+       archived_at, created_at, updated_at \
+FROM issue WHERE tenant_id = ? AND id = ?";
+
+const SELECT_ACTIVE: &str = "\
+SELECT id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
+       archived_at, created_at, updated_at \
+FROM issue WHERE tenant_id = ? AND id = ? AND archived_at IS NULL";
+
+const UPDATE_RETURNING: &str = "\
+UPDATE issue \
+SET title = ?, description = ?, priority = ?, due_date = ?, revision = revision + 1, updated_at = ? \
+WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
+RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
+          archived_at, created_at, updated_at";
+
+const ARCHIVE_RETURNING: &str = "\
+UPDATE issue \
+SET archived_at = ?, updated_at = ?, revision = revision + 1 \
+WHERE tenant_id = ? AND id = ? AND archived_at IS NULL \
+RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
+          archived_at, created_at, updated_at";
+
+const ITEM_SELECT: &str = "\
+SELECT issue.id, issue.tenant_id, issue.number, issue.title, issue.description, issue.status, \
+       issue.priority, issue.due_date, issue.position, issue.revision, issue.archived_at, \
+       issue.created_at, issue.updated_at \
+FROM issue JOIN status_def ON status_def.key = issue.status";
+
+const COUNT_SELECT: &str =
+    "SELECT COUNT(*) FROM issue JOIN status_def ON status_def.key = issue.status";
+
+/// Maps a raw row into the API representation. Labels stay empty in M0-04.
+pub fn row_to_issue(row: IssueRow) -> Issue {
+    let (
+        id,
+        tenant_id,
+        number,
+        title,
+        description,
+        status,
+        priority,
+        due_date,
+        position,
+        revision,
+        archived_at,
+        created_at,
+        updated_at,
+    ) = row;
+
+    Issue {
+        id,
+        tenant_id,
+        number,
+        title,
+        description,
+        status,
+        priority,
+        due_date,
+        position,
+        revision,
+        labels: Vec::new(),
+        archived_at,
+        created_at,
+        updated_at,
+    }
+}
+
+/// Returns whether a status key exists for an existing tenant.
+pub async fn status_exists(
+    pool: &DatabasePool,
+    tenant: TenantId,
+    status: &str,
+) -> Result<bool, sqlx::Error> {
+    let found = query_scalar::<_, i64>(
+        "SELECT 1 FROM status_def WHERE key = ?1 AND EXISTS (SELECT 1 FROM tenant WHERE id = ?2)",
+    )
+    .bind(status)
+    .bind(tenant.to_string())
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(found.is_some())
+}
+
+/// Loads one issue, including archived issues, scoped to the tenant.
+pub async fn get(
+    pool: &DatabasePool,
+    tenant: TenantId,
+    id: &str,
+) -> Result<Option<IssueRow>, sqlx::Error> {
+    query_as::<_, IssueRow>(SELECT_ANY)
+        .bind(tenant.to_string())
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Loads one non-archived issue on a transaction connection.
+pub async fn get_active(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    id: &str,
+) -> Result<Option<IssueRow>, sqlx::Error> {
+    query_as::<_, IssueRow>(SELECT_ACTIVE)
+        .bind(tenant.to_string())
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// Loads one issue on a transaction connection, archived or not.
+pub async fn get_any(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    id: &str,
+) -> Result<Option<IssueRow>, sqlx::Error> {
+    query_as::<_, IssueRow>(SELECT_ANY)
+        .bind(tenant.to_string())
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// Allocates the next tenant-local issue number inside a write transaction.
+pub async fn next_number(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+) -> Result<i64, sqlx::Error> {
+    let tenant_id = tenant.to_string();
+
+    query(
+        "INSERT INTO issue_number_counter (tenant_id, next_number) VALUES (?, 1) \
+         ON CONFLICT(tenant_id) DO NOTHING",
+    )
+    .bind(&tenant_id)
+    .execute(&mut *conn)
+    .await?;
+
+    query_scalar::<_, i64>(
+        "UPDATE issue_number_counter SET next_number = next_number + 1 \
+         WHERE tenant_id = ? RETURNING next_number - 1",
+    )
+    .bind(&tenant_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Computes the next board position at the bottom of a status column.
+pub async fn next_position(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    status: &str,
+) -> Result<f64, sqlx::Error> {
+    query_scalar::<_, f64>(
+        "SELECT COALESCE(MAX(position), 0.0) + 1024.0 FROM issue \
+         WHERE tenant_id = ? AND status = ? AND archived_at IS NULL",
+    )
+    .bind(tenant.to_string())
+    .bind(status)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Inserts a new issue inside a write transaction.
+pub async fn insert(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    new: &NewIssue<'_>,
+) -> Result<(), sqlx::Error> {
+    query(
+        "INSERT INTO issue (id, tenant_id, number, title, description, status, priority, due_date, \
+         position, revision, archived_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+    )
+    .bind(new.id)
+    .bind(tenant.to_string())
+    .bind(new.number)
+    .bind(new.title)
+    .bind(new.description)
+    .bind(new.status)
+    .bind(new.priority)
+    .bind(new.due_date)
+    .bind(new.position)
+    .bind(new.now)
+    .bind(new.now)
+    .execute(&mut *conn)
+    .await?;
+
+    Ok(())
+}
+
+/// Applies a PATCH with a revision compare-and-set, returning the updated row.
+///
+/// `None` means the row was missing, archived, or its revision no longer
+/// matched the value read earlier.
+pub async fn update(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    id: &str,
+    old_revision: i64,
+    changes: &IssueChanges<'_>,
+    now: &str,
+) -> Result<Option<IssueRow>, sqlx::Error> {
+    query_as::<_, IssueRow>(UPDATE_RETURNING)
+        .bind(changes.title)
+        .bind(changes.description)
+        .bind(changes.priority)
+        .bind(changes.due_date)
+        .bind(now)
+        .bind(tenant.to_string())
+        .bind(id)
+        .bind(old_revision)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// Archives an active issue, returning the updated row.
+///
+/// `None` means the row was missing or already archived.
+pub async fn archive(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    id: &str,
+    now: &str,
+) -> Result<Option<IssueRow>, sqlx::Error> {
+    query_as::<_, IssueRow>(ARCHIVE_RETURNING)
+        .bind(now)
+        .bind(now)
+        .bind(tenant.to_string())
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, tenant: TenantId, filters: &IssueFilters) {
+    builder.push(" WHERE issue.tenant_id = ");
+    builder.push_bind(tenant.to_string());
+
+    if !filters.include_archived {
+        builder.push(" AND issue.archived_at IS NULL");
+    }
+    if let Some(status) = &filters.status {
+        builder.push(" AND issue.status = ");
+        builder.push_bind(status.clone());
+    }
+    if let Some(priority) = &filters.priority {
+        builder.push(" AND issue.priority = ");
+        builder.push_bind(priority.clone());
+    }
+    if let Some(q) = &filters.q {
+        builder.push(" AND (instr(lower(issue.title), lower(");
+        builder.push_bind(q.clone());
+        builder.push(")) > 0 OR instr(lower(issue.description), lower(");
+        builder.push_bind(q.clone());
+        builder.push(")) > 0)");
+    }
+    if let Some(label_id) = &filters.label_id {
+        builder.push(
+            " AND EXISTS (SELECT 1 FROM issue_label \
+             WHERE issue_label.tenant_id = issue.tenant_id \
+             AND issue_label.issue_id = issue.id AND issue_label.label_id = ",
+        );
+        builder.push_bind(label_id.clone());
+        builder.push(")");
+    }
+}
+
+/// Lists issues for a tenant and returns the page plus the unpaged total.
+pub async fn list(
+    pool: &DatabasePool,
+    tenant: TenantId,
+    filters: &IssueFilters,
+) -> Result<(Vec<IssueRow>, i64), sqlx::Error> {
+    let mut items: QueryBuilder<'_, Sqlite> = QueryBuilder::new(ITEM_SELECT);
+    push_filters(&mut items, tenant, filters);
+    items.push(" ORDER BY status_def.position ASC, issue.position ASC, issue.id ASC LIMIT ");
+    items.push_bind(filters.limit);
+    items.push(" OFFSET ");
+    items.push_bind(filters.offset);
+    let rows = items.build_query_as::<IssueRow>().fetch_all(pool).await?;
+
+    let mut count: QueryBuilder<'_, Sqlite> = QueryBuilder::new(COUNT_SELECT);
+    push_filters(&mut count, tenant, filters);
+    let total = count.build_query_scalar::<i64>().fetch_one(pool).await?;
+
+    Ok((rows, total))
+}

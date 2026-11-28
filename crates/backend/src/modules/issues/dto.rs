@@ -1,0 +1,149 @@
+//! Request and response shapes for the Issue API.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+/// Deserializer that distinguishes an absent field from an explicit `null`.
+///
+/// The outer `Option` reports absence (via `#[serde(default)]`), while the
+/// inner `Option` reports whether an explicit `null` was sent. A plain
+/// `Option<Option<T>>` cannot tell them apart because serde_json maps `null`
+/// to `None` for every `Option`.
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Deserializer that keeps an explicit `null` as `Some(Value::Null)`.
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Body accepted by `POST /api/issues`.
+///
+/// Every field is optional so a missing `title` reaches service validation and
+/// becomes a `422` field error instead of a serde `400`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateIssue {
+    /// Issue title; trimmed and required.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Initial workflow status; defaults to `backlog`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Priority name; defaults to `none`.
+    #[serde(default)]
+    pub priority: Option<String>,
+    /// Due date in `YYYY-MM-DD` form.
+    #[serde(default)]
+    pub due_date: Option<String>,
+}
+
+/// Body accepted by `PATCH /api/issues/{id}`.
+///
+/// Absent fields are left unchanged. An explicit `null` clears nullable fields
+/// (only `due_date`) and is rejected for the others. Any `status` value,
+/// including `null`, is rejected because status changes go through move.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateIssue {
+    /// New title; `null` is rejected.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub title: Option<Option<String>>,
+    /// New description; `null` is rejected.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub description: Option<Option<String>>,
+    /// New priority; `null` is rejected.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub priority: Option<Option<String>>,
+    /// New due date; `null` clears it.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub due_date: Option<Option<String>>,
+    /// Rejected whenever present (including `null`).
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub status: Option<Value>,
+    /// Optimistic concurrency guard.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+}
+
+/// Label summary embedded in an issue.
+#[derive(Clone, Debug, Serialize)]
+pub struct LabelRef {
+    /// Label identifier.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Hex color.
+    pub color: String,
+}
+
+/// Full issue representation returned by the API.
+#[derive(Clone, Debug, Serialize)]
+pub struct Issue {
+    /// UUID of the issue.
+    pub id: String,
+    /// Owning tenant.
+    pub tenant_id: String,
+    /// Tenant-local issue number.
+    pub number: i64,
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Workflow status key.
+    pub status: String,
+    /// Priority name.
+    pub priority: String,
+    /// Due date (`YYYY-MM-DD`) when set.
+    pub due_date: Option<String>,
+    /// Board ordering position within the status column.
+    pub position: f64,
+    /// Optimistic concurrency revision.
+    pub revision: i64,
+    /// Labels; empty until label CRUD lands in M3.
+    pub labels: Vec<LabelRef>,
+    /// Archival timestamp when archived.
+    pub archived_at: Option<String>,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+    /// Last update timestamp (RFC 3339 UTC).
+    pub updated_at: String,
+}
+
+/// Paged issue list response.
+#[derive(Debug, Serialize)]
+pub struct IssueList {
+    /// Issues matching the filters.
+    pub items: Vec<Issue>,
+    /// Total number of matching issues, ignoring pagination.
+    pub total: i64,
+}
+
+/// Query string accepted by `GET /api/issues`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListIssuesQuery {
+    /// Include archived issues; defaults to `false`.
+    pub include_archived: Option<bool>,
+    /// Filter by status key.
+    pub status: Option<String>,
+    /// Filter by priority name.
+    pub priority: Option<String>,
+    /// Filter by label UUID.
+    pub label_id: Option<String>,
+    /// Case-insensitive substring search over title and description.
+    pub q: Option<String>,
+    /// Page size; defaults to 2000 and is capped at 2000.
+    pub limit: Option<u32>,
+    /// Page offset; defaults to 0.
+    pub offset: Option<u32>,
+}

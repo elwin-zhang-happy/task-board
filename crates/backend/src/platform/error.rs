@@ -1,5 +1,7 @@
 //! Common backend error boundary.
 
+use std::collections::BTreeMap;
+
 use axum::{
     Json,
     http::StatusCode,
@@ -14,6 +16,21 @@ pub enum AppError {
     /// The request did not include a valid bearer token.
     #[error("bearer token is missing or invalid")]
     Unauthorized,
+
+    /// The request body or query string could not be parsed.
+    #[error("{0}")]
+    BadRequest(String),
+
+    /// One or more request fields failed validation.
+    #[error("validation failed")]
+    Validation {
+        /// Field name to machine-readable error code.
+        fields: BTreeMap<String, String>,
+    },
+
+    /// The issue was modified after the client last read it.
+    #[error("issue was modified by another request")]
+    RevisionConflict,
 
     /// The request did not include the tenant header.
     #[error("X-Tenant-ID header is required")]
@@ -48,6 +65,17 @@ impl IntoResponse for AppError {
                 "unauthorized",
                 "Bearer token is missing or invalid",
             ),
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message.as_str()),
+            Self::Validation { .. } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                "Validation failed",
+            ),
+            Self::RevisionConflict => (
+                StatusCode::CONFLICT,
+                "revision_conflict",
+                "Issue was modified by another request",
+            ),
             Self::TenantRequired => (
                 StatusCode::BAD_REQUEST,
                 "tenant_required",
@@ -77,15 +105,14 @@ impl IntoResponse for AppError {
             tracing::debug!(%status, code, "request rejected");
         }
 
-        (
-            status,
-            Json(json!({
-                "error": {
-                    "code": code,
-                    "message": message
-                }
-            })),
-        )
-            .into_response()
+        let mut error = json!({
+            "code": code,
+            "message": message
+        });
+        if let Self::Validation { fields } = &self {
+            error["fields"] = json!(fields);
+        }
+
+        (status, Json(json!({ "error": error }))).into_response()
     }
 }

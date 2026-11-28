@@ -148,6 +148,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .merge(modules::meta::api::routes())
+        .merge(modules::issues::api::routes())
+        .layer(axum::extract::DefaultBodyLimit::max(1_048_576))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_tenant,
@@ -253,6 +255,109 @@ async fn health() -> Json<HealthResponse> {
 async fn shutdown_signal() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::warn!(%error, "failed to listen for shutdown signal");
+    }
+}
+
+/// Shared helpers for backend route tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode, header},
+    };
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// Bearer token configured by [`state`].
+    pub(crate) const TOKEN: &str = "test-token";
+
+    /// Returns the SQLite URL for the database inside `temp_dir`.
+    pub(crate) fn database_url(temp_dir: &TempDir) -> String {
+        format!(
+            "sqlite://{}",
+            temp_dir.path().join("task-board.db").display()
+        )
+    }
+
+    /// Builds application state backed by the database at `database_url`.
+    pub(crate) async fn state_at(database_url: &str) -> AppState {
+        let pool = initialize_database(database_url)
+            .await
+            .expect("database should initialize");
+        AppState::with_token(AppConfig::default(), pool, ApiToken::from_secret(TOKEN))
+    }
+
+    /// Creates an isolated temporary database with an authenticated state.
+    pub(crate) async fn state() -> (TempDir, AppState) {
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let state = state_at(&database_url(&temp_dir)).await;
+        (temp_dir, state)
+    }
+
+    /// Builds an authenticated, tenant-scoped JSON request.
+    pub(crate) fn request(
+        method: Method,
+        uri: &str,
+        tenant: TenantId,
+        body: Option<Value>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(TENANT_HEADER, tenant.to_string());
+
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&value).expect("request body should serialize"))
+            }
+            None => Body::empty(),
+        };
+
+        builder.body(body).expect("request should be valid")
+    }
+
+    /// Builds a request with full control over tenant and raw body bytes.
+    ///
+    /// Used for tests that need a missing tenant header, malformed JSON, or a
+    /// body larger than the JSON extractor's 1 MiB limit.
+    pub(crate) fn request_raw(
+        method: Method,
+        uri: &str,
+        tenant: Option<TenantId>,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+
+        if let Some(tenant) = tenant {
+            builder = builder.header(TENANT_HEADER, tenant.to_string());
+        }
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+
+        builder
+            .body(Body::from(body))
+            .expect("request should be valid")
+    }
+
+    /// Sends a request to the app and returns its status and JSON body.
+    pub(crate) async fn send(app: Router, request: Request<Body>) -> (StatusCode, Value) {
+        let response = app.oneshot(request).await.expect("request should complete");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body should be readable");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
     }
 }
 

@@ -16,7 +16,7 @@
 - `src-tauri/`：Tauri 2 外壳，用 `tauri-plugin-httpd` 托管后端 Router，只负责窗口与 `api_config`
 - 所有业务数据带 `tenant_id`；MVP 只有一个本地租户，结构上预留服务器与多租户拆分
 
-> 当前状态：M0-01、M0-02 已完成；M0-03 已实现并通过 macOS 冒烟，Windows/Linux 验证待补。`crates/backend` 提供 SQLite 租户基础设施与 `/api/health`，Tauri 外壳通过 `tauri-plugin-httpd` 托管 API，并以前端 `fetch` 验证连接。M0-04 业务 API 与 M0-05 看板 UI 尚未开始。
+> 当前状态：M0-01–M0-04 已完成；M0-03 的 Windows/Linux 冒烟待补。`crates/backend` 提供 SQLite 租户基础设施、`/api/health`、`/api/meta` 与 Issue 的列表/创建/详情/更新/归档；Tauri 外壳通过 `tauri-plugin-httpd` 托管 API，前端经 `api_config` 与 HTTP 访问。M0-05 看板 UI 尚未开始。
 
 ## 开发
 
