@@ -162,7 +162,7 @@ async fn ensure_labels_exist(
 
 /// Attaches labels, parent summaries, and direct-subtask progress to a batch
 /// of issue rows.
-async fn hydrate_issues(
+pub(crate) async fn hydrate_issues(
     conn: &mut SqliteConnection,
     tenant: TenantId,
     rows: Vec<IssueRow>,

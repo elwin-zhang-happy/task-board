@@ -239,6 +239,10 @@ export function useBoard() {
         !hidden.has(column.key) && (ui.showEmpty || column.issues.length > 0),
     );
   });
+  /** Cards in rendered board order; `J`/`K` walk this list. */
+  const visibleIssues = computed(() => columns.value.flatMap((column) => column.issues));
+  /** Issue highlighted by keyboard navigation, or `null`. */
+  const selectedIssueId = computed(() => ui.selectedIssueId);
   const total = computed(() => issuesQuery.data.value?.total ?? 0);
   /** Direct handle on the cached list, used by the detail panel. */
   const listCache = computed(() => issuesQuery.data.value as IssueListCache | undefined);
@@ -253,6 +257,15 @@ export function useBoard() {
    * ends with the panel closing anyway.
    */
   const archivedSnapshot = ref<Issue | null>(null);
+  /**
+   * Copy of an issue opened from search.
+   *
+   * Search can find an issue that the active filter hides from the board, so
+   * the panel cannot always read the open issue out of the list cache. This
+   * holds the opened hit until the panel closes; a board card still resolves
+   * through the list, which stays the source of truth for visible issues.
+   */
+  const externalIssue = ref<Issue | null>(null);
 
   const isPending = computed(
     () =>
@@ -326,6 +339,13 @@ export function useBoard() {
 
   /** Whether the list is refetching; drives the footer's "同步中…" hint. */
   const isRefetching = computed(() => issuesQuery.isFetching.value);
+
+  // A selection must never point at a card the board no longer shows.
+  watch(visibleIssues, (list) => {
+    if (ui.selectedIssueId !== null && !list.some((issue) => issue.id === ui.selectedIssueId)) {
+      ui.clearSelection();
+    }
+  });
 
   // A recovered list means the backend is answering again.
   watch(issuesQuery.isSuccess, (success) => {
@@ -516,7 +536,7 @@ export function useBoard() {
       ui.cancelArchive();
       // A card archived from its detail panel takes the panel with it.
       if (wasOpen) {
-        ui.closeIssue();
+        closeIssue();
       }
       void reconcile();
     } catch (error) {
@@ -538,7 +558,45 @@ export function useBoard() {
     if (!isDraggableIssue(issue)) {
       return;
     }
+    externalIssue.value = issue;
     ui.openIssue(issue.id);
+  }
+
+  /** Closes the panel and forgets the search copy it may have used. */
+  function closeIssue(): void {
+    externalIssue.value = null;
+    ui.closeIssue();
+  }
+
+  /**
+   * Moves the `J`/`K` selection through the rendered cards.
+   *
+   * With nothing selected the first press enters the list from the matching
+   * end; at either end the selection stays put instead of wrapping.
+   */
+  function moveSelection(delta: 1 | -1): void {
+    const list = visibleIssues.value;
+    if (list.length === 0) {
+      return;
+    }
+    const index = list.findIndex((issue) => issue.id === ui.selectedIssueId);
+    const next =
+      index === -1
+        ? delta > 0
+          ? 0
+          : list.length - 1
+        : Math.min(list.length - 1, Math.max(0, index + delta));
+    ui.selectIssue(list[next].id);
+  }
+
+  /** Opens the highlighted card. */
+  function openSelectedIssue(): void {
+    const issue = visibleIssues.value.find(
+      (candidate) => candidate.id === ui.selectedIssueId,
+    );
+    if (issue) {
+      openIssue(issue);
+    }
   }
 
   /** Highlights the column a drag is hovering, or clears it with `null`. */
@@ -623,8 +681,11 @@ export function useBoard() {
   async function saveFields(issueId: string, patch: IssueDraftPatch): Promise<Issue> {
     const tenant = tenantId.value;
     const queryKey = keys.issues(tenant, issueFilters.value);
-    const issue = queryClient.getQueryData<IssueListCache>(queryKey)?.items
-      .find((item) => item.id === issueId);
+    const issue =
+      queryClient
+        .getQueryData<IssueListCache>(queryKey)
+        ?.items.find((item) => item.id === issueId) ??
+      (externalIssue.value?.id === issueId ? externalIssue.value : undefined);
     if (!issue) {
       throw new Error("任务已不在看板上，刷新后重试");
     }
@@ -639,7 +700,50 @@ export function useBoard() {
     });
     patchCacheIssue(queryClient, tenant, queryKey, saved);
     refreshActivity(issueId);
+    if (externalIssue.value?.id === saved.id) {
+      externalIssue.value = saved;
+    }
     return saved;
+  }
+
+  /**
+   * Moves a search-opened issue that the board list does not hold.
+   *
+   * The full column comes from the server because no board cache describes
+   * it, and the card is appended to the bottom — the same anchors as a drop
+   * at the end of the list. The panel reads the result from the single-issue
+   * cache, and a reconcile picks the card up when the filter allows it.
+   */
+  async function moveSearchIssue(
+    issueId: string,
+    status: string,
+    current: Issue,
+  ): Promise<void> {
+    const page = await queryClient.fetchQuery({
+      queryKey: keys.issues(tenantId.value, BOARD_FILTERS),
+      queryFn: ({ signal }) => listIssues(BOARD_FILTERS, { signal }),
+      staleTime: 0,
+    });
+    const column = sortByPosition(
+      page.items.filter(
+        (item) =>
+          item.status === status && item.id !== issueId && isDraggableIssue(item),
+      ),
+    );
+    const last = column.length > 0 ? column[column.length - 1] : undefined;
+
+    const result = await moveIssue(issueId, {
+      status,
+      before_id: last?.id ?? null,
+      after_id: null,
+      expected_status: current.status,
+      expected_revision: current.revision,
+    });
+    queryClient.setQueryData(keys.issue(tenantId.value, issueId), result.issue);
+    if (externalIssue.value?.id === issueId) {
+      externalIssue.value = result.issue;
+    }
+    void reconcile();
   }
 
   /**
@@ -657,12 +761,21 @@ export function useBoard() {
     }
 
     const queryKey = keys.issues(tenantId.value, issueFilters.value);
-    const current = queryClient.getQueryData<IssueListCache>(queryKey)?.items
-      .find((item) => item.id === issueId);
+    const listed = queryClient.getQueryData<IssueListCache>(queryKey);
+    const current =
+      listed?.items.find((item) => item.id === issueId) ??
+      (externalIssue.value?.id === issueId ? externalIssue.value : undefined);
     if (!current) {
       throw new Error("任务已不在看板上，刷新后重试");
     }
     if (current.status === status) {
+      return;
+    }
+
+    // A search hit hidden by the active filter is not in the list, so its
+    // target column has to be read from the server instead of the cache.
+    if (!listed?.items.some((item) => item.id === issueId)) {
+      await moveSearchIssue(issueId, status, current);
       return;
     }
 
@@ -1034,6 +1147,7 @@ export function useBoard() {
   return {
     // State
     ui,
+    tenantId,
     tenantName,
     statuses,
     priorities,
@@ -1065,6 +1179,8 @@ export function useBoard() {
     hiddenColumns: computed(() => ui.hiddenColumns),
     showEmpty: computed(() => ui.showEmpty),
     openIssueId,
+    /** Issue highlighted by `J`/`K`, or `null`. */
+    selectedIssueId,
     /** Direct subtasks of the open issue. */
     openIssueChildren: computed(() => childrenQuery.data.value?.items ?? []),
     openIssueChildrenPending: computed(() => childrenQuery.isPending.value),
@@ -1084,9 +1200,13 @@ export function useBoard() {
       activityQuery.error.value ? errorMessage(activityQuery.error.value) : "",
     ),
     dragOverColumn: computed(() => ui.dragOverColumn),
-    /** The issue whose detail panel is open, read from the list cache. */
+    /** The issue whose detail panel is open, read from the list or a search hit. */
     openIssueDetail: computed(
-      () => openIssueFromCache.value ?? archivedSnapshot.value ?? undefined,
+      () =>
+        openIssueFromCache.value ??
+        (externalIssue.value?.id === openIssueId.value ? externalIssue.value : undefined) ??
+        archivedSnapshot.value ??
+        undefined,
     ),
     /** Every issue currently cached, used by the panel's status dropdown. */
     cachedIssues: issues,
@@ -1099,7 +1219,10 @@ export function useBoard() {
     submitEdit,
     submitArchive,
     openIssue,
-    closeIssue: () => ui.closeIssue(),
+    closeIssue,
+    moveSelection,
+    openSelectedIssue,
+    clearSelection: () => ui.clearSelection(),
     submitDrop,
     setDragOverColumn,
     saveFields,

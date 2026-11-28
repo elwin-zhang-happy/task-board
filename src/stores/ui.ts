@@ -40,6 +40,8 @@ export const useUiStore = defineStore("ui", {
     archivingIssueId: null as string | null,
     /** Issue id whose detail panel is open, or `null`. M2-01 owns the content. */
     openIssueId: null as string | null,
+    /** Issue id highlighted by the `J`/`K` keyboard navigation, or `null`. */
+    selectedIssueId: null as string | null,
     /** Status key a dragged card is currently hovering over, or `null`. */
     dragOverColumn: null as string | null,
     /**
@@ -160,6 +162,14 @@ export const useUiStore = defineStore("ui", {
     /** Closes the detail panel. */
     closeIssue() {
       this.openIssueId = null;
+    },
+    /** Highlights one card for keyboard navigation. */
+    selectIssue(issueId: string) {
+      this.selectedIssueId = issueId;
+    },
+    /** Drops the keyboard selection. */
+    clearSelection() {
+      this.selectedIssueId = null;
     },
     /** Records which column a drag is hovering, or clears it with `null`. */
     setDragOverColumn(columnKey: string | null) {

@@ -20,6 +20,8 @@ const props = defineProps<{
   archivingId: string | null;
   /** Issue id with a detail panel open, shown as the active card. */
   openId: string | null;
+  /** Issue id highlighted by `J`/`K`, or `null`. */
+  selectedId: string | null;
   /** Whether a create request is in flight. */
   creatingBusy: boolean;
   /** Whether a save request is in flight. */
@@ -219,7 +221,7 @@ function errorsFor(issueId: string): Record<string, string> {
           :busy="archiving && archivingId === issue.id"
           :saving="saving && editingId === issue.id"
           :server-errors="errorsFor(issue.id)"
-          :class="{ active: openId === issue.id }"
+          :class="{ active: openId === issue.id, selected: selectedId === issue.id }"
           @open="(target) => openCard(target)"
           @edit="(target) => emit('edit', target)"
           @cancel-edit="emit('cancelEdit')"
@@ -334,6 +336,11 @@ function errorsFor(issueId: string): Record<string, string> {
 }
 
 /* The card is the only sortable child of the list; highlight the open one. */
+.column-body :deep(.card.selected) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
 .column-body :deep(.card.active) {
   border-color: var(--accent);
 }

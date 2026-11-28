@@ -103,6 +103,7 @@ const apiMock = vi.hoisted(() => ({
   createLabel: vi.fn(),
   updateLabel: vi.fn(),
   deleteLabel: vi.fn(),
+  searchIssues: vi.fn(),
 }));
 
 vi.mock("../../api/issues", async (importOriginal) => {
@@ -154,6 +155,14 @@ vi.mock("../../api/activity", async (importOriginal) => {
   return {
     ...actual,
     listIssueActivity: apiMock.listIssueActivity,
+  };
+});
+
+vi.mock("../../api/search", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/search")>();
+  return {
+    ...actual,
+    searchIssues: apiMock.searchIssues,
   };
 });
 
@@ -409,6 +418,26 @@ class FakeBackend {
       labels: item.labels.filter((label) => label.id !== id),
     }));
     return existing;
+  }
+
+  /** Full-text hits, ranked in list order; the real endpoint uses bm25. */
+  search(q: string, limit = 20): {
+    items: { issue: Issue; snippet: string }[];
+  } {
+    const needle = q.toLowerCase();
+    const items = this.items
+      .filter(
+        (issue) =>
+          issue.title.toLowerCase().includes(needle) ||
+          issue.description.toLowerCase().includes(needle),
+      )
+      .slice(0, limit);
+    return {
+      items: items.map((issue) => ({
+        issue: this.withProgress(issue),
+        snippet: `…<mark>${q}</mark>…`,
+      })),
+    };
   }
 
   /** Resolves ids into embedded label refs, as the backend would return them. */
@@ -722,6 +751,9 @@ beforeEach(() => {
   apiMock.deleteComment.mockImplementation((id: string) => backend.deleteComment(id));
   apiMock.listIssueActivity.mockImplementation(async (id: string) =>
     backend.listActivity(id),
+  );
+  apiMock.searchIssues.mockImplementation(async (q: string, options?: { limit?: number }) =>
+    backend.search(q, options?.limit),
   );
 });
 
@@ -1895,6 +1927,166 @@ describe("BoardPage shortcuts", () => {
 
     expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
     expect(wrapper.find('section[aria-label="已完成"]').text()).toContain("键盘改过");
+  });
+});
+
+describe("BoardPage search and keyboard navigation", () => {
+  /** Types into the search box and waits out the 200ms debounce. */
+  async function search(wrapper: ReturnType<typeof mountBoard>, text: string) {
+    const input = wrapper.find("input[aria-label='搜索任务']");
+    await input.setValue(text);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await flushPromises();
+    await flushPromises();
+    return input;
+  }
+
+  it("focuses the search box with / and debounces the request", async () => {
+    seed([makeIssue({ id: "a", status: "todo", title: "login fails" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "/" }));
+    await flushPromises();
+
+    const input = wrapper.find("input[aria-label='搜索任务']");
+    expect(document.activeElement).toBe(input.element);
+
+    await input.setValue("login");
+    expect(apiMock.searchIssues).not.toHaveBeenCalled();
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.searchIssues).toHaveBeenCalledWith(
+      "login",
+      expect.objectContaining({ limit: 20 }),
+    );
+    expect(wrapper.findAll("#search-results .result")).toHaveLength(1);
+    expect(wrapper.find("#search-results .result-snippet mark").text()).toBe("login");
+  });
+
+  it("selects results with the arrow keys and opens the active one", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, title: "login alpha" }),
+      makeIssue({ id: "b", status: "backlog", number: 2, title: "login beta" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "/" }));
+    const input = await search(wrapper, "login");
+
+    // The first hit is preselected.
+    expect(
+      wrapper.findAll("#search-results .result")[0].find("button").classes(),
+    ).toContain("active");
+
+    await input.trigger("keydown", { key: "ArrowDown" });
+    expect(
+      wrapper.findAll("#search-results .result")[1].find("button").classes(),
+    ).toContain("active");
+
+    await input.trigger("keydown", { key: "Enter" });
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
+    expect(
+      (wrapper.find("aside.issue-panel input[aria-label='标题']").element as HTMLInputElement)
+        .value,
+    ).toBe("login beta");
+  });
+
+  it("closes search with Escape and ignores C while it is focused", async () => {
+    seed([makeIssue({ id: "a", status: "todo", title: "login fails" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "/" }));
+    const input = await search(wrapper, "login");
+    expect(wrapper.find("#search-results").exists()).toBe(true);
+
+    input.element.dispatchEvent(new KeyboardEvent("keydown", { key: "c", bubbles: true }));
+    await flushPromises();
+    expect(wrapper.findAll("form.creator")).toHaveLength(0);
+
+    await input.trigger("keydown", { key: "Escape" });
+    await flushPromises();
+
+    expect((input.element as HTMLInputElement).value).toBe("");
+    expect(wrapper.find("#search-results").exists()).toBe(false);
+  });
+
+  it("walks the board with J/K and opens the selected card with Enter", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, title: "任务甲" }),
+      makeIssue({ id: "b", status: "done", number: 2, title: "任务乙" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "j" }));
+    await flushPromises();
+    expect(
+      wrapper.find("article.card.selected").attributes("data-issue-id"),
+    ).toBe("a");
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "j" }));
+    await flushPromises();
+    expect(
+      wrapper.find("article.card.selected").attributes("data-issue-id"),
+    ).toBe("b");
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "k" }));
+    await flushPromises();
+    expect(
+      wrapper.find("article.card.selected").attributes("data-issue-id"),
+    ).toBe("a");
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
+    expect(
+      (wrapper.find("aside.issue-panel input[aria-label='标题']").element as HTMLInputElement)
+        .value,
+    ).toBe("任务甲");
+  });
+
+  it("opens a search hit hidden by the active filter and can edit and move it", async () => {
+    seed([makeIssue({ id: "a", status: "todo", title: "login hidden" })]);
+    // The board filter hides the issue, so the panel cannot read it from the list.
+    window.history.replaceState(null, "", "/?status=done");
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    expect(wrapper.findAll("article.card")).toHaveLength(0);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "/" }));
+    await search(wrapper, "login");
+    await wrapper.find("#search-results .result button").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
+
+    // Editing flushes on a status change, which also exercises the move path
+    // for an issue the cached list does not contain.
+    await wrapper.find("aside.issue-panel input[aria-label='标题']").setValue("login renamed");
+    await wrapper.find("aside.issue-panel select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.updateIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ title: "login renamed" }),
+    );
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ status: "done", before_id: null, after_id: null }),
+    );
   });
 });
 

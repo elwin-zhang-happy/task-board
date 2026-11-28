@@ -148,6 +148,17 @@ export const activityListSchema = z.object({
   total: z.number(),
 });
 
+/** One full-text search result: the issue plus its highlighted excerpt. */
+export const searchHitSchema = z.object({
+  issue: issueSchema,
+  snippet: z.string(),
+});
+
+/** Response body of `GET /api/search`. */
+export const searchResponseSchema = z.object({
+  items: z.array(searchHitSchema),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -166,3 +177,5 @@ export type CommentList = z.infer<typeof commentListSchema>;
 export type ActivityChange = z.infer<typeof activityChangeSchema>;
 export type Activity = z.infer<typeof activitySchema>;
 export type ActivityList = z.infer<typeof activityListSchema>;
+export type SearchHit = z.infer<typeof searchHitSchema>;
+export type SearchResponse = z.infer<typeof searchResponseSchema>;

@@ -5,3 +5,4 @@ pub mod comments;
 pub mod issues;
 pub mod labels;
 pub mod meta;
+pub mod search;

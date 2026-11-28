@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import IssuePanel from "../issue/IssuePanel.vue";
 import { useBoard } from "./useBoard";
 import BoardColumn from "./BoardColumn.vue";
 import FilterBar from "./FilterBar.vue";
+import SearchBar from "./SearchBar.vue";
 
 const {
   ui,
+  tenantId,
   tenantName,
   statuses,
   priorities,
@@ -34,6 +36,7 @@ const {
   showEmpty,
   openIssueDetail,
   openIssueId,
+  selectedIssueId,
   openIssueChildren,
   openIssueChildrenPending,
   openIssueChildrenError,
@@ -53,6 +56,9 @@ const {
   submitArchive,
   openIssue,
   closeIssue,
+  moveSelection,
+  openSelectedIssue,
+  clearSelection,
   saveFields,
   moveToStatus,
   addLabel,
@@ -119,9 +125,17 @@ function deleteComment(commentId: string): Promise<void> {
   return removeComment(issue.id, commentId);
 }
 
-/** `C` opens the toolbar creator, unless focus is in a text control (`FR-13`). */
+const searchBar = ref<InstanceType<typeof SearchBar> | null>(null);
+
+/**
+ * Handles the board-wide shortcuts (`FR-13`, `M5-01`).
+ *
+ * Every shortcut yields to a focused text control, the detail panel, and any
+ * handler that already consumed the event. `Escape` clears the selection;
+ * the panel installs its own listener and closes itself while it is open.
+ */
 function onShortcut(event: KeyboardEvent): void {
-  if (event.key.toLowerCase() !== "c" || event.metaKey || event.ctrlKey || event.altKey) {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) {
     return;
   }
   const target = event.target as HTMLElement | null;
@@ -133,9 +147,62 @@ function onShortcut(event: KeyboardEvent): void {
   if (openIssueId.value) {
     return;
   }
-  event.preventDefault();
-  openTopCreator();
+
+  if (event.key === "Escape") {
+    event.preventDefault();
+    searchBar.value?.close();
+    clearSelection();
+    return;
+  }
+  if (event.key === "/") {
+    event.preventDefault();
+    searchBar.value?.focus();
+    return;
+  }
+  if (event.key === "j" || event.key === "J") {
+    event.preventDefault();
+    moveSelection(1);
+    return;
+  }
+  if (event.key === "k" || event.key === "K") {
+    event.preventDefault();
+    moveSelection(-1);
+    return;
+  }
+  if (event.key === "Enter") {
+    // A focused card already handles Enter itself; this path serves users who
+    // selected a card with J/K while focus stayed on the page.
+    if (isPageBody(target) && selectedIssueId.value) {
+      event.preventDefault();
+      openSelectedIssue();
+    }
+    return;
+  }
+  if (event.key.toLowerCase() === "c") {
+    event.preventDefault();
+    openTopCreator();
+  }
 }
+
+/** Whether the event target is the page itself rather than a widget. */
+function isPageBody(target: EventTarget | null): boolean {
+  return (
+    target === null ||
+    target === document ||
+    target === document.body ||
+    target === document.documentElement
+  );
+}
+
+// Keep the keyboard selection on screen as J/K walk the board.
+watch(selectedIssueId, async (id) => {
+  if (!id) {
+    return;
+  }
+  await nextTick();
+  const card = document.querySelector<HTMLElement>(`[data-issue-id="${id}"]`);
+  card?.scrollIntoView?.({ block: "nearest" });
+});
 
 /** Whether keystrokes in this element belong to the element, not the board. */
 function isTypingIn(element: HTMLElement): boolean {
@@ -162,6 +229,12 @@ onBeforeUnmount(() => {
         <h1>任务看板</h1>
         <span v-if="tenantName" class="tenant">{{ tenantName }}</span>
       </div>
+      <SearchBar
+        ref="searchBar"
+        class="toolbar-search"
+        :tenant-id="tenantId"
+        @open="openIssue"
+      />
       <button type="button" class="primary" :disabled="readOnly" @click="openTopCreator">新建任务</button>
     </header>
 
@@ -232,6 +305,7 @@ onBeforeUnmount(() => {
             :editing-id="ui.editingIssueId"
             :archiving-id="ui.archivingIssueId"
             :open-id="openIssueId"
+            :selected-id="selectedIssueId"
             :creating-busy="creating"
             :saving="savingIssueId !== null"
             :archiving="archiving"
@@ -324,6 +398,12 @@ onBeforeUnmount(() => {
   align-items: baseline;
   gap: 12px;
   min-width: 0;
+}
+
+.toolbar-search {
+  flex: 1 1 240px;
+  max-width: 420px;
+  margin-left: auto;
 }
 
 h1 {
