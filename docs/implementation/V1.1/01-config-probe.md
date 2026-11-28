@@ -44,7 +44,7 @@ CREATE TABLE agent (
 CREATE INDEX ix_agent_tenant ON agent(tenant_id, enabled);
 ```
 
-`run` 表仍由 V1.1-02 创建；删除时的活跃 run 检查在表不存在时视为“没有活跃 run”，V1.1-02 合入后自动生效。
+`run` 表由 V1.1-02 创建。删除时的检查：有活跃 run 返回 `409 agent_has_active_runs`；只有历史 run 返回 `409 agent_has_runs`（`run.agent_id` 外键保留审计记录，建议禁用而不是删除）。
 
 ## 接口
 

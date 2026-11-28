@@ -494,6 +494,15 @@ pub async fn delete(state: &AppState, tenant: TenantId, id: &str) -> Result<Agen
                     });
                 }
 
+                // A run's `agent_id` is a foreign key, so history keeps the
+                // agent alive; deletion would otherwise surface as a 500.
+                if repo::has_runs(conn, tenant, &id).await? {
+                    return Err(AppError::Conflict {
+                        code: "agent_has_runs",
+                        message: "Agent has run history; disable it instead of deleting",
+                    });
+                }
+
                 repo::delete(conn, tenant, &id).await?;
                 Ok(current)
             })

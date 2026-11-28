@@ -261,3 +261,32 @@ pub async fn has_active_runs(
 
     Ok(active.is_some())
 }
+
+/// Returns whether the tenant has any run, active or historical, for this
+/// agent.
+///
+/// `run.agent_id` is a foreign key, so an agent with history cannot be deleted;
+/// the service reports that as a conflict instead of letting SQLite fail.
+pub async fn has_runs(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    agent_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let table =
+        query_scalar::<_, i64>("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'run'")
+            .fetch_optional(&mut *conn)
+            .await?;
+
+    if table.is_none() {
+        return Ok(false);
+    }
+
+    let any =
+        query_scalar::<_, i64>("SELECT 1 FROM run WHERE tenant_id = ? AND agent_id = ? LIMIT 1")
+            .bind(tenant.to_string())
+            .bind(agent_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+    Ok(any.is_some())
+}
