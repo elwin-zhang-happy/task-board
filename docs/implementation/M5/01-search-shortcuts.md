@@ -70,7 +70,7 @@ X-Tenant-ID: <uuid>
 ## 涉及文件
 
 ```
-crates/backend/migrations/0003_issue_fts.sql                      # 新增
+crates/backend/migrations/0004_issue_fts.sql                      # 新增
 crates/backend/src/modules/search/{mod,dto,repo,service,api}.rs   # 新增
 crates/backend/src/modules/{mod}.rs
 crates/backend/src/modules/issues/service.rs                      # hydrate_issues 供搜索复用
@@ -86,7 +86,7 @@ src/features/board/BoardPage.spec.ts
 
 ### 后端
 
-- 迁移 `0003_issue_fts.sql` 建 `issue_fts` 外部内容表（`content='issue'`、
+- 迁移 `0004_issue_fts.sql` 建 `issue_fts` 外部内容表（`content='issue'`、
   `content_rowid='rowid'`），只索引标题与描述；插入、更新、删除三个触发器保持同步，
   更新触发器只监听 `title`/`description`，状态或位置变化不重写索引。迁移末尾用
   `INSERT INTO issue_fts(issue_fts) VALUES('rebuild')` 回填已有任务。
