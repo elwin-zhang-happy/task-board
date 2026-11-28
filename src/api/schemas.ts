@@ -159,6 +159,22 @@ export const searchResponseSchema = z.object({
   items: z.array(searchHitSchema),
 });
 
+/** One issue's outcome inside a batch response. */
+export const batchItemResultSchema = z.object({
+  issue_id: z.string(),
+  outcome: z.string(),
+  code: z.string().optional(),
+  issue: issueSchema.optional(),
+});
+
+/** Response body of `POST /api/issues/batch`. */
+export const batchResultSchema = z.object({
+  updated: z.number(),
+  unchanged: z.number().default(0),
+  skipped: z.number().default(0),
+  results: z.array(batchItemResultSchema),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -179,3 +195,5 @@ export type Activity = z.infer<typeof activitySchema>;
 export type ActivityList = z.infer<typeof activityListSchema>;
 export type SearchHit = z.infer<typeof searchHitSchema>;
 export type SearchResponse = z.infer<typeof searchResponseSchema>;
+export type BatchItemResult = z.infer<typeof batchItemResultSchema>;
+export type BatchResult = z.infer<typeof batchResultSchema>;

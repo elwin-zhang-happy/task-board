@@ -253,8 +253,77 @@ pub struct ListIssuesQuery {
     pub label_id: Option<Vec<String>>,
     /// Case-insensitive substring search over title and description.
     pub q: Option<String>,
+    /// Sort column; one of `board` (default), `number`, `title`, `status`,
+    /// `priority`, `due_date`, `created_at`, `updated_at`.
+    pub sort: Option<String>,
+    /// Sort direction; `asc` (default) or `desc`.
+    pub order: Option<String>,
     /// Page size; defaults to 2000 and is capped at 2000.
     pub limit: Option<u32>,
     /// Page offset; defaults to 0.
     pub offset: Option<u32>,
+}
+
+/// Body accepted by `POST /api/issues/batch`.
+///
+/// Each issue is applied independently inside one transaction; a rejected item
+/// does not roll back the others. Missing fields reach service validation and
+/// become a `422` instead of a serde `400`.
+#[derive(Debug, Default, Deserialize)]
+pub struct BatchUpdateIssues {
+    /// Issues to update; required, de-duplicated, at most 200.
+    #[serde(default)]
+    pub issue_ids: Option<Vec<String>>,
+    /// Fields applied to every issue.
+    #[serde(default)]
+    pub patch: Option<BatchPatch>,
+}
+
+/// Fields a batch request may change.
+///
+/// Absent fields are left unchanged. `label_ids` is a full replacement set,
+/// matching the single-issue PATCH. `archive` archives each issue and cannot be
+/// combined with the other fields.
+#[derive(Debug, Default, Deserialize)]
+pub struct BatchPatch {
+    /// Target workflow status; moves each issue to the top of its column.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// New priority name.
+    #[serde(default)]
+    pub priority: Option<String>,
+    /// Replacement label set; `[]` clears every label.
+    #[serde(default)]
+    pub label_ids: Option<Vec<String>>,
+    /// Archive every issue instead of editing fields.
+    #[serde(default)]
+    pub archive: Option<bool>,
+}
+
+/// One issue's outcome inside a batch response.
+#[derive(Debug, Serialize)]
+pub struct BatchItemResult {
+    /// Issue identifier echoed from the request.
+    pub issue_id: String,
+    /// `updated`, `unchanged`, or `skipped`.
+    pub outcome: &'static str,
+    /// Machine-readable reason when `outcome` is `skipped`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The updated issue, present for `updated` outcomes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<Issue>,
+}
+
+/// Response body of `POST /api/issues/batch`.
+#[derive(Debug, Serialize)]
+pub struct BatchResult {
+    /// Number of issues that changed.
+    pub updated: i64,
+    /// Number of issues already in the requested state.
+    pub unchanged: i64,
+    /// Number of issues that could not be updated.
+    pub skipped: i64,
+    /// Per-issue outcomes, in request order.
+    pub results: Vec<BatchItemResult>,
 }

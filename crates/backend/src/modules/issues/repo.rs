@@ -123,6 +123,31 @@ pub struct IssueChanges<'a> {
     pub parent_id: Option<&'a str>,
 }
 
+/// Sort columns accepted by [`list`].
+///
+/// The variants map to constant SQL fragments; a request value is never
+/// interpolated into the statement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IssueSort {
+    /// Board order: workflow position, then column position.
+    #[default]
+    Board,
+    /// Tenant-local issue number.
+    Number,
+    /// Title, case-insensitive.
+    Title,
+    /// Workflow status order.
+    Status,
+    /// Priority rank, most urgent first.
+    Priority,
+    /// Due date, with undated issues last.
+    DueDate,
+    /// Creation timestamp.
+    CreatedAt,
+    /// Last update timestamp.
+    UpdatedAt,
+}
+
 /// Filters accepted by [`list`].
 ///
 /// Values inside one filter match any of them; different filters combine with
@@ -139,6 +164,10 @@ pub struct IssueFilters {
     pub label_id: Vec<String>,
     /// Case-insensitive substring over title and description.
     pub q: Option<String>,
+    /// Sort column.
+    pub sort: IssueSort,
+    /// Whether the sort runs descending.
+    pub descending: bool,
     /// Maximum rows to return.
     pub limit: i64,
     /// Rows to skip.
@@ -772,6 +801,45 @@ fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, tenant: TenantId, filter
     }
 }
 
+/// Appends the `ORDER BY` clause for a whitelisted sort column.
+///
+/// Every fragment is a compile-time constant; the only value derived from the
+/// request is the direction, which is reduced to `ASC` or `DESC`. `issue.id` is
+/// always the final tiebreaker so paging is deterministic.
+fn push_order(builder: &mut QueryBuilder<'_, Sqlite>, filters: &IssueFilters) {
+    builder.push(" ORDER BY ");
+    if filters.sort == IssueSort::Board {
+        builder.push("status_def.position ASC, issue.position ASC, issue.id ASC");
+        return;
+    }
+
+    let direction = if filters.descending { " DESC" } else { " ASC" };
+    match filters.sort {
+        IssueSort::Board => unreachable!("board order returned above"),
+        IssueSort::Number => builder.push("issue.number").push(direction),
+        IssueSort::Title => builder.push("issue.title COLLATE NOCASE").push(direction),
+        IssueSort::Status => builder
+            .push("status_def.position")
+            .push(direction)
+            .push(", issue.position ASC"),
+        IssueSort::Priority => builder
+            .push(
+                "CASE issue.priority \
+                 WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 \
+                 WHEN 'low' THEN 3 ELSE 4 END",
+            )
+            .push(direction),
+        // `IS NULL` sorts false before true, so undated issues stay last in
+        // both directions.
+        IssueSort::DueDate => builder
+            .push("issue.due_date IS NULL ASC, issue.due_date")
+            .push(direction),
+        IssueSort::CreatedAt => builder.push("issue.created_at").push(direction),
+        IssueSort::UpdatedAt => builder.push("issue.updated_at").push(direction),
+    };
+    builder.push(", issue.id ASC");
+}
+
 /// Lists issues for a tenant and returns the page plus the unpaged total.
 pub async fn list(
     pool: &DatabasePool,
@@ -780,7 +848,8 @@ pub async fn list(
 ) -> Result<(Vec<IssueRow>, i64), sqlx::Error> {
     let mut items: QueryBuilder<'_, Sqlite> = QueryBuilder::new(ITEM_SELECT);
     push_filters(&mut items, tenant, filters);
-    items.push(" ORDER BY status_def.position ASC, issue.position ASC, issue.id ASC LIMIT ");
+    push_order(&mut items, filters);
+    items.push(" LIMIT ");
     items.push_bind(filters.limit);
     items.push(" OFFSET ");
     items.push_bind(filters.offset);

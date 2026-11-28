@@ -2,12 +2,27 @@
 
 import { apiFetch } from "./client";
 import {
+  batchResultSchema,
   issueListSchema,
   issueSchema,
   moveResultSchema,
+  type BatchResult,
   type Issue,
   type MoveResult,
 } from "./schemas";
+
+/** Columns the list endpoint accepts in its whitelisted `sort` parameter. */
+export type IssueSortKey =
+  | "number"
+  | "title"
+  | "status"
+  | "priority"
+  | "due_date"
+  | "created_at"
+  | "updated_at";
+
+/** Sort direction accepted by `GET /api/issues`. */
+export type SortOrder = "asc" | "desc";
 
 /** Filters accepted by `GET /api/issues`; absent fields are not sent. */
 export interface IssueFilters {
@@ -20,6 +35,10 @@ export interface IssueFilters {
   label_id?: string[];
   /** Case-insensitive keyword over title and description. */
   q?: string;
+  /** Whitelisted sort column; absent keeps the board order. */
+  sort?: IssueSortKey;
+  /** Sort direction; absent is ascending. */
+  order?: SortOrder;
 }
 
 /** Body accepted by `POST /api/issues`. */
@@ -68,6 +87,10 @@ export function toIssueQuery(filters: IssueFilters): string {
   }
   if (filters.q) {
     params.set("q", filters.q);
+  }
+  if (filters.sort) {
+    params.set("sort", filters.sort);
+    params.set("order", filters.order ?? "asc");
   }
 
   const query = params.toString();
@@ -161,5 +184,30 @@ export function moveIssue(id: string, input: MoveIssueInput): Promise<MoveResult
     method: "POST",
     body: input,
     schema: moveResultSchema,
+  });
+}
+
+/**
+ * Fields a batch request may change.
+ *
+ * `label_ids` is a full replacement set, matching PATCH. `archive` cannot be
+ * combined with the other fields.
+ */
+export interface BatchPatch {
+  status?: string;
+  priority?: string;
+  label_ids?: string[];
+  archive?: boolean;
+}
+
+/** Applies one patch to many issues, returning a per-issue outcome. */
+export function batchUpdateIssues(
+  issueIds: readonly string[],
+  patch: BatchPatch,
+): Promise<BatchResult> {
+  return apiFetch("/api/issues/batch", {
+    method: "POST",
+    body: { issue_ids: [...issueIds], patch },
+    schema: batchResultSchema,
   });
 }

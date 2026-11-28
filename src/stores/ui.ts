@@ -15,6 +15,22 @@ import {
   writeStoredViews,
   type SavedView,
 } from "../features/board/boardViews";
+import {
+  readStoredLayout,
+  readStoredTableColumns,
+  readStoredTableGrouping,
+  readStoredTableSort,
+  sanitizeTableColumns,
+  toggleTableColumn,
+  writeStoredLayout,
+  writeStoredTableColumns,
+  writeStoredTableGrouping,
+  writeStoredTableSort,
+  type BoardLayout,
+  type TableColumnKey,
+  type TableGrouping,
+  type TableSort,
+} from "../features/board/issueTable";
 
 /** Restores the filter from the URL, where the last session left it. */
 function initialFilter(): BoardFilter {
@@ -62,6 +78,20 @@ export const useUiStore = defineStore("ui", {
     showEmpty: true,
     /** Named views saved on this machine under `task-board.views`. */
     savedViews: readStoredViews(),
+    /** Board or table layout; persisted under `task-board.layout`. */
+    layout: readStoredLayout(),
+    /** Visible table columns, in canonical header order. */
+    tableColumns: readStoredTableColumns(),
+    /** Table sort; `key: null` keeps the backend's board order. */
+    tableSort: readStoredTableSort(),
+    /** Table grouping choice. */
+    tableGrouping: readStoredTableGrouping(),
+    /** Issue ids checked in the table for batch operations. */
+    selectedIssueIds: [] as string[],
+    /** Anchor row for Shift range selection. */
+    lastSelectedIssueId: null as string | null,
+    /** Result summary of the last batch, shown above the table. */
+    batchNotice: "" as string,
     /** Last operation failure, shown in a banner above the board. */
     actionError: "" as string,
   }),
@@ -111,6 +141,59 @@ export const useUiStore = defineStore("ui", {
     /** Shows or hides columns without issues. */
     setShowEmpty(value: boolean) {
       this.showEmpty = value;
+    },
+    /** Switches between the board and the table, clearing batch selection. */
+    setLayout(layout: BoardLayout) {
+      if (this.layout === layout) {
+        return;
+      }
+      this.layout = layout;
+      writeStoredLayout(layout);
+      this.clearIssueSelection();
+    },
+    /** Replaces the visible table columns, persisting the sanitized list. */
+    setTableColumns(columns: readonly TableColumnKey[]) {
+      const next = sanitizeTableColumns(columns);
+      this.tableColumns = next;
+      writeStoredTableColumns(next);
+    },
+    /** Hides or reveals one table column. */
+    toggleTableColumn(key: TableColumnKey) {
+      this.actionError = "";
+      const next = toggleTableColumn(this.tableColumns, key);
+      if (next === null) {
+        this.setActionError("表格至少保留一列可见。");
+        return;
+      }
+      this.setTableColumns(next);
+    },
+    /** Replaces the table sort and persists it. */
+    setTableSort(sort: TableSort) {
+      this.tableSort = sort;
+      writeStoredTableSort(sort);
+    },
+    /** Replaces the table grouping and persists it. */
+    setTableGrouping(grouping: TableGrouping) {
+      this.tableGrouping = grouping;
+      writeStoredTableGrouping(grouping);
+    },
+    /** Replaces the checked rows and remembers the Shift anchor. */
+    selectIssues(ids: readonly string[], anchor: string | null) {
+      this.selectedIssueIds = [...ids];
+      this.lastSelectedIssueId = anchor;
+    },
+    /** Drops every checked row and the anchor. */
+    clearIssueSelection() {
+      this.selectedIssueIds = [];
+      this.lastSelectedIssueId = null;
+    },
+    /** Shows the last batch summary above the table. */
+    setBatchNotice(message: string) {
+      this.batchNotice = message;
+    },
+    /** Clears the batch summary. */
+    clearBatchNotice() {
+      this.batchNotice = "";
     },
     /** Replaces the locally saved views and persists them. */
     setSavedViews(views: SavedView[]) {

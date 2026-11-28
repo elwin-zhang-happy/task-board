@@ -5,6 +5,7 @@ import IssuePanel from "../issue/IssuePanel.vue";
 import { useBoard } from "./useBoard";
 import BoardColumn from "./BoardColumn.vue";
 import FilterBar from "./FilterBar.vue";
+import IssueTable from "./IssueTable.vue";
 import SearchBar from "./SearchBar.vue";
 
 const {
@@ -14,6 +15,7 @@ const {
   statuses,
   priorities,
   columns,
+  issues,
   labels,
   total,
   isPending,
@@ -47,6 +49,13 @@ const {
   openIssueActivityPending,
   openIssueActivityError,
   dragOverColumn,
+  layout,
+  tableColumns,
+  tableSort,
+  tableGrouping,
+  selectedIssueIds,
+  batchNotice,
+  batchBusy,
   retryAll,
   openColumnCreator,
   openTopCreator,
@@ -74,6 +83,12 @@ const {
   clearFilter,
   toggleColumn,
   setShowEmpty,
+  setLayout,
+  toggleTableColumn,
+  setTableSort,
+  setTableGrouping,
+  selectRows,
+  applyBatch,
   applyView,
   saveView,
   deleteView,
@@ -235,6 +250,24 @@ onBeforeUnmount(() => {
         :tenant-id="tenantId"
         @open="openIssue"
       />
+      <div class="layout-toggle" role="group" aria-label="视图切换">
+        <button
+          type="button"
+          :class="{ active: layout === 'board' }"
+          :aria-pressed="layout === 'board'"
+          @click="setLayout('board')"
+        >
+          看板
+        </button>
+        <button
+          type="button"
+          :class="{ active: layout === 'table' }"
+          :aria-pressed="layout === 'table'"
+          @click="setLayout('table')"
+        >
+          表格
+        </button>
+      </div>
       <button type="button" class="primary" :disabled="readOnly" @click="openTopCreator">新建任务</button>
     </header>
 
@@ -270,6 +303,11 @@ onBeforeUnmount(() => {
       <button type="button" class="dismiss" aria-label="关闭提示" @click="ui.clearActionError()">×</button>
     </div>
 
+    <div v-if="batchNotice" class="batch-notice" role="status">
+      <span>{{ batchNotice }}</span>
+      <button type="button" class="dismiss" aria-label="关闭批量结果" @click="ui.clearBatchNotice()">×</button>
+    </div>
+
     <main class="board-area">
       <div v-if="isPending" class="loading" role="status" aria-live="polite">
         <span class="sr-only">正在加载任务…</span>
@@ -295,7 +333,7 @@ onBeforeUnmount(() => {
           <button type="button" @click="clearFilter">清除筛选</button>
         </div>
 
-        <div class="columns">
+        <div v-if="layout === 'board'" class="columns">
           <BoardColumn
             v-for="column in columns"
             :key="column.key"
@@ -328,6 +366,27 @@ onBeforeUnmount(() => {
             @drag-out="setDragOverColumn(null)"
           />
         </div>
+
+        <IssueTable
+          v-else
+          :issues="issues"
+          :statuses="statuses"
+          :priorities="priorities"
+          :labels="labels"
+          :columns="tableColumns"
+          :sort="tableSort"
+          :grouping="tableGrouping"
+          :selected-ids="selectedIssueIds"
+          :keyboard-selected-id="selectedIssueId"
+          :read-only="readOnly"
+          :busy="batchBusy"
+          @open="openIssue"
+          @sort="setTableSort"
+          @selection="selectRows"
+          @grouping="setTableGrouping"
+          @toggle-column="toggleTableColumn"
+          @batch="applyBatch"
+        />
       </template>
     </main>
 
@@ -404,6 +463,33 @@ onBeforeUnmount(() => {
   flex: 1 1 240px;
   max-width: 420px;
   margin-left: auto;
+}
+
+.layout-toggle {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+.layout-toggle button {
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+
+.layout-toggle button.active {
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgb(15 23 42 / 16%);
+  font-weight: 600;
 }
 
 h1 {
@@ -502,6 +588,19 @@ h1 {
   font: inherit;
   font-size: 16px;
   line-height: 1;
+}
+
+.batch-notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  font-size: 13px;
 }
 
 .board-area {

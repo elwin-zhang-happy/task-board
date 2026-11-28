@@ -89,6 +89,7 @@ const apiMock = vi.hoisted(() => ({
   updateIssue: vi.fn(),
   archiveIssue: vi.fn(),
   moveIssue: vi.fn(),
+  batchUpdateIssues: vi.fn(),
   listIssueChildren: vi.fn(),
   listComments: vi.fn(),
   createComment: vi.fn(),
@@ -115,6 +116,7 @@ vi.mock("../../api/issues", async (importOriginal) => {
     updateIssue: apiMock.updateIssue,
     archiveIssue: apiMock.archiveIssue,
     moveIssue: apiMock.moveIssue,
+    batchUpdateIssues: apiMock.batchUpdateIssues,
     listIssueChildren: apiMock.listIssueChildren,
   };
 });
@@ -513,6 +515,76 @@ class FakeBackend {
     return { issue: moved, sibling_updates: [] };
   }
 
+  /** Mirrors the backend's per-item batch outcomes. */
+  async batch(
+    ids: readonly string[],
+    patch: {
+      status?: string;
+      priority?: string;
+      label_ids?: string[];
+      archive?: boolean;
+    },
+  ): Promise<{
+    updated: number;
+    unchanged: number;
+    skipped: number;
+    results: {
+      issue_id: string;
+      outcome: string;
+      code?: string;
+      issue?: Issue;
+    }[];
+  }> {
+    const results: {
+      issue_id: string;
+      outcome: string;
+      code?: string;
+      issue?: Issue;
+    }[] = [];
+
+    for (const id of ids) {
+      const existing = this.items.find((item) => item.id === id);
+      if (!existing) {
+        results.push({ issue_id: id, outcome: "skipped", code: "not_found" });
+        continue;
+      }
+      if (patch.archive) {
+        this.items = this.items.filter((item) => item.id !== id);
+        this.recordActivity(id, "archived", {});
+        results.push({
+          issue_id: id,
+          outcome: "updated",
+          issue: { ...existing, archived_at: "2026-11-28T00:00:00Z" },
+        });
+        continue;
+      }
+
+      let saved = existing;
+      if (patch.priority !== undefined) {
+        saved = await this.update(id, { priority: patch.priority });
+      }
+      if (patch.label_ids !== undefined) {
+        saved = await this.update(id, { label_ids: patch.label_ids });
+      }
+      if (patch.status !== undefined && patch.status !== saved.status) {
+        const column = this.items
+          .filter((item) => item.status === patch.status && item.id !== id)
+          .sort((left, right) => left.position - right.position);
+        const moved = await this.move(id, {
+          status: patch.status,
+          before_id: null,
+          after_id: column[0]?.id ?? null,
+        });
+        saved = moved.issue;
+      }
+      results.push({ issue_id: id, outcome: "updated", issue: saved });
+    }
+
+    const updated = results.filter((item) => item.outcome === "updated").length;
+    const skipped = results.filter((item) => item.outcome === "skipped").length;
+    return { updated, unchanged: 0, skipped, results };
+  }
+
   /** Records one backend-style activity row. */
   private recordActivity(
     issueId: string,
@@ -732,6 +804,9 @@ beforeEach(() => {
       },
     ) => backend.move(id, input),
   );
+  apiMock.batchUpdateIssues.mockImplementation(
+    (ids: string[], patch: Record<string, unknown>) => backend.batch(ids, patch),
+  );
   apiMock.listLabels.mockImplementation(async () => backend.listLabels());
   apiMock.createLabel.mockImplementation((input: { name: string; color: string }) =>
     backend.createLabel(input),
@@ -770,6 +845,7 @@ afterEach(() => {
   apiMock.updateIssue.mockReset();
   apiMock.archiveIssue.mockReset();
   apiMock.moveIssue.mockReset();
+  apiMock.batchUpdateIssues.mockReset();
   apiMock.listIssueChildren.mockReset();
   apiMock.getMeta.mockReset();
   apiMock.getHealth.mockReset();
@@ -2762,5 +2838,40 @@ describe("BoardPage comments and activity", () => {
       "发表评论失败：评论太长",
     );
     expect((composer.element as HTMLTextAreaElement).value).toBe("保留的评论");
+  });
+
+  it("switches to the table and applies a batch priority change", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, title: "A" }),
+      makeIssue({ id: "b", status: "todo", number: 2, title: "B" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    const tableButton = wrapper
+      .findAll(".layout-toggle button")
+      .find((button) => button.text() === "表格");
+    await tableButton?.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".table-view").exists()).toBe(true);
+    const rows = wrapper.findAll(".issue-row");
+    expect(rows).toHaveLength(2);
+
+    await rows[0].find("input[type=checkbox]").trigger("click");
+    expect(wrapper.text()).toContain("已选 1 项");
+
+    await wrapper.findAll(".batch-select")[1].setValue("high");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.batchUpdateIssues).toHaveBeenCalledWith(["a"], {
+      priority: "high",
+    });
+    expect(backend.items.find((item) => item.id === "a")?.priority).toBe("high");
+    expect(wrapper.find(".batch-notice").text()).toContain("已更新 1 项");
+    // A successful row leaves the selection, so the batch bar closes.
+    expect(wrapper.find(".batch-bar").exists()).toBe(false);
   });
 });
