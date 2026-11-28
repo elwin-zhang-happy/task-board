@@ -1,0 +1,69 @@
+//! Runtime schemas for backend payloads.
+//!
+//! Every response is validated with `safeParse` in the API client. A mismatch
+//! is logged and degraded instead of failing the whole page, because the local
+//! backend and this client ship together and a stale build should still render.
+
+import { z } from "zod";
+
+/** Tenant identity returned by `/api/meta`. */
+export const tenantInfoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+
+/** One fixed workflow status. */
+export const statusDefinitionSchema = z.object({
+  key: z.string(),
+  name: z.string(),
+  color: z.string(),
+  category: z.string(),
+  position: z.number(),
+  is_system: z.boolean(),
+});
+
+/** Response body of `GET /api/meta`. */
+export const metaResponseSchema = z.object({
+  tenant: tenantInfoSchema,
+  statuses: z.array(statusDefinitionSchema),
+  priorities: z.array(z.string()),
+});
+
+/** Label summary embedded in an issue; empty until label CRUD lands in M3. */
+export const labelRefSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  color: z.string(),
+});
+
+/** Full issue representation returned by the API. */
+export const issueSchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  number: z.number(),
+  title: z.string(),
+  description: z.string(),
+  status: z.string(),
+  priority: z.string(),
+  due_date: z.string().nullable(),
+  position: z.number(),
+  revision: z.number(),
+  labels: z.array(labelRefSchema),
+  archived_at: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+/** Paged issue list response. */
+export const issueListSchema = z.object({
+  items: z.array(issueSchema),
+  total: z.number(),
+});
+
+/** Inferred response types used across the client. */
+export type TenantInfo = z.infer<typeof tenantInfoSchema>;
+export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
+export type MetaResponse = z.infer<typeof metaResponseSchema>;
+export type LabelRef = z.infer<typeof labelRefSchema>;
+export type Issue = z.infer<typeof issueSchema>;
+export type IssueList = z.infer<typeof issueListSchema>;

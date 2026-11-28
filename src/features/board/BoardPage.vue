@@ -1,0 +1,365 @@
+<script setup lang="ts">
+import { useBoard } from "./useBoard";
+import BoardColumn from "./BoardColumn.vue";
+
+const {
+  ui,
+  tenantName,
+  priorities,
+  columns,
+  total,
+  isPending,
+  showEmptyState,
+  banner,
+  readOnly,
+  actionError,
+  isRefetching,
+  retrying,
+  creating,
+  savingIssueId,
+  archiving,
+  createErrors,
+  editErrors,
+  retryAll,
+  openColumnCreator,
+  openTopCreator,
+  startEdit,
+  submitCreate,
+  submitEdit,
+  submitArchive,
+} = useBoard();
+</script>
+
+<template>
+  <div class="board-page">
+    <header class="toolbar">
+      <div class="brand">
+        <h1>任务看板</h1>
+        <span v-if="tenantName" class="tenant">{{ tenantName }}</span>
+      </div>
+      <button type="button" class="primary" :disabled="readOnly" @click="openTopCreator">新建任务</button>
+    </header>
+
+    <div v-if="banner" class="banner" role="alert">
+      <div class="banner-text">
+        <strong>{{ banner.title }}</strong>
+        <span>{{ banner.detail }}</span>
+      </div>
+      <button type="button" :disabled="retrying" @click="retryAll">
+        {{ retrying ? "重试中…" : "重试" }}
+      </button>
+    </div>
+
+    <div v-if="actionError" class="action-error" role="alert">
+      <span>{{ actionError }}</span>
+      <button type="button" class="dismiss" aria-label="关闭提示" @click="ui.clearActionError()">×</button>
+    </div>
+
+    <main class="board-area">
+      <div v-if="isPending" class="loading" role="status" aria-live="polite">
+        <span class="sr-only">正在加载任务…</span>
+        <div class="skeleton-columns" aria-hidden="true">
+          <div v-for="index in 4" :key="index" class="skeleton-column">
+            <div class="skeleton skeleton-head" />
+            <div class="skeleton skeleton-card" />
+            <div class="skeleton skeleton-card short" />
+          </div>
+        </div>
+      </div>
+
+      <template v-else>
+        <div v-if="showEmptyState" class="empty-board">
+          <p class="empty-title">看板还没有任务</p>
+          <p class="empty-hint">点击「新建任务」，或在任意列头的「+」创建第一条任务。</p>
+          <button type="button" class="primary" @click="openTopCreator">新建任务</button>
+        </div>
+
+        <div class="columns">
+          <BoardColumn
+            v-for="column in columns"
+            :key="column.key"
+            :column="column"
+            :priorities="priorities"
+            :creating="ui.creatingColumn === column.key"
+            :editing-id="ui.editingIssueId"
+            :archiving-id="ui.archivingIssueId"
+            :creating-busy="creating"
+            :saving="savingIssueId !== null"
+            :archiving="archiving"
+            :create-errors="createErrors"
+            :edit-errors="editErrors"
+            @start-create="openColumnCreator"
+            @cancel-create="ui.stopCreate()"
+            @create="submitCreate"
+            @edit="startEdit"
+            @cancel-edit="ui.stopEdit()"
+            @save="submitEdit"
+            @archive="(issue) => ui.requestArchive(issue.id)"
+            @confirm-archive="submitArchive"
+            @cancel-archive="ui.cancelArchive()"
+          />
+        </div>
+      </template>
+    </main>
+
+    <footer class="footer">
+      <span>{{ total }} 个任务</span>
+      <span v-if="isRefetching">同步中…</span>
+      <span v-if="readOnly" class="read-only">只读</span>
+    </footer>
+  </div>
+</template>
+
+<style scoped>
+.board-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 0;
+  background: var(--page);
+}
+
+.toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+h1 {
+  margin: 0;
+  color: var(--text);
+  font-size: 18px;
+  letter-spacing: -0.02em;
+}
+
+.tenant {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.primary {
+  flex: none;
+  padding: 7px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  color: #fff;
+  background: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.primary:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.banner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--danger);
+  background: var(--danger-soft);
+}
+
+.banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.banner-text span {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.banner button {
+  flex: none;
+  padding: 5px 12px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  color: var(--danger);
+  background: var(--surface);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.banner button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.action-error {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border);
+  color: var(--danger);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.dismiss {
+  padding: 0 6px;
+  border: 0;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.board-area {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 20px;
+  overflow: auto;
+}
+
+.loading {
+  padding: 8px 0;
+}
+
+/* Screen readers announce the live region; sighted users get the skeleton. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skeleton-columns {
+  display: flex;
+  gap: 14px;
+}
+
+.skeleton-column {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 280px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-soft);
+}
+
+.skeleton {
+  border-radius: 8px;
+  background: linear-gradient(90deg, var(--border) 25%, var(--surface) 50%, var(--border) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
+.skeleton-head {
+  height: 22px;
+}
+
+.skeleton-card {
+  height: 72px;
+}
+
+.skeleton-card.short {
+  height: 52px;
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+.empty-board {
+  max-width: 420px;
+  margin: 0 auto 20px;
+  padding: 24px;
+  border: 1px dashed var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  text-align: center;
+}
+
+.empty-title {
+  margin: 0 0 8px;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.empty-hint {
+  margin: 0 0 16px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.columns {
+  display: flex;
+  height: 100%;
+  align-items: stretch;
+  gap: 14px;
+}
+
+.footer {
+  display: flex;
+  flex: none;
+  gap: 12px;
+  padding: 6px 20px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--surface);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.read-only {
+  color: var(--danger);
+}
+
+@media (max-width: 700px) {
+  .toolbar,
+  .banner,
+  .action-error,
+  .footer {
+    padding-right: 16px;
+    padding-left: 16px;
+  }
+
+  .board-area {
+    padding: 12px 16px;
+  }
+}
+</style>

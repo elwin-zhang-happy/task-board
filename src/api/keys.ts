@@ -1,0 +1,14 @@
+import type { IssueFilters } from "./issues";
+
+/**
+ * Query keys for Vue Query.
+ *
+ * Every key that names tenant data includes the tenant id, so a future tenant
+ * switch or a second window cannot read another tenant's cache.
+ */
+export const keys = {
+  meta: (tenantId: string) => ["meta", tenantId] as const,
+  issues: (tenantId: string, filters: IssueFilters) =>
+    ["issues", tenantId, filters] as const,
+  issue: (tenantId: string, id: string) => ["issue", tenantId, id] as const,
+};
