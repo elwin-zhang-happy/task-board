@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { onBeforeUnmount, onMounted } from "vue";
+
+import IssuePanel from "../issue/IssuePanel.vue";
 import { useBoard } from "./useBoard";
 import BoardColumn from "./BoardColumn.vue";
 
 const {
   ui,
   tenantName,
+  statuses,
   priorities,
   columns,
   total,
@@ -20,6 +24,7 @@ const {
   archiving,
   createErrors,
   editErrors,
+  openIssueDetail,
   openIssueId,
   dragOverColumn,
   retryAll,
@@ -31,9 +36,56 @@ const {
   submitArchive,
   openIssue,
   closeIssue,
+  saveFields,
+  moveToStatus,
   submitDrop,
   setDragOverColumn,
 } = useBoard();
+
+/**
+ * Closes the panel.
+ *
+ * Flushing the panel's pending edit belongs to `IssuePanel`: it saves on
+ * unmount, so closing never discards the last keystrokes.
+ */
+function requestClose(): void {
+  closeIssue();
+}
+
+/** `C` opens the toolbar creator, unless focus is in a text control (`FR-13`). */
+function onShortcut(event: KeyboardEvent): void {
+  if (event.key.toLowerCase() !== "c" || event.metaKey || event.ctrlKey || event.altKey) {
+    return;
+  }
+  const target = event.target as HTMLElement | null;
+  if (target && isTypingIn(target)) {
+    return;
+  }
+  // The panel owns the keyboard while it is open: replacing it with a creator
+  // would throw away the draft the user is in the middle of writing.
+  if (openIssueId.value) {
+    return;
+  }
+  event.preventDefault();
+  openTopCreator();
+}
+
+/** Whether keystrokes in this element belong to the element, not the board. */
+function isTypingIn(element: HTMLElement): boolean {
+  if (element.isContentEditable) {
+    return true;
+  }
+  const tag = element.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+onMounted(() => {
+  document.addEventListener("keydown", onShortcut);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("keydown", onShortcut);
+});
 </script>
 
 <template>
@@ -104,7 +156,7 @@ const {
             @cancel-edit="ui.stopEdit()"
             @save="submitEdit"
             @archive="(issue) => ui.requestArchive(issue.id)"
-            @confirm-archive="submitArchive"
+            @confirm-archive="(issue) => void submitArchive(issue).catch(() => undefined)"
             @cancel-archive="ui.cancelArchive()"
             @open="openIssue"
             @drop="submitDrop"
@@ -116,13 +168,21 @@ const {
     </main>
 
     <!--
-      Detail panel slot. M1-02 only needs the "open" action to work end to end;
-      the panel's content lands in M2-01, which owns IssuePanel.vue.
+      Detail panel. The panel owns its draft and saves on unmount, so closing
+      through any path (button, Esc, backdrop) flushes the last edit.
     -->
-    <aside v-if="openIssueId" class="issue-panel-placeholder" aria-label="任务详情">
-      <p>详情面板将在 M2-01 实现。</p>
-      <button type="button" @click="closeIssue">关闭</button>
-    </aside>
+    <IssuePanel
+      v-if="openIssueId && openIssueDetail"
+      :issue="openIssueDetail"
+      :statuses="statuses"
+      :priorities="priorities"
+      :read-only="readOnly"
+      :archiving="archiving"
+      :save="saveFields"
+      :move="moveToStatus"
+      :archive="submitArchive"
+      :request-close="requestClose"
+    />
 
     <footer class="footer">
       <span>{{ total }} 个任务</span>

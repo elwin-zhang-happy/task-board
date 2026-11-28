@@ -23,7 +23,16 @@ import { getHealth, getMeta } from "../../api/meta";
 import { newRequestId } from "../../api/requestId";
 import type { Issue, StatusDefinition } from "../../api/schemas";
 import { useUiStore } from "../../stores/ui";
+import type { DraftPatch as IssueDraftPatch } from "../issue/useIssueDraft";
 import { buildColumns, sortByPosition } from "./boardGroups";
+import {
+  issueFromList,
+  mirrorIssues,
+  patchCachedIssue as patchCacheIssue,
+  removeFromCache as removeCacheIssue,
+  replacePlaceholder as replaceCachePlaceholder,
+  type IssueListCache,
+} from "./issueCache";
 import {
   applyDrop,
   applyMoveResponse,
@@ -42,12 +51,6 @@ const HEALTH_POLL_MS = 15_000;
 
 /** Fallback priority list used when meta is unavailable. */
 const FALLBACK_PRIORITIES = ["urgent", "high", "medium", "low", "none"] as const;
-
-/** Shape stored in the issues query cache. */
-interface IssueListCache {
-  items: Issue[];
-  total: number;
-}
 
 /** Fields the card's inline editor can change; `status` goes through move. */
 export interface IssuePatch {
@@ -142,6 +145,19 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     return allColumns.value.filter((column) => !hidden.has(column.key));
   });
   const total = computed(() => issuesQuery.data.value?.total ?? 0);
+  /** Direct handle on the cached list, used by the detail panel. */
+  const listCache = computed(() => issuesQuery.data.value as IssueListCache | undefined);
+  /** The open issue, derived from the list cache. */
+  const openIssueFromCache = issueFromList(listCache, () => ui.openIssueId);
+  /**
+   * Copy of the issue being archived while the request runs.
+   *
+   * The optimistic archive removes the card from the list immediately, but the
+   * detail panel reads from that list. Holding the object here keeps the panel
+   * mounted and its draft intact until the server answers; a confirmed archive
+   * ends with the panel closing anyway.
+   */
+  const archivedSnapshot = ref<Issue | null>(null);
 
   const isPending = computed(
     () =>
@@ -280,11 +296,11 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
 
     try {
       const created = await createIssue({ title, status: columnKey });
-      replacePlaceholder(queryClient, queryKey, placeholder.id, created);
+      replaceCachePlaceholder(queryClient, tenantId.value, queryKey, placeholder.id, created);
       ui.stopCreate();
       void reconcile();
     } catch (error) {
-      removeFromCache(queryClient, queryKey, placeholder.id);
+      removeCacheIssue(queryClient, tenantId.value, queryKey, placeholder.id);
       if (isApiError(error) && error.status === 422) {
         // Keep the creator open with the user's text and the field error.
         createErrors.value = error.fields;
@@ -308,7 +324,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     // Snapshot before the optimistic write so a failure restores it exactly.
     const previousList = queryClient.getQueryData<IssueListCache>(queryKey);
 
-    patchCachedIssue(queryClient, queryKey, {
+    patchCacheIssue(queryClient, tenantId.value, queryKey, {
       ...issue,
       title: patch.title,
       priority: patch.priority,
@@ -322,7 +338,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
         due_date: patch.due_date,
         expected_revision: issue.revision,
       });
-      patchCachedIssue(queryClient, queryKey, saved);
+      patchCacheIssue(queryClient, tenantId.value, queryKey, saved);
       ui.stopEdit();
       void reconcile();
     } catch (error) {
@@ -349,12 +365,23 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     archiving.value = true;
     const queryKey = keys.issues(tenantId.value, filters);
     const previousList = queryClient.getQueryData<IssueListCache>(queryKey);
+    const wasOpen = ui.openIssueId === issue.id;
 
-    removeFromCache(queryClient, queryKey, issue.id);
+    // The panel reads its issue from the list cache. Take it out of the list
+    // optimistically, but keep a copy for the panel so a rejected archive does
+    // not tear the panel down mid-request; a confirmed archive closes it.
+    if (wasOpen) {
+      archivedSnapshot.value = issue;
+    }
+    removeCacheIssue(queryClient, tenantId.value, queryKey, issue.id);
 
     try {
       await archiveIssue(issue.id);
       ui.cancelArchive();
+      // A card archived from its detail panel takes the panel with it.
+      if (wasOpen) {
+        ui.closeIssue();
+      }
       void reconcile();
     } catch (error) {
       if (previousList) {
@@ -362,12 +389,15 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
       }
       ui.cancelArchive();
       ui.setActionError(`归档失败：${errorMessage(error)}`);
+      // The panel reports its own failure inline, so the reason is not lost.
+      throw error;
     } finally {
       archiving.value = false;
+      archivedSnapshot.value = null;
     }
   }
 
-  /** Opens the detail panel; the panel itself lands with M2-01. */
+  /** Opens the detail panel for a card that can hold server state. */
   function openIssue(issue: Issue): void {
     if (!isDraggableIssue(issue)) {
       return;
@@ -409,11 +439,78 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
       return;
     }
 
-    enqueueMove(queryKey, outcome.slot);
+    // The drop has already reported its failure through the banner and a
+    // refetch; nothing here awaits the link, so swallow the rejection to keep
+    // it from surfacing as an unhandled promise.
+    void enqueueMove(queryKey, outcome.slot).catch(() => undefined);
   }
 
   /**
-   * Runs one move and its cache updates, serialized per issue.
+   * Saves the detail panel's editable fields through `PATCH`.
+   *
+   * `status` is never sent: the panel's status control calls `moveToStatus`
+   * instead, so the board order always comes from the move algorithm.
+   */
+  async function saveFields(issueId: string, patch: IssueDraftPatch): Promise<Issue> {
+    const tenant = tenantId.value;
+    const queryKey = keys.issues(tenant, filters);
+    const issue = queryClient.getQueryData<IssueListCache>(queryKey)?.items
+      .find((item) => item.id === issueId);
+    if (!issue) {
+      throw new Error("任务已不在看板上，刷新后重试");
+    }
+
+    const saved = await updateIssue(issueId, {
+      title: patch.title,
+      description: patch.description,
+      priority: patch.priority,
+      due_date: patch.due_date,
+      expected_revision: patch.expected_revision,
+    });
+    patchCacheIssue(queryClient, tenant, queryKey, saved);
+    return saved;
+  }
+
+  /**
+   * Moves an issue to a status from the detail panel's dropdown.
+   *
+   * The card is appended to the bottom of the target column — the same
+   * neighbours the board reports for a drop at the end of the list — and the
+   * response is folded into the cache exactly like a drag. The returned
+   * promise settles when the queued move has run, so the panel can report a
+   * rejection instead of swallowing it.
+   */
+  async function moveToStatus(issueId: string, status: string): Promise<void> {
+    if (readOnly.value) {
+      throw new Error("本地 API 不可用，暂时无法移动任务");
+    }
+
+    const queryKey = keys.issues(tenantId.value, filters);
+    const current = queryClient.getQueryData<IssueListCache>(queryKey)?.items
+      .find((item) => item.id === issueId);
+    if (!current) {
+      throw new Error("任务已不在看板上，刷新后重试");
+    }
+    if (current.status === status) {
+      return;
+    }
+
+    const cached = queryClient.getQueryData<IssueListCache>(queryKey)?.items ?? [];
+    const column = sortByPosition(
+      cached.filter((item) => item.status === status && item.id !== issueId),
+    );
+    const last = column.length > 0 ? column[column.length - 1] : undefined;
+
+    await enqueueMove(queryKey, {
+      issueId,
+      status,
+      beforeId: last?.id ?? null,
+      afterId: null,
+    });
+  }
+
+  /**
+   * Queues one move on its issue's chain and returns that link of the chain.
    *
    * The snapshot for a rollback is taken inside the chain, right before the
    * optimistic write, so it reflects any earlier move that already settled.
@@ -421,15 +518,20 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
   function enqueueMove(
     queryKey: ReturnType<typeof keys.issues>,
     slot: DropSlot,
-  ): void {
+  ): Promise<void> {
     const previous = moveChains.get(slot.issueId) ?? Promise.resolve();
-    const next = previous.then(() => runMove(queryKey, slot));
-    moveChains.set(slot.issueId, next);
-    void next.finally(() => {
-      if (moveChains.get(slot.issueId) === next) {
+    const run = previous.then(() => runMove(queryKey, slot));
+    // The chain stores the settled link, never the rejected one: a failed move
+    // must not stop later moves of the same card from being attempted.
+    const settled = run.catch(() => undefined);
+    moveChains.set(slot.issueId, settled);
+    void settled.then(() => {
+      if (moveChains.get(slot.issueId) === settled) {
         moveChains.delete(slot.issueId);
       }
     });
+    // The caller gets the real link, so a panel can surface the rejection.
+    return run;
   }
 
   async function runMove(
@@ -463,6 +565,15 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
           ? { ...previous, items: applyMoveResponse(previous.items, result) }
           : previous,
       );
+      // The single-issue entry mirrors the list so the panel sees the move and
+      // the renumbered siblings; the list already holds their merged copies.
+      const merged = queryClient.getQueryData<IssueListCache>(queryKey)?.items ?? [];
+      const touched = merged.filter(
+        (item) =>
+          item.id === result.issue.id ||
+          result.sibling_updates.some((sibling) => sibling.id === item.id),
+      );
+      mirrorIssues(queryClient, tenantId.value, touched);
       // A rebalance renumbered the column; the response only lists siblings,
       // so a refetch keeps every other position honest. Ordinary moves are
       // already fully described by the optimistic update and its echo.
@@ -475,6 +586,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
       // A 409 means the column changed under us; either way, the server is the
       // only trustworthy order after a rejected move, so refresh the board.
       void reconcile();
+      throw error;
     }
   }
 
@@ -523,6 +635,12 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     editErrors,
     openIssueId: computed(() => ui.openIssueId),
     dragOverColumn: computed(() => ui.dragOverColumn),
+    /** The issue whose detail panel is open, read from the list cache. */
+    openIssueDetail: computed(
+      () => openIssueFromCache.value ?? archivedSnapshot.value ?? undefined,
+    ),
+    /** Every issue currently cached, used by the panel's status dropdown. */
+    cachedIssues: issues,
     // Actions
     retryAll,
     openColumnCreator,
@@ -535,51 +653,9 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     closeIssue: () => ui.closeIssue(),
     submitDrop,
     setDragOverColumn,
+    saveFields,
+    moveToStatus,
   };
-}
-
-/** Replaces the optimistic card with the backend's full representation. */
-function replacePlaceholder(
-  client: QueryClient,
-  queryKey: ReturnType<typeof keys.issues>,
-  placeholderId: string,
-  created: Issue,
-): void {
-  client.setQueryData(queryKey, (previous: IssueListCache | undefined) => {
-    const items = sortByPosition(
-      (previous?.items ?? []).filter((item) => item.id !== placeholderId).concat(created),
-    );
-    return { items, total: Math.max(previous?.total ?? 0, items.length) };
-  });
-}
-
-/** Removes a single issue from the list cache and keeps the total in step. */
-function removeFromCache(
-  client: QueryClient,
-  queryKey: ReturnType<typeof keys.issues>,
-  issueId: string,
-): void {
-  client.setQueryData(queryKey, (previous: IssueListCache | undefined) => {
-    const items = (previous?.items ?? []).filter((item) => item.id !== issueId);
-    return { items, total: items.length };
-  });
-}
-
-/** Applies a full issue object to the cached list. */
-function patchCachedIssue(
-  client: QueryClient,
-  queryKey: ReturnType<typeof keys.issues>,
-  issue: Issue,
-): void {
-  client.setQueryData(queryKey, (previous: IssueListCache | undefined) => {
-    if (!previous) {
-      return previous;
-    }
-    return {
-      ...previous,
-      items: sortByPosition(previous.items.map((item) => (item.id === issue.id ? issue : item))),
-    };
-  });
 }
 
 /** Builds a temporary card shown until the backend confirms the new issue. */

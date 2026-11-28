@@ -16,7 +16,7 @@
 - `src-tauri/`：Tauri 2 外壳，用 `tauri-plugin-httpd` 托管后端 Router，只负责窗口与 `api_config`
 - 所有业务数据带 `tenant_id`；MVP 只有一个本地租户，结构上预留服务器与多租户拆分
 
-> 当前状态：M0-01–M0-05、M1-01、M1-02 已完成；M0-03 的 Windows/Linux 冒烟待补。`crates/backend` 提供 SQLite 租户基础设施、`/api/health`、`/api/meta`、Issue 的列表/创建/详情/更新/归档，以及带位置算法的 `POST /api/issues/{id}/move`；Tauri 外壳通过 `tauri-plugin-httpd` 托管 API，前端经 `api_config` 与 HTTP 访问。前端提供按状态分组的看板、新建/行内编辑/归档、加载骨架、空态与错误横幅，以及跨列拖拽改状态、同列拖拽排序：乐观更新、失败回滚、同一卡片请求串行化，卡片可用键盘聚焦并打开详情（详情面板内容推迟到 M2-01）。
+> 当前状态：M0-01–M0-05、M1-01、M1-02、M2-01 已完成；M0-03 的 Windows/Linux 冒烟待补。`crates/backend` 提供 SQLite 租户基础设施、`/api/health`、`/api/meta`、Issue 的列表/创建/详情/更新/归档，以及带位置算法的 `POST /api/issues/{id}/move`；Tauri 外壳通过 `tauri-plugin-httpd` 托管 API，前端经 `api_config` 与 HTTP 访问。前端提供按状态分组的看板、新建/行内编辑/归档、加载骨架、空态与错误横幅，以及跨列拖拽改状态、同列拖拽排序：乐观更新、失败回滚、同一卡片请求串行化，卡片可用键盘聚焦并打开详情。详情侧栏支持标题/描述/优先级/截止日期编辑（500ms 防抖自动保存、失败回滚、422 保留输入、关闭前 flush）、通过 move 的状态下拉与归档二次确认。
 
 ## 开发
 

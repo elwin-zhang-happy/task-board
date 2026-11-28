@@ -312,6 +312,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // A test that froze the clock must hand back real timers, or the next one
+  // mounts a board whose queries never settle.
+  vi.useRealTimers();
   // Unmount first: each mounted board owns a live Sortable per column, and
   // leaving them attached would leak document-level listeners into later tests.
   activeWrapper?.unmount();
@@ -748,7 +751,7 @@ describe("BoardPage card interaction", () => {
     await wrapper.find("article.card").trigger("click");
     await flushPromises();
 
-    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(true);
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
   });
 
   it("makes cards focusable and opens them from the keyboard", async () => {
@@ -763,14 +766,14 @@ describe("BoardPage card interaction", () => {
     await card.trigger("keydown", { key: "Enter" });
     await flushPromises();
 
-    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(true);
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
 
-    await wrapper.find("aside button").trigger("click");
+    await wrapper.find("button[aria-label='关闭详情']").trigger("click");
 
     await card.trigger("keydown", { key: " " });
     await flushPromises();
 
-    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(true);
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
   });
 
   it("does not open the panel from the card's action buttons", async () => {
@@ -783,7 +786,7 @@ describe("BoardPage card interaction", () => {
     await editButton!.trigger("click");
     await flushPromises();
 
-    expect(wrapper.find("aside.issue-panel-placeholder").exists()).toBe(false);
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
     expect(wrapper.find("form.editor").exists()).toBe(true);
   });
 
@@ -837,5 +840,401 @@ describe("BoardPage card interaction", () => {
     // A press on 编辑 must not start a drag or become filtered into one.
     expect(onHandle(editButton, section)).toBe(false);
     expect(filtered(editButton, section)).toBe(true);
+  });
+});
+
+describe("BoardPage detail panel", () => {
+  /** Opens the panel and switches to fake timers for the debounce window. */
+  async function openPanel(wrapper: ReturnType<typeof mountBoard>) {
+    await wrapper.find("article.card").trigger("click");
+    await flushPromises();
+    const panel = wrapper.find("aside.issue-panel");
+    // Fake timers go on only after the queries have settled: Vue Query's
+    // scheduler uses timers, so freezing the clock before mount would stall it.
+    vi.useFakeTimers();
+    return panel;
+  }
+
+  /** Advances past the autosave debounce and settles the request. */
+  async function passDebounce(): Promise<void> {
+    vi.advanceTimersByTime(550);
+    await vi.runOnlyPendingTimersAsync?.();
+    await flushPromises();
+    await flushPromises();
+  }
+
+  it("shows the issue's fields and number in the panel", async () => {
+    seed([
+      makeIssue({
+        id: "a",
+        status: "todo",
+        number: 7,
+        title: "写周报",
+        description: "周报正文",
+        priority: "high",
+        due_date: "2026-12-01",
+      }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    expect((panel.find("input[aria-label='标题']").element as HTMLInputElement).value).toBe(
+      "写周报",
+    );
+    expect((panel.find("textarea[aria-label='描述']").element as HTMLTextAreaElement).value).toBe(
+      "周报正文",
+    );
+    expect((panel.find("select[aria-label='优先级']").element as HTMLSelectElement).value).toBe(
+      "high",
+    );
+    expect((panel.find("input[aria-label='截止日期']").element as HTMLInputElement).value).toBe(
+      "2026-12-01",
+    );
+    expect(panel.text()).toContain("#7");
+    vi.useRealTimers();
+  });
+
+  it("autosaves an edited title and reflects it on the card", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "旧标题" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await panel.find("input[aria-label='标题']").setValue("新标题");
+    expect(apiMock.updateIssue).not.toHaveBeenCalled();
+
+    await passDebounce();
+
+    expect(apiMock.updateIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ title: "新标题", expected_revision: 0 }),
+    );
+    expect(wrapper.find("article.card").text()).toContain("新标题");
+    vi.useRealTimers();
+  });
+
+  it("never sends status through PATCH", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await panel.find("select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ status: "done", before_id: null, after_id: null }),
+    );
+    const patchCalls = apiMock.updateIssue.mock.calls as unknown as [string, Record<string, unknown>][];
+    for (const [, body] of patchCalls) {
+      expect(body).not.toHaveProperty("status");
+    }
+    vi.useRealTimers();
+  });
+
+  it("moves the card into the target column when the status changes", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await panel.find("select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+
+    expect(wrapper.find('section[aria-label="待开始"]').findAll("article.card")).toHaveLength(0);
+    expect(wrapper.find('section[aria-label="已完成"]').findAll("article.card")).toHaveLength(1);
+    vi.useRealTimers();
+  });
+
+  it("appends to the bottom of the target column without disturbing its order", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1 }),
+      makeIssue({ id: "b", status: "done", number: 2, position: 1024 }),
+      makeIssue({ id: "c", status: "done", number: 3, position: 2048 }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await panel.find("select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ status: "done", before_id: "c", after_id: null }),
+    );
+    const done = wrapper.find('section[aria-label="已完成"]');
+    expect(done.findAll("article.card").map((card) => card.attributes("aria-label"))).toEqual([
+      expect.stringContaining("Issue b"),
+      expect.stringContaining("Issue c"),
+      expect.stringContaining("Issue a"),
+    ]);
+    vi.useRealTimers();
+  });
+
+  it("does not move the card when the pending field save fails", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "原标题" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+    vi.useRealTimers();
+
+    apiMock.updateIssue.mockRejectedValue(
+      new ApiError({ status: 500, code: "internal", message: "服务器错误" }),
+    );
+
+    await panel.find("input[aria-label='标题']").setValue("改坏了");
+    await panel.find("select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.moveIssue).not.toHaveBeenCalled();
+    // Two independent surfaces report it: the draft's save error and the
+    // panel's own note that the status change was skipped.
+    const errors = wrapper.findAll("aside.issue-panel .panel-error").map((node) => node.text());
+    expect(errors.join(" | ")).toContain("未执行状态变更");
+    expect(errors.join(" | ")).toContain("保存失败");
+    expect(wrapper.find('section[aria-label="待开始"]').findAll("article.card")).toHaveLength(1);
+  });
+
+  it("restores the original value and reports it when a save fails", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "原标题" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    apiMock.updateIssue.mockRejectedValue(
+      new ApiError({ status: 500, code: "internal", message: "服务器错误" }),
+    );
+
+    await panel.find("input[aria-label='标题']").setValue("改坏了");
+    await passDebounce();
+
+    const input = wrapper.find("aside.issue-panel input[aria-label='标题']");
+    expect((input.element as HTMLInputElement).value).toBe("原标题");
+    expect(wrapper.find("aside.issue-panel .panel-error").text()).toContain("保存失败");
+    vi.useRealTimers();
+  });
+
+  it("keeps the user's text and shows field errors on a 422", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "原标题" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    apiMock.updateIssue.mockRejectedValue(
+      new ApiError({
+        status: 422,
+        code: "validation_failed",
+        message: "Validation failed",
+        fields: { title: "too_long" },
+      }),
+    );
+
+    await panel.find("input[aria-label='标题']").setValue("很长的标题");
+    await passDebounce();
+
+    const input = wrapper.find("aside.issue-panel input[aria-label='标题']");
+    expect((input.element as HTMLInputElement).value).toBe("很长的标题");
+    expect(wrapper.find("aside.issue-panel .field-error").text()).toBe("too_long");
+    vi.useRealTimers();
+  });
+
+  it("saves a pending edit when the panel is closed", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "原标题" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await panel.find("input[aria-label='标题']").setValue("关闭前输入");
+    expect(apiMock.updateIssue).not.toHaveBeenCalled();
+
+    await wrapper.find("button[aria-label='关闭详情']").trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.updateIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ title: "关闭前输入" }),
+    );
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
+    expect(wrapper.find("article.card").text()).toContain("关闭前输入");
+    vi.useRealTimers();
+  });
+
+  it("opens the panel again with the saved value", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "原标题" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    let panel = await openPanel(wrapper);
+
+    await panel.find("input[aria-label='标题']").setValue("保存过的标题");
+    await passDebounce();
+
+    await wrapper.find("button[aria-label='关闭详情']").trigger("click");
+    await flushPromises();
+
+    panel = await openPanel(wrapper);
+    const input = panel.find("input[aria-label='标题']");
+    expect((input.element as HTMLInputElement).value).toBe("保存过的标题");
+    vi.useRealTimers();
+  });
+
+  it("closes on Esc from inside the panel", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    await openPanel(wrapper);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
+  });
+
+  it("closes when the backdrop outside the panel is clicked", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    await openPanel(wrapper);
+    vi.useRealTimers();
+    await flushPromises();
+
+    await wrapper.find(".panel-backdrop").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
+  });
+
+  it("archives only after the panel's confirmation and closes the panel", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "待归档" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+    vi.useRealTimers();
+
+    await panel.findAll("button").find((button) => button.text() === "归档")!.trigger("click");
+    expect(apiMock.archiveIssue).not.toHaveBeenCalled();
+    expect(panel.text()).toContain("确定吗");
+
+    await panel.findAll("button").find((button) => button.text() === "确认归档")!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.archiveIssue).toHaveBeenCalledWith("a");
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
+    expect(wrapper.find('section[aria-label="待开始"]').findAll("article.card")).toHaveLength(0);
+  });
+
+  it("keeps the panel open and reports it when archiving fails", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+    backend.archiveError = new ApiError({ status: 500, code: "internal", message: "服务器错误" });
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    await openPanel(wrapper);
+    vi.useRealTimers();
+    await flushPromises();
+
+    const panel = wrapper.find("aside.issue-panel");
+    await panel.findAll("button").find((button) => button.text() === "归档")!.trigger("click");
+    await panel.findAll("button").find((button) => button.text() === "确认归档")!.trigger("click");
+    await flushPromises();
+    await flushPromises();
+    await nextTick();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
+    expect(wrapper.find("aside.issue-panel .panel-error").text()).toContain("归档失败");
+    expect(wrapper.find('section[aria-label="待开始"]').findAll("article.card")).toHaveLength(1);
+  });
+});
+
+describe("BoardPage shortcuts", () => {
+  it("opens the creator with C from the board", async () => {
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "c" }));
+    await flushPromises();
+
+    expect(wrapper.find('section[aria-label="待开始"] form.creator').exists()).toBe(true);
+  });
+
+  it("ignores C while the detail panel is open so the draft survives", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    await wrapper.find("article.card").trigger("click");
+    await flushPromises();
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "c" }));
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
+    expect(wrapper.findAll("form.creator")).toHaveLength(0);
+  });
+
+  it("does not open the creator when C is typed into a field", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    await wrapper.find("article.card").trigger("click");
+    await flushPromises();
+
+    const description = wrapper.find("aside.issue-panel textarea[aria-label='描述']");
+    description.element.dispatchEvent(new KeyboardEvent("keydown", { key: "c", bubbles: true }));
+    await flushPromises();
+
+    expect(wrapper.findAll("form.creator")).toHaveLength(0);
+  });
+
+  it("saves through the keyboard alone: open, edit, change status, close", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "键盘任务" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("article.card").trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
+
+    await wrapper.find("aside.issue-panel input[aria-label='标题']").setValue("键盘改过");
+    await wrapper.find("aside.issue-panel select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.updateIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ title: "键盘改过" }),
+    );
+    expect(apiMock.moveIssue).toHaveBeenCalled();
+    expect(wrapper.find('section[aria-label="已完成"]').findAll("article.card")).toHaveLength(1);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushPromises();
+    await flushPromises();
+
+    expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
+    expect(wrapper.find('section[aria-label="已完成"]').text()).toContain("键盘改过");
   });
 });
