@@ -100,7 +100,8 @@ impl IntoResponse for AppError {
         };
 
         if status.is_server_error() {
-            tracing::error!(error = %self, "request failed");
+            // Debug keeps the underlying sqlx/anyhow source, which Display drops.
+            tracing::error!(error = ?self, "request failed");
         } else {
             tracing::debug!(%status, code, "request rejected");
         }

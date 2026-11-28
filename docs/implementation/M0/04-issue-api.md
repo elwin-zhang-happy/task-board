@@ -62,7 +62,7 @@
 
 ## 验证记录
 
-- `cargo test -p task-board-backend --offline`：81 个测试通过，其中 M0-04 覆盖 Issue 创建/列表/详情/更新/归档、两租户编号、归档重启、筛选、1 MiB 请求体限制与统一错误体。
+- `cargo test -p task-board-backend --offline`：82 个测试通过，其中 M0-04 覆盖 Issue 创建/列表/详情/更新/归档、两租户编号、归档重启、筛选、1 MiB 请求体限制与统一错误体。
 - `cargo test -p task-board --offline`：5 个测试通过（沙箱外运行）。
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features --offline -- -D warnings`、`npm run build`：通过。
 - 真实 server 冒烟：`/api/meta` 返回租户、7 个状态、5 个优先级；创建 201 且编号连续；PATCH 仅更新传入字段，值未变化时不递增 `revision`；`status` 返回 422；`expected_revision` 不匹配返回 409 `revision_conflict`；DELETE 归档且重复归档幂等；无鉴权 401、无租户 400、坏 JSON 与超过 1 MiB 的请求体均返回 400 并带 `request_id`。

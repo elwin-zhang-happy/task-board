@@ -8,6 +8,7 @@ pub mod modules;
 pub mod platform;
 
 use std::{
+    any::Any,
     fmt,
     path::{Path, PathBuf},
     str::FromStr,
@@ -25,7 +26,7 @@ use serde::Serialize;
 use sqlx_sqlite::SqliteTransaction;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tower_http::cors::CorsLayer;
+use tower_http::{catch_panic::CatchPanicLayer, cors::CorsLayer};
 
 use crate::platform::{
     auth::{ApiToken, require_auth},
@@ -60,13 +61,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Creates application state from validated configuration and an already
-    /// initialized database pool.
-    pub fn new(config: AppConfig, pool: DatabasePool) -> Self {
-        let token = ApiToken::generate().expect("operating system randomness should be available");
-        Self::with_token(config, pool, token)
-    }
-
     /// Creates application state with an explicit API token.
     pub fn with_token(config: AppConfig, pool: DatabasePool, api_token: ApiToken) -> Self {
         Self {
@@ -156,8 +150,17 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(cors_layer())
+        // Inside `track_request` so a recovered panic still gets a request id in
+        // both the response header and the JSON error body.
+        .layer(CatchPanicLayer::custom(handle_panic))
         .layer(middleware::from_fn(request_id::track_request))
         .with_state(state)
+}
+
+fn handle_panic(_payload: Box<dyn Any + Send + 'static>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    AppError::Unexpected(anyhow::anyhow!("request handler panicked")).into_response()
 }
 
 fn cors_layer() -> CorsLayer {
@@ -282,6 +285,13 @@ pub(crate) mod test_support {
         )
     }
 
+    /// Builds state with a lazy in-memory pool for routing-only tests.
+    pub(crate) fn lazy_state() -> AppState {
+        let pool = DatabasePool::connect_lazy("sqlite::memory:")
+            .expect("in-memory test pool should be configured");
+        AppState::with_token(AppConfig::default(), pool, ApiToken::from_secret(TOKEN))
+    }
+
     /// Builds application state backed by the database at `database_url`.
     pub(crate) async fn state_at(database_url: &str) -> AppState {
         let pool = initialize_database(database_url)
@@ -373,9 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_endpoint_reports_ok() {
-        let pool = DatabasePool::connect_lazy("sqlite::memory:")
-            .expect("in-memory test pool should be configured");
-        let state = AppState::new(AppConfig::default(), pool);
+        let state = test_support::lazy_state();
         let response = router(state)
             .oneshot(
                 Request::builder()
@@ -402,11 +410,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn panicking_handler_returns_internal_error_with_request_id() {
+        async fn boom() -> &'static str {
+            panic!("boom")
+        }
+
+        let app = Router::new()
+            .route("/boom", get(boom))
+            .layer(CatchPanicLayer::custom(handle_panic))
+            .layer(middleware::from_fn(request_id::track_request));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/boom")
+                    .body(Body::empty())
+                    .expect("request should be valid"),
+            )
+            .await
+            .expect("panic should be converted into a response");
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let request_id = response
+            .headers()
+            .get(request_id::REQUEST_ID_HEADER)
+            .expect("recovered panic should carry a request id")
+            .to_str()
+            .expect("request id should be UTF-8")
+            .to_owned();
+
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("error body should be readable");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&body).expect("error body should be JSON");
+        assert_eq!(payload["error"]["code"], "internal");
+        assert_eq!(payload["error"]["request_id"], request_id);
+    }
+
+    #[tokio::test]
     async fn cors_allows_each_whitelisted_origin() {
         for origin in ALLOWED_ORIGINS {
-            let pool = DatabasePool::connect_lazy("sqlite::memory:")
-                .expect("in-memory test pool should be configured");
-            let app = router(AppState::new(AppConfig::default(), pool));
+            let app = router(test_support::lazy_state());
             let response = app
                 .oneshot(
                     Request::builder()
@@ -428,9 +473,7 @@ mod tests {
 
     #[tokio::test]
     async fn cors_rejects_unlisted_origin() {
-        let pool = DatabasePool::connect_lazy("sqlite::memory:")
-            .expect("in-memory test pool should be configured");
-        let response = router(AppState::new(AppConfig::default(), pool))
+        let response = router(test_support::lazy_state())
             .oneshot(
                 Request::builder()
                     .uri("/api/health")
@@ -452,9 +495,7 @@ mod tests {
 
     #[tokio::test]
     async fn cors_preflight_allows_api_headers() {
-        let pool = DatabasePool::connect_lazy("sqlite::memory:")
-            .expect("in-memory test pool should be configured");
-        let response = router(AppState::new(AppConfig::default(), pool))
+        let response = router(test_support::lazy_state())
             .oneshot(
                 Request::builder()
                     .method(Method::OPTIONS)
@@ -490,9 +531,7 @@ mod tests {
 
     #[tokio::test]
     async fn unauthenticated_errors_carry_matching_request_id() {
-        let pool = DatabasePool::connect_lazy("sqlite::memory:")
-            .expect("in-memory test pool should be configured");
-        let response = router(AppState::new(AppConfig::default(), pool))
+        let response = router(test_support::lazy_state())
             .oneshot(
                 Request::builder()
                     .uri("/api/does-not-exist")
@@ -524,9 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn cors_exposes_request_id_header() {
-        let pool = DatabasePool::connect_lazy("sqlite::memory:")
-            .expect("in-memory test pool should be configured");
-        let response = router(AppState::new(AppConfig::default(), pool))
+        let response = router(test_support::lazy_state())
             .oneshot(
                 Request::builder()
                     .uri("/api/health")

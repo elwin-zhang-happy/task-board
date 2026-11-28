@@ -107,6 +107,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::platform::auth::ApiToken;
 
     async fn protected_router() -> (TempDir, DatabasePool, Router) {
         let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
@@ -115,7 +116,11 @@ mod tests {
         let pool = crate::platform::db::initialize_database(&database_url)
             .await
             .expect("database should initialize");
-        let state = AppState::new(crate::platform::config::AppConfig::default(), pool.clone());
+        let state = AppState::with_token(
+            crate::platform::config::AppConfig::default(),
+            pool.clone(),
+            ApiToken::from_secret("test-token"),
+        );
 
         let app = Router::new()
             .route("/api/protected", get(read_tenant))

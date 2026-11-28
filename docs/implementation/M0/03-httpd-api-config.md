@@ -81,6 +81,7 @@ pub async fn start(app: &AppHandle, router: Router) -> Result<u16, String> {
 - `cargo test -p task-board-backend --offline`：34 个测试通过，包含租户/鉴权/CORS、request_id 生成与错误体注入、仅在存在待执行迁移时备份、token 文件创建与权限收紧等用例。
 - `cargo test -p task-board --offline`：5 个测试通过，新增真实 TCP 集成测试验证 `backend::router` 的健康检查与 CORS；其余覆盖启动等待、`api_config` ready/error IPC、端口回退与停止释放。
 - `cargo clippy --workspace --all-targets --all-features --offline -- -D warnings`：通过。
+- 补齐设计 §5.4 的 Recover 层：handler panic 转换为 500 `internal`，响应头与错误体都带 `request_id`；release 配置移除 `panic = "abort"`，否则该层在发布构建中无法捕获 panic。新增 `panicking_handler_returns_internal_error_with_request_id`，后端测试增至 82 个。
 - `npm run build`：通过。
 - 桌面端已初始化 tracing subscriber；backend 的备份、请求与错误日志会在 stderr 输出，`RUST_LOG` 可覆盖默认过滤级别。
 - 独立 `server` 支持 `API_TOKEN` / `--token`；未提供时在数据库同目录创建 0600 的 `api-token` 并复用，不把 token 写入日志。

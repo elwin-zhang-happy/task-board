@@ -2,31 +2,65 @@
 
 use sqlx::{
     query::query, query_as::query_as, query_builder::QueryBuilder, query_scalar::query_scalar,
+    row::Row,
 };
-use sqlx_sqlite::{Sqlite, SqliteConnection};
+use sqlx_sqlite::{Sqlite, SqliteConnection, SqliteRow};
 
 use crate::{
     modules::issues::dto::Issue,
     platform::{db::DatabasePool, tenant::TenantId},
 };
 
-/// Row tuple matching the 13 issue columns selected by the queries below.
-#[allow(clippy::type_complexity)]
-pub type IssueRow = (
-    String,
-    String,
-    i64,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    f64,
-    i64,
-    Option<String>,
-    String,
-    String,
-);
+/// One issue row as selected by the queries below.
+#[derive(Debug)]
+pub struct IssueRow {
+    /// Issue identifier.
+    pub id: String,
+    /// Owning tenant.
+    pub tenant_id: String,
+    /// Tenant-local issue number.
+    pub number: i64,
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Workflow status key.
+    pub status: String,
+    /// Priority name.
+    pub priority: String,
+    /// Due date when set.
+    pub due_date: Option<String>,
+    /// Board position within the status column.
+    pub position: f64,
+    /// Optimistic concurrency revision.
+    pub revision: i64,
+    /// Archival timestamp when archived.
+    pub archived_at: Option<String>,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Last update timestamp.
+    pub updated_at: String,
+}
+
+impl<'r> sqlx::from_row::FromRow<'r, SqliteRow> for IssueRow {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            tenant_id: row.try_get("tenant_id")?,
+            number: row.try_get("number")?,
+            title: row.try_get("title")?,
+            description: row.try_get("description")?,
+            status: row.try_get("status")?,
+            priority: row.try_get("priority")?,
+            due_date: row.try_get("due_date")?,
+            position: row.try_get("position")?,
+            revision: row.try_get("revision")?,
+            archived_at: row.try_get("archived_at")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+}
 
 /// Values required to insert a new issue.
 pub struct NewIssue<'a> {
@@ -116,37 +150,21 @@ const COUNT_SELECT: &str =
 
 /// Maps a raw row into the API representation. Labels stay empty in M0-04.
 pub fn row_to_issue(row: IssueRow) -> Issue {
-    let (
-        id,
-        tenant_id,
-        number,
-        title,
-        description,
-        status,
-        priority,
-        due_date,
-        position,
-        revision,
-        archived_at,
-        created_at,
-        updated_at,
-    ) = row;
-
     Issue {
-        id,
-        tenant_id,
-        number,
-        title,
-        description,
-        status,
-        priority,
-        due_date,
-        position,
-        revision,
+        id: row.id,
+        tenant_id: row.tenant_id,
+        number: row.number,
+        title: row.title,
+        description: row.description,
+        status: row.status,
+        priority: row.priority,
+        due_date: row.due_date,
+        position: row.position,
+        revision: row.revision,
         labels: Vec::new(),
-        archived_at,
-        created_at,
-        updated_at,
+        archived_at: row.archived_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     }
 }
 

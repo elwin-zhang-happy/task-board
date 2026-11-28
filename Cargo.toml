@@ -6,5 +6,6 @@ resolver = "2"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# Keep unwinding so the backend's panic-recovery layer can turn a handler
+# panic into a 500 response instead of aborting the whole desktop process.
 strip = true

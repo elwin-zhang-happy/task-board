@@ -280,6 +280,7 @@ async fn prune_backups(new_backup_path: &Path) {
             Ok(None) => break,
             Err(error) => {
                 tracing::warn!(%error, "failed to read a database backup entry");
+                break;
             }
         }
     }

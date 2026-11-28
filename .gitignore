@@ -28,3 +28,9 @@ refs/
 
 # Cargo workspace build output
 /target/
+
+# Local runtime data created by the standalone server and desktop app
+api-token
+task-board.db
+task-board.db-*
+backups/
