@@ -685,7 +685,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(payload["total"], json!(1));
         assert_eq!(payload["items"][0]["title"], "Labeled");
-        assert_eq!(payload["items"][0]["labels"], json!([]));
+        assert_eq!(payload["items"][0]["labels"][0]["name"], "bug");
+        assert_eq!(payload["items"][0]["labels"][0]["color"], "#ef4444");
     }
 
     #[tokio::test]

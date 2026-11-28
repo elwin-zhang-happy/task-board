@@ -19,9 +19,17 @@ import {
   type IssueFilters,
 } from "../../api/issues";
 import { keys } from "../../api/keys";
+import {
+  createLabel as createLabelApi,
+  deleteLabel as deleteLabelApi,
+  listLabels,
+  updateLabel as updateLabelApi,
+  type CreateLabelInput,
+  type UpdateLabelInput,
+} from "../../api/labels";
 import { getHealth, getMeta } from "../../api/meta";
 import { newRequestId } from "../../api/requestId";
-import type { Issue, StatusDefinition } from "../../api/schemas";
+import type { Issue, Label, StatusDefinition } from "../../api/schemas";
 import { useUiStore } from "../../stores/ui";
 import type { DraftPatch as IssueDraftPatch } from "../issue/useIssueDraft";
 import { buildColumns, sortByPosition } from "./boardGroups";
@@ -124,6 +132,16 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     retryDelay: 500,
   });
 
+  // Labels change rarely; the picker can be opened many times without a refetch.
+  const labelsQuery = useQuery({
+    queryKey: computed(() => keys.labels(tenantId.value)),
+    queryFn: ({ signal }) => listLabels({ signal }),
+    enabled: configReady,
+    retry: 1,
+    retryDelay: 500,
+    staleTime: 5 * 60_000,
+  });
+
   const tenantName = computed(() => metaQuery.data.value?.tenant.name ?? "");
   const statuses = computed<StatusDefinition[]>(() => metaQuery.data.value?.statuses ?? []);
   const priorities = computed(() =>
@@ -132,6 +150,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
       : [...FALLBACK_PRIORITIES],
   );
   const issues = computed(() => issuesQuery.data.value?.items ?? []);
+  const labels = computed<Label[]>(() => labelsQuery.data.value?.items ?? []);
   const allColumns = computed(() => buildColumns(statuses.value, issues.value));
   /**
    * Columns actually rendered.
@@ -465,6 +484,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
       description: patch.description,
       priority: patch.priority,
       due_date: patch.due_date,
+      label_ids: patch.label_ids,
       expected_revision: patch.expected_revision,
     });
     patchCacheIssue(queryClient, tenant, queryKey, saved);
@@ -612,6 +632,44 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     return issuesQuery.refetch({ throwOnError: false }).then(() => undefined);
   }
 
+  /** Refetches the tenant's label list after a label write. */
+  function refreshLabels(): Promise<void> {
+    return queryClient
+      .invalidateQueries({ queryKey: keys.labels(tenantId.value) })
+      .then(() => undefined);
+  }
+
+  /**
+   * Creates a label and returns it.
+   *
+   * No issue can reference a brand-new label, so the issue cache is untouched.
+   */
+  async function addLabel(input: CreateLabelInput): Promise<Label> {
+    const label = await createLabelApi(input);
+    await refreshLabels();
+    return label;
+  }
+
+  /**
+   * Renames or recolors a label.
+   *
+   * Cards embed a copy of the label, so the issue list is refetched to pick up
+   * the new name and color.
+   */
+  async function editLabel(id: string, input: UpdateLabelInput): Promise<Label> {
+    const label = await updateLabelApi(id, input);
+    await refreshLabels();
+    void reconcile();
+    return label;
+  }
+
+  /** Deletes a label; the backend also removes it from every task. */
+  async function removeLabel(id: string): Promise<void> {
+    await deleteLabelApi(id);
+    await refreshLabels();
+    void reconcile();
+  }
+
   return {
     // State
     ui,
@@ -619,6 +677,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     statuses,
     priorities,
     issues,
+    labels,
     columns,
     total,
     isPending,
@@ -655,6 +714,9 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     setDragOverColumn,
     saveFields,
     moveToStatus,
+    addLabel,
+    editLabel,
+    removeLabel,
   };
 }
 

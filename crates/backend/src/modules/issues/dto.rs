@@ -47,6 +47,9 @@ pub struct CreateIssue {
     /// Due date in `YYYY-MM-DD` form.
     #[serde(default)]
     pub due_date: Option<String>,
+    /// Labels to attach; duplicates are collapsed.
+    #[serde(default)]
+    pub label_ids: Option<Vec<String>>,
 }
 
 /// Body accepted by `POST /api/issues/{id}/move`.
@@ -110,6 +113,9 @@ pub struct UpdateIssue {
     /// New due date; `null` clears it.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub due_date: Option<Option<String>>,
+    /// Replacement label set; `null` or `[]` clears every label.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub label_ids: Option<Option<Vec<String>>>,
     /// Rejected whenever present (including `null`).
     #[serde(default, deserialize_with = "deserialize_present")]
     pub status: Option<Value>,
@@ -152,7 +158,7 @@ pub struct Issue {
     pub position: f64,
     /// Optimistic concurrency revision.
     pub revision: i64,
-    /// Labels; empty until label CRUD lands in M3.
+    /// Labels; ordered by name.
     pub labels: Vec<LabelRef>,
     /// Archival timestamp when archived.
     pub archived_at: Option<String>,

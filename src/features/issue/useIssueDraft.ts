@@ -20,6 +20,8 @@ export interface IssueDraft {
   description: string;
   priority: string;
   due_date: string | null;
+  /** Assigned label ids; the order is irrelevant and never triggers a save. */
+  label_ids: string[];
 }
 
 /** Body sent for a debounced save; `expected_revision` guards against stale writes. */
@@ -34,7 +36,19 @@ export function toDraft(issue: Issue): IssueDraft {
     description: issue.description,
     priority: issue.priority,
     due_date: issue.due_date,
+    // A fresh array: the draft never aliases a cached issue.
+    label_ids: issue.labels.map((label) => label.id),
   };
+}
+
+/** Compares two label sets; the stored order is not part of the draft. */
+function labelSetsEqual(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  const sortedLeft = [...left].sort();
+  const sortedRight = [...right].sort();
+  return sortedLeft.every((id, index) => id === sortedRight[index]);
 }
 
 /** Compares two drafts field by field. */
@@ -43,7 +57,8 @@ export function draftsEqual(left: IssueDraft, right: IssueDraft): boolean {
     left.title === right.title &&
     left.description === right.description &&
     left.priority === right.priority &&
-    left.due_date === right.due_date
+    left.due_date === right.due_date &&
+    labelSetsEqual(left.label_ids, right.label_ids)
   );
 }
 

@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { errorMessage } from "../../api/errors";
-import type { Issue, StatusDefinition } from "../../api/schemas";
+import type { CreateLabelInput, UpdateLabelInput } from "../../api/labels";
+import type { Issue, Label, StatusDefinition } from "../../api/schemas";
 import IssueFields from "./IssueFields.vue";
 import { useIssueDraft, type DraftPatch, type IssueDraft } from "./useIssueDraft";
 
@@ -13,6 +14,8 @@ const props = defineProps<{
   statuses: readonly StatusDefinition[];
   /** Accepted priority keys. */
   priorities: readonly string[];
+  /** Every label of the tenant. */
+  labels: readonly Label[];
   /** Disables writes while the local API is unavailable. */
   readOnly?: boolean;
   /** Whether an archive request is in flight. */
@@ -23,6 +26,12 @@ const props = defineProps<{
   move: (issueId: string, status: string) => Promise<void>;
   /** Archives the issue. */
   archive: (issue: Issue) => Promise<void>;
+  /** Creates a label for the tenant. */
+  createLabel: (input: CreateLabelInput) => Promise<Label>;
+  /** Renames or recolors a label. */
+  renameLabel: (id: string, input: UpdateLabelInput) => Promise<Label>;
+  /** Deletes a label and its associations. */
+  deleteLabel: (id: string) => Promise<void>;
   /** Closes the panel after saving anything still pending. */
   requestClose: () => void;
 }>();
@@ -146,9 +155,13 @@ onBeforeUnmount(() => {
         :draft="draft"
         :priorities="priorities"
         :statuses="statuses"
+        :labels="labels"
         :errors="draftState.fieldErrors.value"
         :busy="busy"
         :read-only="readOnly"
+        :create-label="createLabel"
+        :rename-label="renameLabel"
+        :delete-label="deleteLabel"
         @update:draft="updateDraft"
         @change-status="changeStatus"
       />

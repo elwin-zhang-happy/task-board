@@ -1,11 +1,11 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { mount, flushPromises } from "@vue/test-utils";
+import { mount, flushPromises, type DOMWrapper } from "@vue/test-utils";
 import { nextTick } from "vue";
 import { createPinia } from "pinia";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
 import BoardPage from "./BoardPage.vue";
-import type { Issue, MetaResponse } from "../../api/schemas";
+import type { Issue, Label, MetaResponse } from "../../api/schemas";
 import { ApiError } from "../../api/errors";
 
 const TENANT = "00000000-0000-0000-0000-000000000001";
@@ -39,6 +39,16 @@ function makeIssue(overrides: Partial<Issue> & Pick<Issue, "id" | "status">): Is
   };
 }
 
+function makeLabel(id: string, name: string, color = "#ef4444"): Label {
+  return {
+    id,
+    tenant_id: TENANT,
+    name,
+    color,
+    created_at: "2026-11-28T00:00:00Z",
+  };
+}
+
 type ApiModule = typeof import("../../api/issues");
 
 const apiMock = vi.hoisted(() => ({
@@ -51,6 +61,10 @@ const apiMock = vi.hoisted(() => ({
   getHealth: vi.fn(),
   resolveApiConfig: vi.fn(),
   resetApiConfig: vi.fn(),
+  listLabels: vi.fn(),
+  createLabel: vi.fn(),
+  updateLabel: vi.fn(),
+  deleteLabel: vi.fn(),
 }));
 
 vi.mock("../../api/issues", async (importOriginal) => {
@@ -71,6 +85,17 @@ vi.mock("../../api/meta", async (importOriginal) => {
     ...actual,
     getMeta: apiMock.getMeta,
     getHealth: apiMock.getHealth,
+  };
+});
+
+vi.mock("../../api/labels", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/labels")>();
+  return {
+    ...actual,
+    listLabels: apiMock.listLabels,
+    createLabel: apiMock.createLabel,
+    updateLabel: apiMock.updateLabel,
+    deleteLabel: apiMock.deleteLabel,
   };
 });
 
@@ -105,16 +130,18 @@ function mountBoard() {
  */
 class FakeBackend {
   items: Issue[] = [];
+  labels: Label[] = [];
   createError: unknown;
   archiveError: unknown;
   moveError: unknown;
   private nextNumber = 1;
+  private nextLabel = 1;
 
   list(): { items: Issue[]; total: number } {
     return { items: [...this.items], total: this.items.length };
   }
 
-  async create(input: { title: string; status?: string }): Promise<Issue> {
+  async create(input: { title: string; status?: string; label_ids?: string[] }): Promise<Issue> {
     if (this.createError) {
       throw this.createError;
     }
@@ -124,18 +151,26 @@ class FakeBackend {
       title: input.title,
       number: this.nextNumber,
       position: 1024 + this.items.length * 1024,
+      labels: this.labelRefs(input.label_ids ?? []),
     });
     this.nextNumber += 1;
     this.items.push(created);
     return created;
   }
 
-  async update(id: string, patch: Partial<Issue>): Promise<Issue> {
+  async update(
+    id: string,
+    patch: Partial<Issue> & { label_ids?: string[] | null },
+  ): Promise<Issue> {
     const existing = this.items.find((item) => item.id === id);
     if (!existing) {
       throw new Error(`missing issue ${id}`);
     }
-    const saved = { ...existing, ...patch, revision: existing.revision + 1 };
+    const { label_ids, ...fields } = patch;
+    const saved: Issue = { ...existing, ...fields, revision: existing.revision + 1 };
+    if (label_ids !== undefined) {
+      saved.labels = this.labelRefs(label_ids ?? []);
+    }
     this.items = this.items.map((item) => (item.id === id ? saved : item));
     return saved;
   }
@@ -150,6 +185,80 @@ class FakeBackend {
     }
     this.items = this.items.filter((item) => item.id !== id);
     return { ...existing, archived_at: "2026-11-28T00:00:00Z" };
+  }
+
+  listLabels(): { items: Label[]; total: number } {
+    return { items: [...this.labels], total: this.labels.length };
+  }
+
+  async createLabel(input: { name: string; color: string }): Promise<Label> {
+    if (this.labels.some((label) => label.name === input.name)) {
+      throw new ApiError({
+        status: 422,
+        code: "validation_failed",
+        message: "Validation failed",
+        fields: { name: "duplicate" },
+      });
+    }
+    const label: Label = {
+      id: `label-${this.nextLabel}`,
+      tenant_id: TENANT,
+      name: input.name,
+      color: input.color,
+      created_at: "2026-11-28T00:00:00Z",
+    };
+    this.nextLabel += 1;
+    this.labels.push(label);
+    return label;
+  }
+
+  async updateLabel(id: string, patch: { name?: string; color?: string }): Promise<Label> {
+    const existing = this.labels.find((label) => label.id === id);
+    if (!existing) {
+      throw new Error(`missing label ${id}`);
+    }
+    if (
+      patch.name &&
+      this.labels.some((label) => label.id !== id && label.name === patch.name)
+    ) {
+      throw new ApiError({
+        status: 422,
+        code: "validation_failed",
+        message: "Validation failed",
+        fields: { name: "duplicate" },
+      });
+    }
+    const saved: Label = { ...existing, ...patch };
+    this.labels = this.labels.map((label) => (label.id === id ? saved : label));
+    this.items = this.items.map((item) => ({
+      ...item,
+      labels: item.labels.map((label) =>
+        label.id === id ? { id: saved.id, name: saved.name, color: saved.color } : label,
+      ),
+    }));
+    return saved;
+  }
+
+  async deleteLabel(id: string): Promise<Label> {
+    const existing = this.labels.find((label) => label.id === id);
+    if (!existing) {
+      throw new Error(`missing label ${id}`);
+    }
+    this.labels = this.labels.filter((label) => label.id !== id);
+    this.items = this.items.map((item) => ({
+      ...item,
+      labels: item.labels.filter((label) => label.id !== id),
+    }));
+    return existing;
+  }
+
+  /** Resolves ids into embedded label refs, as the backend would return them. */
+  private labelRefs(ids: readonly string[]): Issue["labels"] {
+    return ids
+      .map((id) => this.labels.find((label) => label.id === id))
+      .filter((label): label is Label => label !== undefined)
+      .map((label) => ({ id: label.id, name: label.name, color: label.color }))
+      .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
   }
 
   /** Mirrors the backend: the moved card lands between its anchors. */
@@ -273,8 +382,9 @@ async function drag(
   await flushPromises();
 }
 
-function seed(items: Issue[]): void {
+function seed(items: Issue[], labels: Label[] = []): void {
   backend.items = items;
+  backend.labels = labels;
   backend.createError = undefined;
   backend.archiveError = undefined;
   backend.moveError = undefined;
@@ -309,6 +419,14 @@ beforeEach(() => {
       },
     ) => backend.move(id, input),
   );
+  apiMock.listLabels.mockImplementation(async () => backend.listLabels());
+  apiMock.createLabel.mockImplementation((input: { name: string; color: string }) =>
+    backend.createLabel(input),
+  );
+  apiMock.updateLabel.mockImplementation((id: string, patch: { name?: string; color?: string }) =>
+    backend.updateLabel(id, patch),
+  );
+  apiMock.deleteLabel.mockImplementation((id: string) => backend.deleteLabel(id));
 });
 
 afterEach(() => {
@@ -328,6 +446,10 @@ afterEach(() => {
   apiMock.getHealth.mockReset();
   apiMock.resolveApiConfig.mockReset();
   apiMock.resetApiConfig.mockReset();
+  apiMock.listLabels.mockReset();
+  apiMock.createLabel.mockReset();
+  apiMock.updateLabel.mockReset();
+  apiMock.deleteLabel.mockReset();
   document.body.innerHTML = "";
 });
 
@@ -1163,6 +1285,203 @@ describe("BoardPage detail panel", () => {
     expect(wrapper.find("aside.issue-panel").exists()).toBe(true);
     expect(wrapper.find("aside.issue-panel .panel-error").text()).toContain("归档失败");
     expect(wrapper.find('section[aria-label="待开始"]').findAll("article.card")).toHaveLength(1);
+  });
+});
+
+describe("BoardPage labels", () => {
+  /** Opens the panel and switches to fake timers for the debounce window. */
+  async function openPanel(wrapper: ReturnType<typeof mountBoard>) {
+    await wrapper.find("article.card").trigger("click");
+    await flushPromises();
+    const panel = wrapper.find("aside.issue-panel");
+    vi.useFakeTimers();
+    return panel;
+  }
+
+  async function passDebounce(): Promise<void> {
+    vi.advanceTimersByTime(550);
+    await vi.runOnlyPendingTimersAsync?.();
+    await flushPromises();
+    await flushPromises();
+  }
+
+  /** Settles query refetches without firing a debounce timer. */
+  async function settleQueries(): Promise<void> {
+    await flushPromises();
+    await flushPromises();
+  }
+
+  function embedded(labels: Label[]): Issue["labels"] {
+    return labels.map((label) => ({ id: label.id, name: label.name, color: label.color }));
+  }
+
+  function buttonWithText(container: DOMWrapper<Element>, text: string) {
+    const button = container.findAll("button").find((candidate) => candidate.text() === text);
+    if (!button) {
+      throw new Error(`no button labelled ${text}`);
+    }
+    return button;
+  }
+
+  it("renders at most three labels on the card plus a +N chip", async () => {
+    const labels = [
+      makeLabel("label-1", "alpha"),
+      makeLabel("label-2", "beta"),
+      makeLabel("label-3", "gamma"),
+      makeLabel("label-4", "delta"),
+    ];
+    seed(
+      [makeIssue({ id: "a", status: "todo", number: 1, labels: embedded(labels) })],
+      labels,
+    );
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    const chips = wrapper
+      .find("article.card")
+      .findAll(".labels li")
+      .map((chip) => chip.text());
+    expect(chips).toEqual(["alpha", "beta", "gamma", "+1"]);
+  });
+
+  it("assigns a label from the panel and reflects it on the card", async () => {
+    const bug = makeLabel("label-1", "bug");
+    const feature = makeLabel("label-2", "feature", "#3b82f6");
+    seed(
+      [makeIssue({ id: "a", status: "todo", number: 1, labels: embedded([bug]) })],
+      [bug, feature],
+    );
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await panel.find("select[aria-label='添加标签']").setValue(feature.id);
+    await passDebounce();
+
+    expect(apiMock.updateIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ label_ids: [bug.id, feature.id] }),
+    );
+    const chips = wrapper
+      .find("article.card")
+      .findAll(".labels li")
+      .map((chip) => chip.text());
+    expect(chips).toEqual(["bug", "feature"]);
+    vi.useRealTimers();
+  });
+
+  it("removes an assigned label from the panel", async () => {
+    const bug = makeLabel("label-1", "bug");
+    const feature = makeLabel("label-2", "feature", "#3b82f6");
+    seed(
+      [makeIssue({ id: "a", status: "todo", number: 1, labels: embedded([bug, feature]) })],
+      [bug, feature],
+    );
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await panel.find("button[aria-label='移除标签：bug']").trigger("click");
+    await passDebounce();
+
+    expect(apiMock.updateIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ label_ids: [feature.id] }),
+    );
+    const chips = wrapper
+      .find("article.card")
+      .findAll(".labels li")
+      .map((chip) => chip.text());
+    expect(chips).toEqual(["feature"]);
+    vi.useRealTimers();
+  });
+
+  it("creates a label from the panel and assigns it to the issue", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })], []);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await buttonWithText(panel, "新建标签").trigger("click");
+    await panel.find("input[aria-label='新标签名称']").setValue("urgent");
+    await panel.find("form.create-form").trigger("submit");
+    await settleQueries();
+
+    expect(apiMock.createLabel).toHaveBeenCalledWith({ name: "urgent", color: "#3b82f6" });
+    await passDebounce();
+    expect(apiMock.updateIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ label_ids: [expect.any(String)] }),
+    );
+    expect(wrapper.find("article.card").text()).toContain("urgent");
+    vi.useRealTimers();
+  });
+
+  it("rejects a duplicate label name with the backend's field error", async () => {
+    const bug = makeLabel("label-1", "bug");
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })], [bug]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await buttonWithText(panel, "新建标签").trigger("click");
+    await panel.find("input[aria-label='新标签名称']").setValue("bug");
+    await panel.find("form.create-form").trigger("submit");
+    await settleQueries();
+
+    expect(apiMock.updateIssue).not.toHaveBeenCalled();
+    expect(panel.text()).toContain("同名标签已存在");
+    vi.useRealTimers();
+  });
+
+  it("renames a label through the manager and updates the cards", async () => {
+    const bug = makeLabel("label-1", "bug");
+    seed(
+      [makeIssue({ id: "a", status: "todo", number: 1, labels: embedded([bug]) })],
+      [bug],
+    );
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await buttonWithText(panel, "管理标签").trigger("click");
+    await buttonWithText(panel, "编辑").trigger("click");
+    await panel.find("input[aria-label='编辑名称：bug']").setValue("defect");
+    await buttonWithText(panel, "保存").trigger("click");
+    await settleQueries();
+
+    expect(apiMock.updateLabel).toHaveBeenCalledWith("label-1", { name: "defect" });
+    expect(wrapper.find("article.card").text()).toContain("defect");
+    vi.useRealTimers();
+  });
+
+  it("deletes a label only after confirmation and removes it from the card", async () => {
+    const bug = makeLabel("label-1", "bug");
+    seed(
+      [makeIssue({ id: "a", status: "todo", number: 1, labels: embedded([bug]) })],
+      [bug],
+    );
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openPanel(wrapper);
+
+    await buttonWithText(panel, "管理标签").trigger("click");
+    await buttonWithText(panel, "删除").trigger("click");
+    expect(apiMock.deleteLabel).not.toHaveBeenCalled();
+
+    await buttonWithText(panel, "确认删除").trigger("click");
+    await settleQueries();
+
+    expect(apiMock.deleteLabel).toHaveBeenCalledWith("label-1");
+    expect(wrapper.find("article.card").findAll(".labels li")).toHaveLength(0);
+    vi.useRealTimers();
   });
 });
 

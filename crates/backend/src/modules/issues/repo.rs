@@ -1,13 +1,15 @@
 //! Tenant-guarded SQL and row mapping for issues.
 
+use std::collections::{HashMap, HashSet};
+
 use sqlx::{
-    query::query, query_as::query_as, query_builder::QueryBuilder, query_scalar::query_scalar,
-    row::Row,
+    executor::Executor, query::query, query_as::query_as, query_builder::QueryBuilder,
+    query_scalar::query_scalar, row::Row,
 };
 use sqlx_sqlite::{Sqlite, SqliteConnection, SqliteRow};
 
 use crate::{
-    modules::issues::dto::Issue,
+    modules::issues::dto::{Issue, LabelRef},
     platform::{db::DatabasePool, tenant::TenantId},
 };
 
@@ -178,8 +180,8 @@ FROM issue JOIN status_def ON status_def.key = issue.status";
 const COUNT_SELECT: &str =
     "SELECT COUNT(*) FROM issue JOIN status_def ON status_def.key = issue.status";
 
-/// Maps a raw row into the API representation. Labels stay empty in M0-04.
-pub fn row_to_issue(row: IssueRow) -> Issue {
+/// Maps a raw row into the API representation, attaching the given labels.
+pub fn row_to_issue(row: IssueRow, labels: Vec<LabelRef>) -> Issue {
     Issue {
         id: row.id,
         tenant_id: row.tenant_id,
@@ -191,11 +193,123 @@ pub fn row_to_issue(row: IssueRow) -> Issue {
         due_date: row.due_date,
         position: row.position,
         revision: row.revision,
-        labels: Vec::new(),
+        labels,
         archived_at: row.archived_at,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
+}
+
+const LABELS_SELECT: &str = "\
+SELECT issue_label.issue_id, label.id AS label_id, label.name, label.color \
+FROM issue_label JOIN label \
+  ON label.tenant_id = issue_label.tenant_id AND label.id = issue_label.label_id \
+WHERE issue_label.tenant_id = ";
+
+/// Loads the labels of many issues in one query, keyed by issue id.
+///
+/// The board reads a page of issues and then asks for their labels once, which
+/// keeps the list endpoint at two statements regardless of page size.
+pub async fn labels_for_issues<'e, E>(
+    executor: E,
+    tenant: TenantId,
+    issue_ids: &[String],
+) -> Result<HashMap<String, Vec<LabelRef>>, sqlx::Error>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    if issue_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(LABELS_SELECT);
+    builder.push_bind(tenant.to_string());
+    builder.push(" AND issue_label.issue_id IN (");
+    let mut separated = builder.separated(", ");
+    for id in issue_ids {
+        separated.push_bind(id.clone());
+    }
+    builder.push(") ORDER BY issue_label.issue_id, label.name COLLATE NOCASE ASC, label.id ASC");
+
+    let rows = builder.build().fetch_all(executor).await?;
+    let mut labels: HashMap<String, Vec<LabelRef>> = HashMap::new();
+    for row in rows {
+        let issue_id: String = row.try_get("issue_id")?;
+        labels.entry(issue_id).or_default().push(LabelRef {
+            id: row.try_get("label_id")?,
+            name: row.try_get("name")?,
+            color: row.try_get("color")?,
+        });
+    }
+
+    Ok(labels)
+}
+
+/// Returns the label ids currently attached to one issue.
+pub async fn label_ids_for_issue(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    issue_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    query_scalar::<_, String>(
+        "SELECT label_id FROM issue_label WHERE tenant_id = ? AND issue_id = ? ORDER BY label_id",
+    )
+    .bind(tenant.to_string())
+    .bind(issue_id)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Returns which of `label_ids` exist for the tenant.
+pub async fn existing_label_ids(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    label_ids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    if label_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut builder: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT id FROM label WHERE tenant_id = ");
+    builder.push_bind(tenant.to_string());
+    builder.push(" AND id IN (");
+    let mut separated = builder.separated(", ");
+    for id in label_ids {
+        separated.push_bind(id.clone());
+    }
+    builder.push(")");
+
+    let rows = builder
+        .build_query_scalar::<String>()
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Replaces the label set of one issue inside a write transaction.
+pub async fn replace_labels(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    issue_id: &str,
+    label_ids: &[String],
+) -> Result<(), sqlx::Error> {
+    query("DELETE FROM issue_label WHERE tenant_id = ? AND issue_id = ?")
+        .bind(tenant.to_string())
+        .bind(issue_id)
+        .execute(&mut *conn)
+        .await?;
+
+    for label_id in label_ids {
+        query("INSERT INTO issue_label (tenant_id, issue_id, label_id) VALUES (?, ?, ?)")
+            .bind(tenant.to_string())
+            .bind(issue_id)
+            .bind(label_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    Ok(())
 }
 
 /// Returns whether a status key exists for an existing tenant.

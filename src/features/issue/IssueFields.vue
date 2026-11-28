@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-import type { Issue } from "../../api/schemas";
+import type { CreateLabelInput, UpdateLabelInput } from "../../api/labels";
+import type { Issue, Label, LabelRef } from "../../api/schemas";
 import { priorityDisplay } from "../board/priority";
+import LabelPicker from "./LabelPicker.vue";
 import type { IssueDraft } from "./useIssueDraft";
 
 const props = defineProps<{
@@ -14,12 +16,17 @@ const props = defineProps<{
   priorities: readonly string[];
   /** Workflow statuses from `meta`, in display order. */
   statuses: readonly { key: string; name: string }[];
+  /** Every label of the tenant, used by the picker and the manager. */
+  labels: readonly Label[];
   /** Field errors from the last rejected save. */
   errors?: Record<string, string>;
   /** Disables every control while a save or move is in flight. */
   busy?: boolean;
   /** Disables writes when the backend is unreachable. */
   readOnly?: boolean;
+  createLabel: (input: CreateLabelInput) => Promise<Label>;
+  renameLabel: (id: string, input: UpdateLabelInput) => Promise<Label>;
+  deleteLabel: (id: string) => Promise<void>;
 }>();
 
 const emit = defineEmits<{
@@ -69,6 +76,27 @@ function updateDueDate(event: Event): void {
   const raw = (event.target as HTMLInputElement).value;
   emit("update:draft", { ...props.draft, due_date: raw === "" ? null : raw });
 }
+
+function updateLabels(ids: string[]): void {
+  emit("update:draft", { ...props.draft, label_ids: ids });
+}
+
+/**
+ * Resolves the draft's label ids for the chips.
+ *
+ * The tenant label list is authoritative (it survives a rename); the issue's
+ * embedded copy is the fallback while the label query is still loading.
+ */
+const selectedLabels = computed<LabelRef[]>(() =>
+  props.draft.label_ids.map((id) => {
+    const found =
+      props.labels.find((label) => label.id === id) ??
+      props.issue.labels.find((label) => label.id === id);
+    return found
+      ? { id: found.id, name: found.name, color: found.color }
+      : { id, name: id, color: "#94a3b8" };
+  }),
+);
 
 /** The current status's display name, tolerating a missing metadata entry. */
 const currentStatusName = computed(
@@ -139,6 +167,21 @@ const hasFieldErrors = computed(() => {
       />
       <span v-if="errorFor('due_date')" class="field-error" role="alert">{{ errorFor("due_date") }}</span>
     </label>
+
+    <div class="field">
+      <span class="field-label">标签</span>
+      <LabelPicker
+        :labels="labels"
+        :selected="selectedLabels"
+        :busy="busy"
+        :read-only="readOnly"
+        :server-error="errors?.label_ids"
+        :create-label="createLabel"
+        :rename-label="renameLabel"
+        :delete-label="deleteLabel"
+        @update:selected="updateLabels"
+      />
+    </div>
 
     <label class="field">
       <span class="field-label">描述</span>

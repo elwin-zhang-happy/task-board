@@ -11,4 +11,5 @@ export const keys = {
   issues: (tenantId: string, filters: IssueFilters) =>
     ["issues", tenantId, filters] as const,
   issue: (tenantId: string, id: string) => ["issue", tenantId, id] as const,
+  labels: (tenantId: string) => ["labels", tenantId] as const,
 };

@@ -29,11 +29,26 @@ export const metaResponseSchema = z.object({
   priorities: z.array(z.string()),
 });
 
-/** Label summary embedded in an issue; empty until label CRUD lands in M3. */
+/** Label summary embedded in an issue. */
 export const labelRefSchema = z.object({
   id: z.string(),
   name: z.string(),
   color: z.string(),
+});
+
+/** Full label returned by `/api/labels`. */
+export const labelSchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  name: z.string(),
+  color: z.string(),
+  created_at: z.string(),
+});
+
+/** Label list response. */
+export const labelListSchema = z.object({
+  items: z.array(labelSchema),
+  total: z.number(),
 });
 
 /** Full issue representation returned by the API. */
@@ -77,6 +92,8 @@ export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
 export type MetaResponse = z.infer<typeof metaResponseSchema>;
 export type LabelRef = z.infer<typeof labelRefSchema>;
+export type Label = z.infer<typeof labelSchema>;
+export type LabelList = z.infer<typeof labelListSchema>;
 export type Issue = z.infer<typeof issueSchema>;
 export type IssueList = z.infer<typeof issueListSchema>;
 export type SiblingUpdate = z.infer<typeof siblingUpdateSchema>;

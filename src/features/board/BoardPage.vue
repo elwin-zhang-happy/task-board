@@ -11,6 +11,7 @@ const {
   statuses,
   priorities,
   columns,
+  labels,
   total,
   isPending,
   showEmptyState,
@@ -38,6 +39,9 @@ const {
   closeIssue,
   saveFields,
   moveToStatus,
+  addLabel,
+  editLabel,
+  removeLabel,
   submitDrop,
   setDragOverColumn,
 } = useBoard();
@@ -176,11 +180,15 @@ onBeforeUnmount(() => {
       :issue="openIssueDetail"
       :statuses="statuses"
       :priorities="priorities"
+      :labels="labels"
       :read-only="readOnly"
       :archiving="archiving"
       :save="saveFields"
       :move="moveToStatus"
       :archive="submitArchive"
+      :create-label="addLabel"
+      :rename-label="editLabel"
+      :delete-label="removeLabel"
       :request-close="requestClose"
     />
 

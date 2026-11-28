@@ -24,6 +24,7 @@ export interface CreateIssueInput {
   status?: string;
   priority?: string;
   due_date?: string | null;
+  label_ids?: string[];
 }
 
 /** Body accepted by `PATCH /api/issues/{id}`; absent fields stay unchanged. */
@@ -32,6 +33,7 @@ export interface UpdateIssueInput {
   description?: string;
   priority?: string;
   due_date?: string | null;
+  label_ids?: string[] | null;
   expected_revision?: number;
 }
 

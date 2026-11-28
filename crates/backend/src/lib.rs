@@ -143,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .merge(modules::meta::api::routes())
         .merge(modules::issues::api::routes())
+        .merge(modules::labels::api::routes())
         .layer(axum::extract::DefaultBodyLimit::max(1_048_576))
         .layer(middleware::from_fn_with_state(
             state.clone(),

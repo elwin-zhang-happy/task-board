@@ -280,4 +280,33 @@ describe("useIssueDraft", () => {
     expect(draft.draft.value.title).toBe("正在输入");
     stop();
   });
+
+  it("saves label changes but ignores a reordered label set", async () => {
+    vi.useFakeTimers();
+    const save = vi.fn(async (id: string, patch: DraftPatch) =>
+      makeIssue({ id, ...patch, revision: 4 }),
+    );
+    const initial = makeIssue({
+      labels: [
+        { id: "label-1", name: "bug", color: "#ef4444" },
+        { id: "label-2", name: "feature", color: "#3b82f6" },
+      ],
+    });
+    const { draft, stop } = setup({ save, initial });
+    expect(draft.draft.value.label_ids).toEqual(["label-1", "label-2"]);
+
+    // The backend sorts labels by name, so a reordered draft is not an edit.
+    draft.draft.value.label_ids = ["label-2", "label-1"];
+    await nextTick();
+    expect(draft.dirty.value).toBe(false);
+    await passDebounce();
+    expect(save).not.toHaveBeenCalled();
+
+    draft.draft.value.label_ids = ["label-2", "label-1", "label-3"];
+    await nextTick();
+    await passDebounce();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0]?.[1]?.label_ids).toEqual(["label-2", "label-1", "label-3"]);
+    stop();
+  });
 });
