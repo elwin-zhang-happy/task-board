@@ -539,7 +539,9 @@ pub async fn move_issue(
                         .checked_sub(1)
                         .map(|index| column[index].id.as_str());
                     let card_below = column.get(current_index).map(|card| card.id.as_str());
-                    if card_above == before_id.as_deref() && card_below == after_id.as_deref() {
+                    let replay =
+                        card_above == before_id.as_deref() && card_below == after_id.as_deref();
+                    if replay {
                         return Ok(MoveResult {
                             issue: current,
                             sibling_updates: Vec::new(),
@@ -649,16 +651,21 @@ fn index_of(column: &[ColumnCard], id: &str) -> Option<usize> {
     column.iter().position(|card| card.id == id)
 }
 
-/// Returns where the moved card currently sits in the listing order.
+/// Returns where the moved card would sit in the listing order.
 ///
 /// The listing excludes the moved card, so this is the index it would have if
 /// it were included: positions order first, then identifiers, matching the
-/// board and list queries.
+/// board and list queries. It is therefore the *count* of cards that sort
+/// before the moved card — not the position of the first one, which is what
+/// `position()` would give.
 fn insertion_index(column: &[ColumnCard], position: f64, id: &str) -> usize {
+    // A card sorts before the moved card when its position is smaller, or when
+    // it ties and its identifier is smaller. The moved card is not in the
+    // listing, so it needs no special case.
     column
         .iter()
-        .position(|card| (card.position, card.id.as_str()) < (position, id))
-        .unwrap_or(column.len())
+        .filter(|card| (card.position, card.id.as_str()) < (position, id))
+        .count()
 }
 
 /// Explains why an anchor that is absent from the target column is unusable.

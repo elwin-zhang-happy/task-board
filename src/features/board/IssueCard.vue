@@ -22,6 +22,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   archive: [issue: Issue];
   edit: [issue: Issue];
+  open: [issue: Issue];
   cancelEdit: [];
   save: [issue: Issue, patch: { title: string; priority: string; due_date: string | null }];
 }>();
@@ -35,6 +36,24 @@ const draftPriority = ref("none");
 const draftDueDate = ref("");
 const localError = ref("");
 const titleInput = ref<HTMLInputElement | null>(null);
+
+/**
+ * Opens the detail panel from the keyboard.
+ *
+ * Enter and Space are the natural activation keys for a focused card. Mouse
+ * users click the card body, which is a separate handler. Nothing fires while
+ * the inline editor is open, because its inputs own the keyboard there.
+ */
+function openFromKeyboard(event: KeyboardEvent): void {
+  if (props.editing) {
+    return;
+  }
+  if (event.key !== "Enter" && event.key !== " ") {
+    return;
+  }
+  event.preventDefault();
+  emit("open", props.issue);
+}
 
 watch(
   () => props.editing,
@@ -80,19 +99,35 @@ function errorFor(field: string): string | undefined {
 </script>
 
 <template>
-  <article v-if="!editing" class="card" :aria-label="`任务 #${issue.number}`">
+  <article
+    v-if="!editing"
+    class="card"
+    :aria-label="`任务 #${issue.number}：${issue.title}`"
+    :tabindex="isDraft ? undefined : 0"
+    @click="emit('open', issue)"
+    @keydown="openFromKeyboard"
+  >
     <div class="card-head">
       <span v-if="!isDraft" class="number">#{{ issue.number }}</span>
       <span v-else class="number">创建中…</span>
       <span v-if="!isDraft" class="card-actions">
-        <button type="button" :disabled="busy" @click="emit('edit', issue)">编辑</button>
+        <!-- Since the whole card opens the panel, the actions must not bubble. -->
+        <span class="drag-handle" aria-hidden="true" title="拖动排序">⠿</span>
+        <button
+          type="button"
+          class="edit"
+          :disabled="busy"
+          @click.stop="emit('edit', issue)"
+        >
+          编辑
+        </button>
         <button
           type="button"
           class="archive"
           :disabled="busy"
           :aria-label="`归档任务：${issue.title}`"
           title="归档"
-          @click="emit('archive', issue)"
+          @click.stop="emit('archive', issue)"
         >
           归档
         </button>
@@ -178,6 +213,8 @@ function errorFor(field: string): string | undefined {
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface);
+  cursor: pointer;
+  transition: border-color 120ms ease;
 }
 
 .card-head {
@@ -218,9 +255,41 @@ function errorFor(field: string): string | undefined {
   color: var(--danger);
 }
 
+.card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* The card itself is the open target; show it on hover and on keyboard focus. */
+.card:hover {
+  border-color: var(--accent);
+}
+
 .card-actions button:disabled {
   cursor: wait;
   opacity: 0.5;
+}
+
+.drag-handle {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  cursor: grab;
+  font-size: 13px;
+  letter-spacing: 1px;
+  opacity: 0.55;
+}
+
+/* On pointer devices the grip appears on hover; touch devices always show it. */
+@media (hover: hover) {
+  .drag-handle {
+    visibility: hidden;
+  }
+
+  .card:hover .drag-handle,
+  .card:focus-within .drag-handle {
+    visibility: visible;
+  }
 }
 
 .title {

@@ -1292,6 +1292,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn move_reorders_within_the_same_column() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, first) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "First", "status": "todo" }),
+        )
+        .await;
+        let first_id = created_id(&first);
+        let (_, second) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Second", "status": "todo" }),
+        )
+        .await;
+        let second_id = created_id(&second);
+        let (_, third) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Third", "status": "todo" }),
+        )
+        .await;
+        let third_id = created_id(&third);
+
+        assert_eq!(
+            titles_of(&list_issues(&app, LOCAL_TENANT_ID, "status=todo").await.1),
+            ["First", "Second", "Third"]
+        );
+
+        // Moving a card to the top of its own column is a real move, not a
+        // replay: the card sits below the slot, so it must be reordered.
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &second_id,
+            json!({ "status": "todo", "before_id": null, "after_id": first_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "moving up should succeed");
+        assert_eq!(payload["issue"]["position"], json!(0.0));
+        assert_eq!(payload["issue"]["revision"], json!(1));
+
+        // Moving the same card back down past the card now above it must also
+        // change the order, mirroring a downward drag.
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &second_id,
+            json!({ "status": "todo", "before_id": third_id, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "moving down should succeed");
+        assert_eq!(payload["issue"]["revision"], json!(2));
+
+        let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
+        assert_eq!(titles_of(&list), ["First", "Third", "Second"]);
+
+        // Repeating the last move is still a no-op: the card is where it was.
+        let (status, payload) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &second_id,
+            json!({ "status": "todo", "before_id": third_id, "after_id": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["issue"]["revision"], json!(2));
+    }
+
+    #[tokio::test]
     async fn repeated_inserts_at_one_slot_rebalance_and_keep_order() {
         let (_temp_dir, state) = state().await;
         let app = crate::router(state);

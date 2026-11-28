@@ -60,6 +60,18 @@ export const issueListSchema = z.object({
   total: z.number(),
 });
 
+/** One sibling whose stored position changed during a column rebalance. */
+export const siblingUpdateSchema = z.object({
+  id: z.string(),
+  position: z.number(),
+});
+
+/** Response body of `POST /api/issues/{id}/move`. */
+export const moveResultSchema = z.object({
+  issue: issueSchema,
+  sibling_updates: z.array(siblingUpdateSchema),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -67,3 +79,5 @@ export type MetaResponse = z.infer<typeof metaResponseSchema>;
 export type LabelRef = z.infer<typeof labelRefSchema>;
 export type Issue = z.infer<typeof issueSchema>;
 export type IssueList = z.infer<typeof issueListSchema>;
+export type SiblingUpdate = z.infer<typeof siblingUpdateSchema>;
+export type MoveResult = z.infer<typeof moveResultSchema>;

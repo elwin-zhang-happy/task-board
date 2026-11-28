@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { computed, ref, watch } from "vue";
+import { useDraggable } from "vue-draggable-plus";
+
 import IssueCard from "./IssueCard.vue";
 import IssueCreator from "./IssueCreator.vue";
 import type { BoardColumn } from "./boardGroups";
+import type { BoardDrop } from "./boardDrops";
 import type { Issue } from "../../api/schemas";
 
-defineProps<{
+const props = defineProps<{
   column: BoardColumn;
   /** Accepted priority keys, passed through to the card editor. */
   priorities: readonly string[];
@@ -14,12 +18,18 @@ defineProps<{
   editingId: string | null;
   /** Issue id awaiting archive confirmation. */
   archivingId: string | null;
+  /** Issue id with a detail panel open, shown as the active card. */
+  openId: string | null;
   /** Whether a create request is in flight. */
   creatingBusy: boolean;
   /** Whether a save request is in flight. */
   saving: boolean;
   /** Whether an archive request is in flight. */
   archiving: boolean;
+  /** Whether the board is read-only because the API is unavailable. */
+  readOnly: boolean;
+  /** Status key a dragged card is hovering over, or `null`. */
+  dragOver: string | null;
   /** Field errors from the last rejected create in this column. */
   createErrors: Record<string, string>;
   /** Field errors from the last rejected save in this column. */
@@ -39,11 +49,137 @@ const emit = defineEmits<{
   archive: [issue: Issue];
   confirmArchive: [issue: Issue];
   cancelArchive: [];
+  open: [issue: Issue];
+  drop: [drop: BoardDrop];
+  dragOver: [columnKey: string];
+  dragOut: [];
 }>();
+
+const list = ref<HTMLElement | null>(null);
+
+/**
+ * The list the drag library sorts, kept apart from `column.issues`.
+ *
+ * `column.issues` is derived server state and must not be mutated; dragging
+ * writes into this copy and the watch rebuilds it when the cache changes.
+ * `onEnd` reads the drop position off the event's `data-issue-id` and
+ * `newDraggableIndex`, because `vue-draggable-plus` has already restored the
+ * source DOM by then.
+ */
+const items = ref<Issue[]>([]);
+
+watch(
+  () => props.column.issues,
+  (issues) => {
+    items.value = [...issues];
+  },
+  { immediate: true, deep: true },
+);
+
+/** Marks this column as the drag target while a card is over it. */
+function noteDragOver(): void {
+  emit("dragOver", props.column.key);
+}
+
+useDraggable(list, items, {
+  // The card is the dragged element and the drop target. SortableJS moves the
+  // dragged element itself, so its DOM parent must be the list container —
+  // hence no per-card wrapper element.
+  draggable: "article.card",
+  // Dragging starts from the card's grip, matching the hover affordance, so a
+  // stray press on the card body does not accidentally reorder it.
+  handle: ".drag-handle",
+  // Interactive controls never drag, even though the grip already limits where
+  // a drag can begin; this keeps a press on a button from being interpreted as
+  // a drag if the grip selector ever widens.
+  filter: "button, input, select, textarea",
+  preventOnFilter: false,
+  group: { name: "board", pull: true, put: true },
+  // Native HTML5 drags cannot cross the Tauri WebView's nested DOM reliably,
+  // so the fallback (pointer emulation) is used everywhere.
+  forceFallback: true,
+  fallbackOnBody: true,
+  animation: 150,
+  ghostClass: "drag-ghost",
+  chosenClass: "drag-chosen",
+  onMove: () => {
+    noteDragOver();
+    // SortableJS cancels the drop unless the callback returns something other
+    // than `false`; a bare `emit` returns `undefined`, which it treats as false.
+    return true;
+  },
+  onEnd: (event) => {
+    settleDrag();
+    const dragged = event.item;
+    const issueId = dragged?.getAttribute("data-issue-id") ?? "";
+    const toStatus = (event.to as HTMLElement | null)?.dataset.status ?? props.column.key;
+    // `vue-draggable-plus` restores the dragged node into its source list
+    // before this callback runs. When the card moved to another column, the
+    // cache update renders it there while this stale node stays here — the card
+    // would appear in both lists until a reload. Remove the source copy; the
+    // target column renders its own node from the updated cache.
+    if (dragged && toStatus !== props.column.key) {
+      dragged.remove();
+    }
+
+    // A cancelled or empty drag reports no target index; not a move.
+    const index = event.newDraggableIndex;
+    if (dragged == null || index == null) {
+      return;
+    }
+    emit("drop", {
+      issueId,
+      // `from`/`to` are the list containers, which carry the status key.
+      fromStatus: (event.from as HTMLElement | null)?.dataset.status ?? props.column.key,
+      toStatus,
+      newIndex: index,
+    });
+  },
+});
+
+/** Whether a card is currently hovering this column. */
+const isDragTarget = computed(() => props.dragOver === props.column.key);
+
+/** Whether this column renders the empty drop zone. */
+const isEmpty = computed(() => props.column.count === 0 && !props.creating);
+
+/**
+ * Guards the card's open action against a drag.
+ *
+ * A pointer drag ends with a `click` on the card, and SortableJS only suppresses
+ * that click when `preventOnFilter` fires. Without this, dropping a card would
+ * also open its detail panel; suppressing for a beat after `end` is cheap and
+ * cannot misfire for a real click, which never follows a drag.
+ */
+let dragEndedAt = 0;
+
+/** Emits a drag event and remembers when the drag stopped. */
+function settleDrag(): void {
+  dragEndedAt = performance.now();
+  emit("dragOut");
+}
+
+/** Opens a card unless the click is the tail of a drag. */
+function openCard(issue: Issue): void {
+  if (performance.now() - dragEndedAt < 250) {
+    return;
+  }
+  emit("open", issue);
+}
+
+/** Field errors to show for one issue's inline editor. */
+function errorsFor(issueId: string): Record<string, string> {
+  return props.editingId === issueId ? props.editErrors : {};
+}
 </script>
 
 <template>
-  <section class="column" :aria-label="column.name">
+  <section
+    class="column"
+    :class="{ 'drop-target': isDragTarget }"
+    :aria-label="column.name"
+    :data-status="column.key"
+  >
     <header class="column-head" :style="{ borderTopColor: column.color }">
       <span class="column-name">{{ column.name }}</span>
       <span class="count" :aria-label="`${column.count} 个任务`">{{ column.count }}</span>
@@ -52,7 +188,7 @@ const emit = defineEmits<{
         class="add"
         :aria-label="`在${column.name}新建任务`"
         title="新建任务"
-        :disabled="creating || creatingBusy"
+        :disabled="creating || creatingBusy || readOnly"
         @click="emit('startCreate', column.key)"
       >
         +
@@ -68,23 +204,33 @@ const emit = defineEmits<{
       @cancel="emit('cancelCreate')"
     />
 
-    <div class="column-body">
-      <div v-if="column.count === 0 && !creating" class="empty">暂无任务</div>
+    <div ref="list" class="column-body" :data-status="column.key">
+      <div v-if="isEmpty" class="empty">
+        <p class="empty-label">暂无任务</p>
+        <p class="empty-hint">可拖放到此列</p>
+      </div>
 
-      <template v-for="issue in column.issues" :key="issue.id">
+      <template v-for="issue in items" :key="issue.id">
         <IssueCard
           :issue="issue"
+          :data-issue-id="issue.id"
           :priorities="priorities"
           :editing="editingId === issue.id"
           :busy="archiving && archivingId === issue.id"
           :saving="saving && editingId === issue.id"
-          :server-errors="editErrors"
+          :server-errors="errorsFor(issue.id)"
+          :class="{ active: openId === issue.id }"
+          @open="(target) => openCard(target)"
           @edit="(target) => emit('edit', target)"
           @cancel-edit="emit('cancelEdit')"
           @save="(target, patch) => emit('save', target, patch)"
           @archive="(target) => emit('archive', target)"
         />
 
+        <!--
+          The confirmation stays outside the sortable list: a non-draggable
+          sibling would count towards SortableJS's sibling-based index.
+        -->
         <div
           v-if="archivingId === issue.id"
           class="confirm"
@@ -108,12 +254,20 @@ const emit = defineEmits<{
 .column {
   display: flex;
   flex-direction: column;
+  flex: 1 1 280px;
   min-width: 280px;
+  max-width: 360px;
   max-height: 100%;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface-soft);
   overflow: hidden;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.column.drop-target {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-soft));
 }
 
 .column-head {
@@ -176,10 +330,12 @@ const emit = defineEmits<{
   gap: 8px;
   padding: 10px;
   overflow-y: auto;
+  min-height: 72px;
 }
 
-.column-body > :deep(.creator) {
-  flex: none;
+/* The card is the only sortable child of the list; highlight the open one. */
+.column-body :deep(.card.active) {
+  border-color: var(--accent);
 }
 
 .empty {
@@ -187,8 +343,31 @@ const emit = defineEmits<{
   border: 1px dashed var(--border);
   border-radius: 10px;
   color: var(--muted);
-  font-size: 12px;
   text-align: center;
+}
+
+.empty-label {
+  margin: 0;
+  font-size: 12px;
+}
+
+.empty-hint {
+  margin: 4px 0 0;
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+/* SortableJS injects its own class names; they are styled here, not scoped. */
+:deep(.drag-ghost) {
+  border-style: dashed !important;
+  border-color: var(--accent) !important;
+  background: var(--surface-soft) !important;
+  opacity: 0.55;
+}
+
+:deep(.drag-chosen) {
+  border-color: var(--accent) !important;
+  box-shadow: 0 6px 18px rgb(15 23 42 / 18%);
 }
 
 .confirm {
