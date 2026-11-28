@@ -9,7 +9,7 @@ use sqlx::{
 use sqlx_sqlite::{Sqlite, SqliteConnection, SqliteRow};
 
 use crate::{
-    modules::issues::dto::{Issue, LabelRef},
+    modules::issues::dto::{Issue, LabelRef, ParentRef, SubtaskProgress},
     platform::{db::DatabasePool, tenant::TenantId},
 };
 
@@ -34,6 +34,8 @@ pub struct IssueRow {
     pub due_date: Option<String>,
     /// Board position within the status column.
     pub position: f64,
+    /// Parent issue identifier when nested.
+    pub parent_id: Option<String>,
     /// Optimistic concurrency revision.
     pub revision: i64,
     /// Archival timestamp when archived.
@@ -56,6 +58,7 @@ impl<'r> sqlx::from_row::FromRow<'r, SqliteRow> for IssueRow {
             priority: row.try_get("priority")?,
             due_date: row.try_get("due_date")?,
             position: row.try_get("position")?,
+            parent_id: row.try_get("parent_id")?,
             revision: row.try_get("revision")?,
             archived_at: row.try_get("archived_at")?,
             created_at: row.try_get("created_at")?,
@@ -100,6 +103,8 @@ pub struct NewIssue<'a> {
     pub due_date: Option<&'a str>,
     /// Board position within the status column.
     pub position: f64,
+    /// Parent issue identifier when nested.
+    pub parent_id: Option<&'a str>,
     /// RFC 3339 timestamp used for `created_at` and `updated_at`.
     pub now: &'a str,
 }
@@ -114,19 +119,24 @@ pub struct IssueChanges<'a> {
     pub priority: &'a str,
     /// New due date; `None` clears the column.
     pub due_date: Option<&'a str>,
+    /// New parent; `None` detaches the issue.
+    pub parent_id: Option<&'a str>,
 }
 
 /// Filters accepted by [`list`].
+///
+/// Values inside one filter match any of them; different filters combine with
+/// `AND`.
 #[derive(Debug, Default)]
 pub struct IssueFilters {
     /// Include archived issues.
     pub include_archived: bool,
-    /// Restrict to one status key.
-    pub status: Option<String>,
-    /// Restrict to one priority name.
-    pub priority: Option<String>,
-    /// Restrict to issues carrying this label UUID.
-    pub label_id: Option<String>,
+    /// Restrict to these status keys.
+    pub status: Vec<String>,
+    /// Restrict to these priority names.
+    pub priority: Vec<String>,
+    /// Restrict to issues carrying at least one of these label UUIDs.
+    pub label_id: Vec<String>,
     /// Case-insensitive substring over title and description.
     pub q: Option<String>,
     /// Maximum rows to return.
@@ -136,35 +146,36 @@ pub struct IssueFilters {
 }
 
 const SELECT_ANY: &str = "\
-SELECT id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
-       archived_at, created_at, updated_at \
+SELECT id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
+       revision, archived_at, created_at, updated_at \
 FROM issue WHERE tenant_id = ? AND id = ?";
 
 const SELECT_ACTIVE: &str = "\
-SELECT id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
-       archived_at, created_at, updated_at \
+SELECT id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
+       revision, archived_at, created_at, updated_at \
 FROM issue WHERE tenant_id = ? AND id = ? AND archived_at IS NULL";
 
 const UPDATE_RETURNING: &str = "\
 UPDATE issue \
-SET title = ?, description = ?, priority = ?, due_date = ?, revision = revision + 1, updated_at = ? \
+SET title = ?, description = ?, priority = ?, due_date = ?, parent_id = ?, revision = revision + 1, \
+    updated_at = ? \
 WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
-RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
-          archived_at, created_at, updated_at";
+RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
+          revision, archived_at, created_at, updated_at";
 
 const ARCHIVE_RETURNING: &str = "\
 UPDATE issue \
 SET archived_at = ?, updated_at = ?, revision = revision + 1 \
 WHERE tenant_id = ? AND id = ? AND archived_at IS NULL \
-RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
-          archived_at, created_at, updated_at";
+RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
+          revision, archived_at, created_at, updated_at";
 
 const MOVE_RETURNING: &str = "\
 UPDATE issue \
 SET status = ?, position = ?, revision = revision + 1, updated_at = ? \
 WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
-RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
-          archived_at, created_at, updated_at";
+RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
+          revision, archived_at, created_at, updated_at";
 
 const COLUMN_SELECT: &str = "\
 SELECT id, position FROM issue \
@@ -173,15 +184,28 @@ ORDER BY position ASC, id ASC";
 
 const ITEM_SELECT: &str = "\
 SELECT issue.id, issue.tenant_id, issue.number, issue.title, issue.description, issue.status, \
-       issue.priority, issue.due_date, issue.position, issue.revision, issue.archived_at, \
-       issue.created_at, issue.updated_at \
+       issue.priority, issue.due_date, issue.position, issue.parent_id, issue.revision, \
+       issue.archived_at, issue.created_at, issue.updated_at \
 FROM issue JOIN status_def ON status_def.key = issue.status";
+
+const CHILDREN_SELECT: &str = "\
+SELECT issue.id, issue.tenant_id, issue.number, issue.title, issue.description, issue.status, \
+       issue.priority, issue.due_date, issue.position, issue.parent_id, issue.revision, \
+       issue.archived_at, issue.created_at, issue.updated_at \
+FROM issue JOIN status_def ON status_def.key = issue.status \
+WHERE issue.tenant_id = ? AND issue.parent_id = ? AND issue.archived_at IS NULL \
+ORDER BY status_def.position ASC, issue.position ASC, issue.id ASC";
 
 const COUNT_SELECT: &str =
     "SELECT COUNT(*) FROM issue JOIN status_def ON status_def.key = issue.status";
 
 /// Maps a raw row into the API representation, attaching the given labels.
-pub fn row_to_issue(row: IssueRow, labels: Vec<LabelRef>) -> Issue {
+pub fn row_to_issue(
+    row: IssueRow,
+    labels: Vec<LabelRef>,
+    parent: Option<ParentRef>,
+    subtask_progress: SubtaskProgress,
+) -> Issue {
     Issue {
         id: row.id,
         tenant_id: row.tenant_id,
@@ -192,6 +216,9 @@ pub fn row_to_issue(row: IssueRow, labels: Vec<LabelRef>) -> Issue {
         priority: row.priority,
         due_date: row.due_date,
         position: row.position,
+        parent_id: row.parent_id,
+        parent,
+        subtask_progress,
         revision: row.revision,
         labels,
         archived_at: row.archived_at,
@@ -245,7 +272,133 @@ where
     Ok(labels)
 }
 
-/// Returns the label ids currently attached to one issue.
+/// Loads parent summaries for many issues in one query, keyed by parent id.
+pub async fn parents_for_issues<'e, E>(
+    executor: E,
+    tenant: TenantId,
+    parent_ids: &[String],
+) -> Result<HashMap<String, ParentRef>, sqlx::Error>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    if parent_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut builder: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT id, number, title, archived_at FROM issue WHERE tenant_id = ");
+    builder.push_bind(tenant.to_string());
+    builder.push(" AND id IN (");
+    let mut separated = builder.separated(", ");
+    for id in parent_ids {
+        separated.push_bind(id.clone());
+    }
+    builder.push(")");
+
+    let rows = builder.build().fetch_all(executor).await?;
+    let mut parents = HashMap::new();
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        parents.insert(
+            id.clone(),
+            ParentRef {
+                id,
+                number: row.try_get("number")?,
+                title: row.try_get("title")?,
+                archived_at: row.try_get("archived_at")?,
+            },
+        );
+    }
+
+    Ok(parents)
+}
+
+/// Counts the direct children of many issues in one query, keyed by parent id.
+///
+/// Archived children are left out, matching the children endpoint, and only
+/// the `done` and `closed` status categories count as completed.
+pub async fn subtask_progress<'e, E>(
+    executor: E,
+    tenant: TenantId,
+    parent_ids: &[String],
+) -> Result<HashMap<String, SubtaskProgress>, sqlx::Error>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    if parent_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut builder: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT issue.parent_id, COUNT(*) AS total, \
+                COALESCE(SUM(CASE WHEN status_def.category IN ('done', 'closed') \
+                                   THEN 1 ELSE 0 END), 0) AS completed \
+         FROM issue JOIN status_def ON status_def.key = issue.status \
+         WHERE issue.tenant_id = ",
+    );
+    builder.push_bind(tenant.to_string());
+    builder.push(" AND issue.archived_at IS NULL AND issue.parent_id IN (");
+    let mut separated = builder.separated(", ");
+    for id in parent_ids {
+        separated.push_bind(id.clone());
+    }
+    builder.push(") GROUP BY issue.parent_id");
+
+    let rows = builder.build().fetch_all(executor).await?;
+    let mut progress = HashMap::new();
+    for row in rows {
+        progress.insert(
+            row.try_get::<String, _>("parent_id")?,
+            SubtaskProgress {
+                total: row.try_get("total")?,
+                completed: row.try_get("completed")?,
+            },
+        );
+    }
+
+    Ok(progress)
+}
+
+/// Reports whether walking up from `start_id` reaches `target_id`.
+///
+/// `UNION` (not `UNION ALL`) keeps a pre-existing cycle from looping forever.
+pub async fn reaches_issue(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    start_id: &str,
+    target_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let found = query_scalar::<_, i64>(
+        "WITH RECURSIVE ancestors(id) AS ( \
+             SELECT ?1 \
+             UNION \
+             SELECT parent.parent_id FROM issue AS parent \
+             JOIN ancestors ON parent.id = ancestors.id \
+             WHERE parent.tenant_id = ?2 AND parent.parent_id IS NOT NULL \
+         ) \
+         SELECT 1 FROM ancestors WHERE id = ?3 LIMIT 1",
+    )
+    .bind(start_id)
+    .bind(tenant.to_string())
+    .bind(target_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    Ok(found.is_some())
+}
+
+/// Lists the active direct children of one issue for the tenant.
+pub async fn list_children(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    parent_id: &str,
+) -> Result<Vec<IssueRow>, sqlx::Error> {
+    query_as::<_, IssueRow>(CHILDREN_SELECT)
+        .bind(tenant.to_string())
+        .bind(parent_id)
+        .fetch_all(&mut *conn)
+        .await
+}
 pub async fn label_ids_for_issue(
     conn: &mut SqliteConnection,
     tenant: TenantId,
@@ -310,6 +463,33 @@ pub async fn replace_labels(
     }
 
     Ok(())
+}
+
+/// Returns which of `statuses` exist for an existing tenant.
+pub async fn existing_statuses(
+    pool: &DatabasePool,
+    tenant: TenantId,
+    statuses: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    if statuses.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut builder: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT key FROM status_def WHERE key IN (");
+    let mut separated = builder.separated(", ");
+    for status in statuses {
+        separated.push_bind(status.clone());
+    }
+    builder.push(") AND EXISTS (SELECT 1 FROM tenant WHERE id = ");
+    builder.push_bind(tenant.to_string());
+    builder.push(")");
+
+    let rows = builder
+        .build_query_scalar::<String>()
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Returns whether a status key exists for an existing tenant.
@@ -416,8 +596,8 @@ pub async fn insert(
 ) -> Result<(), sqlx::Error> {
     query(
         "INSERT INTO issue (id, tenant_id, number, title, description, status, priority, due_date, \
-         position, revision, archived_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+         position, parent_id, revision, archived_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
     )
     .bind(new.id)
     .bind(tenant.to_string())
@@ -428,6 +608,7 @@ pub async fn insert(
     .bind(new.priority)
     .bind(new.due_date)
     .bind(new.position)
+    .bind(new.parent_id)
     .bind(new.now)
     .bind(new.now)
     .execute(&mut *conn)
@@ -453,6 +634,7 @@ pub async fn update(
         .bind(changes.description)
         .bind(changes.priority)
         .bind(changes.due_date)
+        .bind(changes.parent_id)
         .bind(now)
         .bind(tenant.to_string())
         .bind(id)
@@ -546,6 +728,20 @@ pub async fn update_position(
     Ok(())
 }
 
+/// Appends `column IN (...)` for a non-empty filter list.
+fn push_in(builder: &mut QueryBuilder<'_, Sqlite>, column: &str, values: &[String]) {
+    if values.is_empty() {
+        return;
+    }
+
+    builder.push(" AND ").push(column).push(" IN (");
+    let mut separated = builder.separated(", ");
+    for value in values {
+        separated.push_bind(value.clone());
+    }
+    builder.push(")");
+}
+
 fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, tenant: TenantId, filters: &IssueFilters) {
     builder.push(" WHERE issue.tenant_id = ");
     builder.push_bind(tenant.to_string());
@@ -553,14 +749,8 @@ fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, tenant: TenantId, filter
     if !filters.include_archived {
         builder.push(" AND issue.archived_at IS NULL");
     }
-    if let Some(status) = &filters.status {
-        builder.push(" AND issue.status = ");
-        builder.push_bind(status.clone());
-    }
-    if let Some(priority) = &filters.priority {
-        builder.push(" AND issue.priority = ");
-        builder.push_bind(priority.clone());
-    }
+    push_in(builder, "issue.status", &filters.status);
+    push_in(builder, "issue.priority", &filters.priority);
     if let Some(q) = &filters.q {
         builder.push(" AND (instr(lower(issue.title), lower(");
         builder.push_bind(q.clone());
@@ -568,14 +758,17 @@ fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, tenant: TenantId, filter
         builder.push_bind(q.clone());
         builder.push(")) > 0)");
     }
-    if let Some(label_id) = &filters.label_id {
+    if !filters.label_id.is_empty() {
         builder.push(
             " AND EXISTS (SELECT 1 FROM issue_label \
              WHERE issue_label.tenant_id = issue.tenant_id \
-             AND issue_label.issue_id = issue.id AND issue_label.label_id = ",
+             AND issue_label.issue_id = issue.id AND issue_label.label_id IN (",
         );
-        builder.push_bind(label_id.clone());
-        builder.push(")");
+        let mut separated = builder.separated(", ");
+        for label_id in &filters.label_id {
+            separated.push_bind(label_id.clone());
+        }
+        builder.push("))");
     }
 }
 

@@ -5,6 +5,7 @@ import { errorMessage } from "../../api/errors";
 import type { CreateLabelInput, UpdateLabelInput } from "../../api/labels";
 import type { Issue, Label, StatusDefinition } from "../../api/schemas";
 import IssueFields from "./IssueFields.vue";
+import SubtaskSection from "./SubtaskSection.vue";
 import { useIssueDraft, type DraftPatch, type IssueDraft } from "./useIssueDraft";
 
 const props = defineProps<{
@@ -16,6 +17,12 @@ const props = defineProps<{
   priorities: readonly string[];
   /** Every label of the tenant. */
   labels: readonly Label[];
+  /** Active direct subtasks of this issue. */
+  subtasks: readonly Issue[];
+  /** Whether the subtask query is still loading. */
+  subtasksPending?: boolean;
+  /** Subtask query failure, if any. */
+  subtasksError?: string;
   /** Disables writes while the local API is unavailable. */
   readOnly?: boolean;
   /** Whether an archive request is in flight. */
@@ -26,6 +33,8 @@ const props = defineProps<{
   move: (issueId: string, status: string) => Promise<void>;
   /** Archives the issue. */
   archive: (issue: Issue) => Promise<void>;
+  /** Creates a direct subtask under this issue. */
+  createSubtask: (title: string) => Promise<void>;
   /** Creates a label for the tenant. */
   createLabel: (input: CreateLabelInput) => Promise<Label>;
   /** Renames or recolors a label. */
@@ -164,6 +173,17 @@ onBeforeUnmount(() => {
         :delete-label="deleteLabel"
         @update:draft="updateDraft"
         @change-status="changeStatus"
+      />
+
+      <SubtaskSection
+        :parent="issue.parent"
+        :progress="issue.subtask_progress"
+        :subtasks="subtasks"
+        :pending="subtasksPending"
+        :load-error="subtasksError"
+        :read-only="readOnly"
+        :statuses="statuses"
+        :add="createSubtask"
       />
 
       <div class="panel-status" role="status" aria-live="polite">

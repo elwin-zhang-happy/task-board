@@ -12,8 +12,13 @@ import {
 /** Filters accepted by `GET /api/issues`; absent fields are not sent. */
 export interface IssueFilters {
   includeArchived?: boolean;
-  status?: string;
-  priority?: string;
+  /** Status keys; any listed status matches. */
+  status?: string[];
+  /** Priority names; any listed priority matches. */
+  priority?: string[];
+  /** Label UUIDs; issues carrying any listed label match. */
+  label_id?: string[];
+  /** Case-insensitive keyword over title and description. */
   q?: string;
 }
 
@@ -25,6 +30,8 @@ export interface CreateIssueInput {
   priority?: string;
   due_date?: string | null;
   label_ids?: string[];
+  /** Nest the new issue under this parent. */
+  parent_id?: string | null;
 }
 
 /** Body accepted by `PATCH /api/issues/{id}`; absent fields stay unchanged. */
@@ -34,6 +41,8 @@ export interface UpdateIssueInput {
   priority?: string;
   due_date?: string | null;
   label_ids?: string[] | null;
+  /** New parent; `null` makes the issue top-level. */
+  parent_id?: string | null;
   expected_revision?: number;
 }
 
@@ -47,11 +56,15 @@ export function toIssueQuery(filters: IssueFilters): string {
   if (filters.includeArchived) {
     params.set("include_archived", "true");
   }
-  if (filters.status) {
-    params.set("status", filters.status);
-  }
-  if (filters.priority) {
-    params.set("priority", filters.priority);
+  // List filters are comma-separated; the backend binds them as one `IN` list.
+  for (const [name, values] of [
+    ["status", filters.status],
+    ["priority", filters.priority],
+    ["label_id", filters.label_id],
+  ] as const) {
+    if (values && values.length > 0) {
+      params.set(name, values.join(","));
+    }
   }
   if (filters.q) {
     params.set("q", filters.q);
@@ -91,6 +104,17 @@ export function createIssue(input: CreateIssueInput): Promise<Issue> {
 export function getIssue(id: string): Promise<Issue> {
   return apiFetch(`/api/issues/${encodeURIComponent(id)}`, {
     schema: issueSchema,
+  });
+}
+
+/** Lists the active direct subtasks of one issue. */
+export function listIssueChildren(
+  id: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<{ items: Issue[]; total: number }> {
+  return apiFetch(`/api/issues/${encodeURIComponent(id)}/children`, {
+    schema: issueListSchema,
+    signal: options.signal,
   });
 }
 

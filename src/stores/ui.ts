@@ -1,11 +1,32 @@
 import { defineStore } from "pinia";
 
+import {
+  emptyFilter,
+  normalizeFilter,
+  parseFilter,
+  type BoardFilter,
+} from "../features/board/boardFilters";
+import {
+  readStoredHiddenColumns,
+  readStoredViews,
+  sanitizeHiddenColumns,
+  toggleHiddenColumn,
+  writeStoredHiddenColumns,
+  writeStoredViews,
+  type SavedView,
+} from "../features/board/boardViews";
+
+/** Restores the filter from the URL, where the last session left it. */
+function initialFilter(): BoardFilter {
+  return typeof window === "undefined" ? emptyFilter() : parseFilter(window.location.search);
+}
+
 /**
  * UI-only state for the board.
  *
  * Issue and meta objects never live here; they belong to Vue Query so there is
- * exactly one copy of server state. This store only tracks which transient
- * controls are open and which dialog is awaiting confirmation.
+ * exactly one copy of server state. This store tracks transient controls,
+ * filters, and the locally persisted view/column preferences.
  */
 export const useUiStore = defineStore("ui", {
   state: () => ({
@@ -22,17 +43,78 @@ export const useUiStore = defineStore("ui", {
     /** Status key a dragged card is currently hovering over, or `null`. */
     dragOverColumn: null as string | null,
     /**
-     * Status keys hidden from the board.
+     * Active board filter.
      *
-     * Reserved for `FR-12`: M3-02 owns the toggle UI and the localStorage
-     * persistence, so nothing writes here yet and the board renders every
-     * column the metadata describes.
+     * Restored from the URL at startup (`FR-11`); `useBoard` writes changes
+     * back to the URL so a refresh or a shared link restores the same view.
      */
-    hiddenColumns: [] as string[],
+    filter: initialFilter(),
+    /**
+     * Status keys hidden from the board (`FR-12`).
+     *
+     * Persisted under `task-board.hiddenColumns`; `toggleColumn` enforces at
+     * least three visible columns.
+     */
+    hiddenColumns: readStoredHiddenColumns(),
+    /** Whether columns without issues are rendered. */
+    showEmpty: true,
+    /** Named views saved on this machine under `task-board.views`. */
+    savedViews: readStoredViews(),
     /** Last operation failure, shown in a banner above the board. */
     actionError: "" as string,
   }),
   actions: {
+    /** Replaces the active filter after normalizing its values. */
+    setFilter(filter: BoardFilter) {
+      this.filter = normalizeFilter(filter);
+    },
+    /** Clears every filter condition. */
+    clearFilter() {
+      this.filter = emptyFilter();
+    },
+    /** Replaces the hidden columns, persisting the sanitized list. */
+    setHiddenColumns(hidden: readonly string[], allKeys: readonly string[]) {
+      const next = sanitizeHiddenColumns(hidden, allKeys);
+      this.hiddenColumns = next;
+      writeStoredHiddenColumns(next);
+    },
+    /**
+     * Hides or reveals one column.
+     *
+     * Refuses changes that would leave fewer than three visible columns.
+     */
+    toggleColumn(key: string, allKeys: readonly string[]) {
+      const next = toggleHiddenColumn(this.hiddenColumns, allKeys, key);
+      if (next === null) {
+        this.setActionError("至少保留 3 列可见。");
+        return;
+      }
+      this.hiddenColumns = next;
+      writeStoredHiddenColumns(next);
+    },
+    /** Reveals stored columns that no longer fit the metadata. */
+    ensureVisibleColumns(allKeys: readonly string[]) {
+      if (allKeys.length === 0) {
+        return;
+      }
+      const next = sanitizeHiddenColumns(this.hiddenColumns, allKeys);
+      const unchanged =
+        next.length === this.hiddenColumns.length &&
+        next.every((key, index) => key === this.hiddenColumns[index]);
+      if (!unchanged) {
+        this.hiddenColumns = next;
+        writeStoredHiddenColumns(next);
+      }
+    },
+    /** Shows or hides columns without issues. */
+    setShowEmpty(value: boolean) {
+      this.showEmpty = value;
+    },
+    /** Replaces the locally saved views and persists them. */
+    setSavedViews(views: SavedView[]) {
+      this.savedViews = views;
+      writeStoredViews(views);
+    },
     /** Opens a creator for `columnKey`; `null` means the toolbar's `todo` creator. */
     startCreate(columnKey: string | null) {
       this.actionError = "";

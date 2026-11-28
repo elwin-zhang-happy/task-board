@@ -4,6 +4,7 @@ import { onBeforeUnmount, onMounted } from "vue";
 import IssuePanel from "../issue/IssuePanel.vue";
 import { useBoard } from "./useBoard";
 import BoardColumn from "./BoardColumn.vue";
+import FilterBar from "./FilterBar.vue";
 
 const {
   ui,
@@ -15,6 +16,7 @@ const {
   total,
   isPending,
   showEmptyState,
+  showNoMatches,
   banner,
   readOnly,
   actionError,
@@ -25,8 +27,16 @@ const {
   archiving,
   createErrors,
   editErrors,
+  filter,
+  views,
+  activeViewName,
+  hiddenColumns,
+  showEmpty,
   openIssueDetail,
   openIssueId,
+  openIssueChildren,
+  openIssueChildrenPending,
+  openIssueChildrenError,
   dragOverColumn,
   retryAll,
   openColumnCreator,
@@ -42,8 +52,16 @@ const {
   addLabel,
   editLabel,
   removeLabel,
+  addSubtask,
   submitDrop,
   setDragOverColumn,
+  setFilter,
+  clearFilter,
+  toggleColumn,
+  setShowEmpty,
+  applyView,
+  saveView,
+  deleteView,
 } = useBoard();
 
 /**
@@ -54,6 +72,15 @@ const {
  */
 function requestClose(): void {
   closeIssue();
+}
+
+/** Creates a direct subtask under the issue the panel is showing. */
+function createSubtask(title: string): Promise<void> {
+  const parent = openIssueDetail.value;
+  if (!parent) {
+    return Promise.resolve();
+  }
+  return addSubtask(parent.id, title);
 }
 
 /** `C` opens the toolbar creator, unless focus is in a text control (`FR-13`). */
@@ -102,6 +129,23 @@ onBeforeUnmount(() => {
       <button type="button" class="primary" :disabled="readOnly" @click="openTopCreator">新建任务</button>
     </header>
 
+    <FilterBar
+      :filter="filter"
+      :statuses="statuses"
+      :priorities="priorities"
+      :labels="labels"
+      :views="views"
+      :active-view="activeViewName"
+      :hidden-columns="hiddenColumns"
+      :show-empty="showEmpty"
+      @change-filter="setFilter"
+      @apply-view="applyView"
+      @save-view="saveView"
+      @delete-view="deleteView"
+      @toggle-column="toggleColumn"
+      @set-show-empty="setShowEmpty"
+    />
+
     <div v-if="banner" class="banner" role="alert">
       <div class="banner-text">
         <strong>{{ banner.title }}</strong>
@@ -134,6 +178,12 @@ onBeforeUnmount(() => {
           <p class="empty-title">看板还没有任务</p>
           <p class="empty-hint">点击「新建任务」，或在任意列头的「+」创建第一条任务。</p>
           <button type="button" class="primary" @click="openTopCreator">新建任务</button>
+        </div>
+
+        <div v-if="showNoMatches" class="no-matches">
+          <p class="empty-title">无匹配任务</p>
+          <p class="empty-hint">当前筛选条件没有找到任务。</p>
+          <button type="button" @click="clearFilter">清除筛选</button>
         </div>
 
         <div class="columns">
@@ -181,11 +231,15 @@ onBeforeUnmount(() => {
       :statuses="statuses"
       :priorities="priorities"
       :labels="labels"
+      :subtasks="openIssueChildren"
+      :subtasks-pending="openIssueChildrenPending"
+      :subtasks-error="openIssueChildrenError"
       :read-only="readOnly"
       :archiving="archiving"
       :save="saveFields"
       :move="moveToStatus"
       :archive="submitArchive"
+      :create-subtask="createSubtask"
       :create-label="addLabel"
       :rename-label="editLabel"
       :delete-label="removeLabel"
@@ -400,6 +454,27 @@ h1 {
   border-radius: 16px;
   background: var(--surface);
   text-align: center;
+}
+
+.no-matches {
+  max-width: 420px;
+  margin: 0 auto 20px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  text-align: center;
+}
+
+.no-matches button {
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface-soft);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
 }
 
 .empty-title {

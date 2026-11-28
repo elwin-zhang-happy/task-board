@@ -37,10 +37,19 @@ export interface DropSlot {
   issueId: string;
   /** Status key of the list the card was dropped into. */
   status: string;
-  /** Card that will precede the moved card; `null` at the top of the list. */
+  /** Visible card that will precede the moved card; `null` at the top of the list. */
   beforeId: string | null;
-  /** Card that will follow the moved card; `null` at the bottom of the list. */
+  /** Visible card that will follow the moved card; `null` at the bottom of the list. */
   afterId: string | null;
+  /**
+   * Anchors sent to the move endpoint when a filter hides cards.
+   *
+   * The server requires its two anchors to be adjacent in the full column, so
+   * visible neighbours are not always usable. These name the full column's
+   * neighbours of the slot; absent when they equal `beforeId`/`afterId`.
+   */
+  requestBeforeId?: string | null;
+  requestAfterId?: string | null;
 }
 
 /** Result of resolving a drop against the current cache. */
@@ -67,14 +76,17 @@ export function isDraggableIssue(issue: Issue): boolean {
  * Resolves where a card landed, in terms of its new neighbours.
  *
  * The target list is read from the cache with the moved card taken out, then
- * the reported index is used to pick the cards on either side. When the cache
- * no longer matches the drag (another write landed mid-drag), the drop is
- * reported as stale rather than guessed at; the caller refetches instead.
+ * the reported index is used to pick the cards on either side. When a filter
+ * hides cards, the visible neighbours may not be adjacent in the full column;
+ * passing `fullIssues` adds the adjacent anchors the move endpoint requires.
+ * When the cache no longer matches the drag (another write landed mid-drag),
+ * the drop is reported as stale rather than guessed at; the caller refetches.
  */
 export function resolveDrop(
   issues: readonly Issue[],
   drop: BoardDrop,
   knownStatuses: readonly string[],
+  fullIssues?: readonly Issue[],
 ): DropOutcome {
   const draggable = issues.filter(isDraggableIssue);
   const moving = draggable.find((issue) => issue.id === drop.issueId);
@@ -98,14 +110,59 @@ export function resolveDrop(
     return { kind: "noop" };
   }
 
+  const beforeId = index > 0 ? others[index - 1]!.id : null;
+  const afterId = index < others.length ? others[index]!.id : null;
+  const slot: DropSlot = {
+    issueId: drop.issueId,
+    status: drop.toStatus,
+    beforeId,
+    afterId,
+  };
+
+  // The move endpoint inserts between adjacent full-column neighbours. Visible
+  // anchors are only usable when no hidden card sits between them.
+  const request = fullIssues
+    ? fullColumnAnchors(fullIssues, drop.toStatus, drop.issueId, others[index])
+    : null;
+  if (request && (request.beforeId !== beforeId || request.afterId !== afterId)) {
+    slot.requestBeforeId = request.beforeId;
+    slot.requestAfterId = request.afterId;
+  }
+
+  return { kind: "move", slot };
+}
+
+/**
+ * Returns the full column's slot bounded by the drop's visible neighbours.
+ *
+ * `belowVisible` is the visible card that will follow the moved card, or
+ * `undefined` at the end of the filtered list; dropping there lands at the
+ * column's true bottom so hidden cards never stay stranded below the card.
+ * `null` means the snapshot cannot describe the slot, so the caller must keep
+ * the visible anchors.
+ */
+function fullColumnAnchors(
+  issues: readonly Issue[],
+  status: string,
+  movedId: string,
+  belowVisible: Issue | undefined,
+): { beforeId: string | null; afterId: string | null } | null {
+  const column = sortByPosition(
+    issues.filter(
+      (issue) =>
+        issue.status === status && issue.id !== movedId && isDraggableIssue(issue),
+    ),
+  );
+  if (!belowVisible) {
+    return { beforeId: column[column.length - 1]?.id ?? null, afterId: null };
+  }
+  const index = column.findIndex((issue) => issue.id === belowVisible.id);
+  if (index < 0) {
+    return null;
+  }
   return {
-    kind: "move",
-    slot: {
-      issueId: drop.issueId,
-      status: drop.toStatus,
-      beforeId: index > 0 ? others[index - 1]!.id : null,
-      afterId: index < others.length ? others[index]!.id : null,
-    },
+    beforeId: index > 0 ? column[index - 1]!.id : null,
+    afterId: belowVisible.id,
   };
 }
 

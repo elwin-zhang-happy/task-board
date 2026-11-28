@@ -6,9 +6,13 @@ import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
 import BoardPage from "./BoardPage.vue";
 import type { Issue, Label, MetaResponse } from "../../api/schemas";
+import type { IssueFilters } from "../../api/issues";
 import { ApiError } from "../../api/errors";
 
 const TENANT = "00000000-0000-0000-0000-000000000001";
+
+/** Statuses whose category is `done` or `closed`, as the backend counts them. */
+const COMPLETED_STATUSES = new Set(["done", "cancelled"]);
 
 const META: MetaResponse = {
   tenant: { id: TENANT, name: "Local" },
@@ -30,6 +34,9 @@ function makeIssue(overrides: Partial<Issue> & Pick<Issue, "id" | "status">): Is
     priority: "none",
     due_date: null,
     position: 1024,
+    parent_id: null,
+    parent: null,
+    subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],
     archived_at: null,
@@ -57,6 +64,7 @@ const apiMock = vi.hoisted(() => ({
   updateIssue: vi.fn(),
   archiveIssue: vi.fn(),
   moveIssue: vi.fn(),
+  listIssueChildren: vi.fn(),
   getMeta: vi.fn(),
   getHealth: vi.fn(),
   resolveApiConfig: vi.fn(),
@@ -76,6 +84,7 @@ vi.mock("../../api/issues", async (importOriginal) => {
     updateIssue: apiMock.updateIssue,
     archiveIssue: apiMock.archiveIssue,
     moveIssue: apiMock.moveIssue,
+    listIssueChildren: apiMock.listIssueChildren,
   };
 });
 
@@ -137,14 +146,70 @@ class FakeBackend {
   private nextNumber = 1;
   private nextLabel = 1;
 
-  list(): { items: Issue[]; total: number } {
-    return { items: [...this.items], total: this.items.length };
+  list(filters: IssueFilters = {}): { items: Issue[]; total: number } {
+    const items = this.items.filter((issue) => {
+      if (
+        filters.status &&
+        filters.status.length > 0 &&
+        !filters.status.includes(issue.status)
+      ) {
+        return false;
+      }
+      if (
+        filters.priority &&
+        filters.priority.length > 0 &&
+        !filters.priority.includes(issue.priority)
+      ) {
+        return false;
+      }
+      if (
+        filters.label_id &&
+        filters.label_id.length > 0 &&
+        !issue.labels.some((label) => filters.label_id?.includes(label.id))
+      ) {
+        return false;
+      }
+      if (filters.q) {
+        const q = filters.q.toLowerCase();
+        if (
+          !issue.title.toLowerCase().includes(q) &&
+          !issue.description.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return { items: items.map((issue) => this.withProgress(issue)), total: items.length };
   }
 
-  async create(input: { title: string; status?: string; label_ids?: string[] }): Promise<Issue> {
+  /** Mirrors the backend's direct-child completion counts. */
+  private withProgress(issue: Issue): Issue {
+    const children = this.items.filter(
+      (candidate) => candidate.parent_id === issue.id && candidate.archived_at === null,
+    );
+    return {
+      ...issue,
+      subtask_progress: {
+        total: children.length,
+        completed: children.filter((candidate) => COMPLETED_STATUSES.has(candidate.status))
+          .length,
+      },
+    };
+  }
+
+  async create(input: {
+    title: string;
+    status?: string;
+    label_ids?: string[];
+    parent_id?: string | null;
+  }): Promise<Issue> {
     if (this.createError) {
       throw this.createError;
     }
+    const parent = input.parent_id
+      ? this.items.find((item) => item.id === input.parent_id)
+      : undefined;
     const created = makeIssue({
       id: `created-${this.nextNumber}`,
       status: input.status ?? "backlog",
@@ -152,10 +217,27 @@ class FakeBackend {
       number: this.nextNumber,
       position: 1024 + this.items.length * 1024,
       labels: this.labelRefs(input.label_ids ?? []),
+      parent_id: parent?.id ?? null,
+      parent: parent
+        ? {
+            id: parent.id,
+            number: parent.number,
+            title: parent.title,
+            archived_at: parent.archived_at,
+          }
+        : null,
     });
     this.nextNumber += 1;
     this.items.push(created);
     return created;
+  }
+
+  /** Active direct children of one issue, as the children endpoint returns them. */
+  children(parentId: string): { items: Issue[]; total: number } {
+    const items = this.items.filter(
+      (issue) => issue.parent_id === parentId && issue.archived_at === null,
+    );
+    return { items: items.map((issue) => this.withProgress(issue)), total: items.length };
   }
 
   async update(
@@ -282,8 +364,23 @@ class FakeBackend {
     const column = this.items
       .filter((item) => item.status === input.status && item.id !== id)
       .sort((left, right) => left.position - right.position);
-    const before = column.find((item) => item.id === input.before_id);
-    const after = column.find((item) => item.id === input.after_id);
+    const beforeIndex = input.before_id
+      ? column.findIndex((item) => item.id === input.before_id)
+      : -1;
+    const afterIndex = input.after_id
+      ? column.findIndex((item) => item.id === input.after_id)
+      : column.length;
+    // The real endpoint only accepts neighbours adjacent in the full column;
+    // a filtered drop must expand its anchors before posting.
+    if (
+      (input.before_id !== null && beforeIndex < 0) ||
+      (input.after_id !== null && afterIndex < 0) ||
+      afterIndex !== beforeIndex + 1
+    ) {
+      throw new Error("position conflict");
+    }
+    const before = beforeIndex >= 0 ? column[beforeIndex] : undefined;
+    const after = afterIndex < column.length ? column[afterIndex] : undefined;
     let position: number;
     if (before && after) {
       position = (before.position + after.position) / 2;
@@ -391,6 +488,10 @@ function seed(items: Issue[], labels: Label[] = []): void {
 }
 
 beforeEach(() => {
+  // Filter state comes from the URL and preferences from localStorage, so each
+  // test starts from a fresh session.
+  window.localStorage.clear();
+  window.history.replaceState(null, "", "/");
   seed([]);
   apiMock.resolveApiConfig.mockResolvedValue({
     baseUrl: "http://127.0.0.1:17820",
@@ -399,10 +500,14 @@ beforeEach(() => {
   });
   apiMock.getHealth.mockResolvedValue({ status: "ok" });
   apiMock.getMeta.mockResolvedValue(META);
-  apiMock.listIssues.mockImplementation(async () => backend.list());
-  apiMock.createIssue.mockImplementation((input: { title: string; status?: string }) =>
-    backend.create(input),
+  apiMock.listIssues.mockImplementation(async (filters?: IssueFilters) =>
+    backend.list(filters),
   );
+  apiMock.createIssue.mockImplementation(
+    (input: { title: string; status?: string; parent_id?: string | null }) =>
+      backend.create(input),
+  );
+  apiMock.listIssueChildren.mockImplementation(async (id: string) => backend.children(id));
   apiMock.updateIssue.mockImplementation((id: string, patch: Partial<Issue>) =>
     backend.update(id, patch),
   );
@@ -442,6 +547,7 @@ afterEach(() => {
   apiMock.updateIssue.mockReset();
   apiMock.archiveIssue.mockReset();
   apiMock.moveIssue.mockReset();
+  apiMock.listIssueChildren.mockReset();
   apiMock.getMeta.mockReset();
   apiMock.getHealth.mockReset();
   apiMock.resolveApiConfig.mockReset();
@@ -507,7 +613,9 @@ describe("BoardPage", () => {
 
     // A successful retry clears the banner.
     apiMock.getHealth.mockResolvedValue({ status: "ok" });
-    apiMock.listIssues.mockImplementation(async () => backend.list());
+    apiMock.listIssues.mockImplementation(async (filters?: IssueFilters) =>
+    backend.list(filters),
+  );
     apiMock.getMeta.mockResolvedValue(META);
     await wrapper.find(".banner button").trigger("click");
     await flushPromises();
@@ -750,6 +858,42 @@ describe("BoardPage drag and drop", () => {
       expect.stringContaining("Issue c"),
       expect.stringContaining("Issue a"),
     ]);
+  });
+
+  it("expands drag anchors to the full column when a filter hides cards", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, position: 1024, priority: "high" }),
+      makeIssue({ id: "hidden", status: "todo", number: 2, position: 2048, priority: "low" }),
+      makeIssue({ id: "c", status: "todo", number: 3, position: 3072, priority: "high" }),
+      makeIssue({ id: "d", status: "todo", number: 4, position: 4096, priority: "high" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("input[aria-label='优先级：high']").setValue(true);
+    await flushPromises();
+
+    const todo = () =>
+      wrapper
+        .find('section[aria-label="待开始"]')
+        .findAll("article.card")
+        .map((card) => card.attributes("data-issue-id"));
+    expect(todo()).toEqual(["a", "c", "d"]);
+
+    // Drop "d" between the visible "a" and "c". "hidden" sits between them in
+    // the full column, so the request has to anchor on it instead.
+    await drag(wrapper, { issueId: "d", fromLabel: "待开始", toLabel: "待开始", newIndex: 1 });
+
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "d",
+      expect.objectContaining({
+        status: "todo",
+        before_id: "hidden",
+        after_id: "c",
+      }),
+    );
+    expect(todo()).toEqual(["a", "d", "c"]);
   });
 
   it("does not call the API when a card is dropped back where it started", async () => {
@@ -1555,5 +1699,459 @@ describe("BoardPage shortcuts", () => {
 
     expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
     expect(wrapper.find('section[aria-label="已完成"]').text()).toContain("键盘改过");
+  });
+});
+
+describe("BoardPage filters and views", () => {
+  /** Titles of the cards currently rendered, in board order. */
+  function cardTitles(wrapper: ReturnType<typeof mountBoard>): string[] {
+    return wrapper.findAll("article.card .title").map((title) => title.text());
+  }
+
+  function buttonWithText(wrapper: ReturnType<typeof mountBoard>, text: string) {
+    const button = wrapper.findAll("button").find((candidate) => candidate.text() === text);
+    if (!button) {
+      throw new Error(`no button labelled ${text}`);
+    }
+    return button;
+  }
+
+  /** Filters passed to the most recent list request. */
+  function lastListFilters(): IssueFilters {
+    const calls = apiMock.listIssues.mock.calls;
+    return calls[calls.length - 1]?.[0] as IssueFilters;
+  }
+
+  function searchParams(): URLSearchParams {
+    return new URLSearchParams(window.location.search);
+  }
+
+  it("combines status and priority filters with AND", async () => {
+    seed([
+      makeIssue({ id: "login", status: "todo", number: 1, title: "Login", priority: "high" }),
+      makeIssue({
+        id: "polish",
+        status: "todo",
+        number: 2,
+        title: "Login polish",
+        priority: "low",
+      }),
+      makeIssue({ id: "docs", status: "done", number: 3, title: "Docs", priority: "high" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("input[aria-label='状态：待开始']").setValue(true);
+    await flushPromises();
+
+    expect(lastListFilters()).toEqual({ status: ["todo"] });
+    expect(cardTitles(wrapper)).toEqual(["Login", "Login polish"]);
+
+    await wrapper.find("input[aria-label='优先级：high']").setValue(true);
+    await flushPromises();
+
+    expect(lastListFilters()).toEqual({ status: ["todo"], priority: ["high"] });
+    expect(cardTitles(wrapper)).toEqual(["Login"]);
+    expect(wrapper.find("footer").text()).toContain("1 个任务");
+  });
+
+  it("restores the filter from the URL on startup", async () => {
+    window.history.replaceState(null, "", "/?status=todo&priority=high&q=login");
+    seed([
+      makeIssue({ id: "login", status: "todo", number: 1, title: "Login", priority: "high" }),
+      makeIssue({ id: "docs", status: "done", number: 2, title: "Docs", priority: "high" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    expect(apiMock.listIssues).toHaveBeenCalledWith(
+      { status: ["todo"], priority: ["high"], q: "login" },
+      expect.anything(),
+    );
+    expect(cardTitles(wrapper)).toEqual(["Login"]);
+    expect(
+      (wrapper.find("input[aria-label='状态：待开始']").element as HTMLInputElement).checked,
+    ).toBe(true);
+    expect((wrapper.find("input[aria-label='关键词']").element as HTMLInputElement).value).toBe(
+      "login",
+    );
+  });
+
+  it("writes filter changes to the URL and clears them", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1 }),
+      makeIssue({ id: "b", status: "done", number: 2 }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("input[aria-label='状态：待开始']").setValue(true);
+    await flushPromises();
+    expect(searchParams().get("status")).toBe("todo");
+
+    await wrapper.find("input[aria-label='关键词']").setValue("Issue");
+    await flushPromises();
+    expect(searchParams().get("status")).toBe("todo");
+    expect(searchParams().get("q")).toBe("Issue");
+
+    await buttonWithText(wrapper, "清除筛选").trigger("click");
+    await flushPromises();
+
+    expect(window.location.search).toBe("");
+    expect(cardTitles(wrapper)).toHaveLength(2);
+  });
+
+  it("shows the no-match notice instead of the empty-board guidance", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "Login" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("input[aria-label='关键词']").setValue("不存在的任务");
+    await flushPromises();
+
+    expect(wrapper.find(".no-matches").exists()).toBe(true);
+    expect(wrapper.find(".no-matches").text()).toContain("无匹配任务");
+    expect(wrapper.find(".empty-board").exists()).toBe(false);
+
+    await wrapper.find(".no-matches button").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".no-matches").exists()).toBe(false);
+    expect(cardTitles(wrapper)).toEqual(["Login"]);
+  });
+
+  it("filters by label across the embedded label reference", async () => {
+    const bug = makeLabel("label-1", "bug");
+    const feature = makeLabel("label-2", "feature", "#3b82f6");
+    seed(
+      [
+        makeIssue({
+          id: "a",
+          status: "todo",
+          number: 1,
+          title: "Bug",
+          labels: [{ id: bug.id, name: bug.name, color: bug.color }],
+        }),
+        makeIssue({
+          id: "b",
+          status: "todo",
+          number: 2,
+          title: "Feature",
+          labels: [{ id: feature.id, name: feature.name, color: feature.color }],
+        }),
+      ],
+      [bug, feature],
+    );
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("input[aria-label='标签：bug']").setValue(true);
+    await flushPromises();
+
+    expect(lastListFilters()).toEqual({ label_id: ["label-1"] });
+    expect(cardTitles(wrapper)).toEqual(["Bug"]);
+  });
+
+  it("saves a view locally and restores it after a restart", async () => {
+    seed([
+      makeIssue({ id: "login", status: "todo", number: 1, title: "Login", priority: "high" }),
+      makeIssue({ id: "docs", status: "done", number: 2, title: "Docs", priority: "high" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("input[aria-label='状态：待开始']").setValue(true);
+    await flushPromises();
+
+    await buttonWithText(wrapper, "保存视图").trigger("click");
+    await wrapper.find("input[aria-label='视图名称']").setValue("我的进行中");
+    await wrapper.find("form.save-form").trigger("submit");
+    await flushPromises();
+
+    const stored = JSON.parse(localStorage.getItem("task-board.views") ?? "[]") as unknown[];
+    expect(stored).toEqual([
+      {
+        name: "我的进行中",
+        layout: "board",
+        filter: { status: ["todo"], priority: [], label_id: [], q: "" },
+        display: { grouping: "status", showEmpty: true, hiddenColumns: [] },
+      },
+    ]);
+
+    // A restart loses the URL but not the saved view.
+    wrapper.unmount();
+    window.history.replaceState(null, "", "/");
+    const restarted = mountBoard();
+    await flushPromises();
+
+    expect(lastListFilters()).toEqual({});
+    expect(cardTitles(restarted)).toHaveLength(2);
+
+    await restarted.find("select[aria-label='视图']").setValue("我的进行中");
+    await flushPromises();
+
+    expect(lastListFilters()).toEqual({ status: ["todo"] });
+    expect(cardTitles(restarted)).toEqual(["Login"]);
+    expect(searchParams().get("status")).toBe("todo");
+  });
+
+  it("applies a saved view's hidden columns", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.find("input[aria-label='显示列：进行中']").setValue(false);
+    await flushPromises();
+    expect(wrapper.find('section[aria-label="进行中"]').exists()).toBe(false);
+
+    await buttonWithText(wrapper, "保存视图").trigger("click");
+    await wrapper.find("input[aria-label='视图名称']").setValue("只看三列");
+    await wrapper.find("form.save-form").trigger("submit");
+    await flushPromises();
+
+    // Reveal the column, then let the view hide it again.
+    await wrapper.find("input[aria-label='显示列：进行中']").setValue(true);
+    await flushPromises();
+    expect(wrapper.find('section[aria-label="进行中"]').exists()).toBe(true);
+
+    await wrapper.find("select[aria-label='视图']").setValue("只看三列");
+    await flushPromises();
+
+    expect(wrapper.find('section[aria-label="进行中"]').exists()).toBe(false);
+    expect(JSON.parse(localStorage.getItem("task-board.hiddenColumns") ?? "[]")).toEqual([
+      "in_progress",
+    ]);
+  });
+
+  it("deletes a saved view but never a built-in one", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await buttonWithText(wrapper, "保存视图").trigger("click");
+    await wrapper.find("input[aria-label='视图名称']").setValue("临时视图");
+    await wrapper.find("form.save-form").trigger("submit");
+    await flushPromises();
+
+    await buttonWithText(wrapper, "删除视图").trigger("click");
+    await flushPromises();
+
+    expect(JSON.parse(localStorage.getItem("task-board.views") ?? "[]")).toEqual([]);
+    expect(wrapper.find("select[aria-label='视图'] option[value='临时视图']").exists()).toBe(
+      false,
+    );
+
+    // Built-in names are reserved and cannot be overwritten.
+    await buttonWithText(wrapper, "保存视图").trigger("click");
+    await wrapper.find("input[aria-label='视图名称']").setValue("全部");
+    await wrapper.find("form.save-form").trigger("submit");
+    await flushPromises();
+
+    expect(wrapper.find(".save-error").text()).toContain("内置视图");
+    expect(JSON.parse(localStorage.getItem("task-board.views") ?? "[]")).toEqual([]);
+  });
+
+  it("hides a column, persists it, and keeps three visible", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    const inProgress = wrapper.find("input[aria-label='显示列：进行中']");
+    expect((inProgress.element as HTMLInputElement).checked).toBe(true);
+
+    await inProgress.setValue(false);
+    await flushPromises();
+
+    expect(wrapper.find('section[aria-label="进行中"]').exists()).toBe(false);
+    expect(JSON.parse(localStorage.getItem("task-board.hiddenColumns") ?? "[]")).toEqual([
+      "in_progress",
+    ]);
+
+    // Only three columns remain visible, so no other column can be hidden.
+    expect(
+      (wrapper.find("input[aria-label='显示列：待办池']").element as HTMLInputElement).disabled,
+    ).toBe(true);
+    expect(
+      (wrapper.find("input[aria-label='显示列：进行中']").element as HTMLInputElement).checked,
+    ).toBe(false);
+
+    // A reload restores the hidden set.
+    wrapper.unmount();
+    const reloaded = mountBoard();
+    await flushPromises();
+
+    expect(reloaded.find('section[aria-label="进行中"]').exists()).toBe(false);
+    expect(reloaded.findAll("section.column")).toHaveLength(3);
+  });
+});
+
+describe("BoardPage subtasks", () => {
+  /** Opens the panel of a named card and settles its subtask query. */
+  async function openIssuePanel(wrapper: ReturnType<typeof mountBoard>, issueId: string) {
+    const card = wrapper
+      .findAll("article.card")
+      .find((candidate) => candidate.attributes("data-issue-id") === issueId);
+    if (!card) {
+      throw new Error(`no card for issue ${issueId}`);
+    }
+    await card.trigger("click");
+    await flushPromises();
+    await flushPromises();
+    return wrapper.find("aside.issue-panel");
+  }
+
+  function buttonWithText(container: DOMWrapper<Element>, text: string) {
+    const button = container.findAll("button").find((candidate) => candidate.text() === text);
+    if (!button) {
+      throw new Error(`no button labelled ${text}`);
+    }
+    return button;
+  }
+
+  it("shows direct subtasks and their completion", async () => {
+    const parent = makeIssue({
+      id: "a",
+      status: "todo",
+      number: 1,
+      title: "父任务",
+      subtask_progress: { total: 2, completed: 1 },
+    });
+    const childOne = makeIssue({
+      id: "c1",
+      status: "done",
+      number: 2,
+      title: "子任务一",
+      parent_id: "a",
+    });
+    const childTwo = makeIssue({
+      id: "c2",
+      status: "todo",
+      number: 3,
+      title: "子任务二",
+      position: 2048,
+      parent_id: "a",
+    });
+    seed([parent, childOne, childTwo]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    expect(panel.find("[data-testid='subtask-progress']").text()).toBe("1/2");
+    const rows = panel.findAll(".subtask-row").map((row) => row.text());
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("子任务一");
+    expect(rows[0]).toContain("已完成");
+    expect(rows[1]).toContain("子任务二");
+    expect(rows[1]).toContain("待开始");
+  });
+
+  it("adds a subtask from the panel", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "父任务" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    expect(panel.find(".subtask-note").text()).toBe("暂无子任务");
+
+    await panel.find("input[aria-label='子任务标题']").setValue("新子任务");
+    await buttonWithText(panel, "添加").trigger("click");
+    await flushPromises();
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.createIssue).toHaveBeenCalledWith({
+      title: "新子任务",
+      parent_id: "a",
+    });
+    expect(panel.find(".subtask-row").text()).toContain("新子任务");
+    expect(
+      (panel.find("input[aria-label='子任务标题']").element as HTMLInputElement).value,
+    ).toBe("");
+  });
+
+  it("refreshes the parent's completion after a subtask moves", async () => {
+    seed([
+      makeIssue({ id: "a", status: "todo", number: 1, title: "父任务" }),
+      makeIssue({ id: "b", status: "backlog", number: 2, title: "子任务", parent_id: "a" }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    let panel = await openIssuePanel(wrapper, "a");
+    expect(panel.find("[data-testid='subtask-progress']").text()).toBe("0/1");
+
+    await buttonWithText(panel, "关闭").trigger("click");
+    await flushPromises();
+
+    panel = await openIssuePanel(wrapper, "b");
+    await panel.find("select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+    await flushPromises();
+
+    await buttonWithText(panel, "关闭").trigger("click");
+    await flushPromises();
+    panel = await openIssuePanel(wrapper, "a");
+    expect(panel.find("[data-testid='subtask-progress']").text()).toBe("1/1");
+  });
+
+  it("shows the parent reference and flags an archived parent", async () => {
+    seed([
+      makeIssue({
+        id: "a",
+        status: "todo",
+        number: 2,
+        title: "子任务",
+        parent_id: "p",
+        parent: {
+          id: "p",
+          number: 9,
+          title: "已归档父任务",
+          archived_at: "2026-11-20T00:00:00Z",
+        },
+      }),
+    ]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    expect(panel.find(".parent-row").text()).toContain("#9 已归档父任务");
+    expect(panel.find(".parent-row").text()).toContain("父任务已归档");
+  });
+
+  it("keeps the typed title and reports a failed subtask create", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "父任务" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    backend.createError = new ApiError({
+      status: 422,
+      code: "validation_failed",
+      message: "标题重复",
+    });
+
+    await panel.find("input[aria-label='子任务标题']").setValue("重复子任务");
+    await buttonWithText(panel, "添加").trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(panel.find(".subtask-note.error").text()).toContain("新增子任务失败：标题重复");
+    expect(
+      (panel.find("input[aria-label='子任务标题']").element as HTMLInputElement).value,
+    ).toBe("重复子任务");
   });
 });

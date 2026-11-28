@@ -20,6 +20,9 @@ function issue(
     description: "",
     priority: "none",
     due_date: null,
+    parent_id: null,
+    parent: null,
+    subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],
     archived_at: null,
@@ -149,6 +152,102 @@ describe("resolveDrop", () => {
     );
 
     expect(outcome).toMatchObject({ kind: "move", slot: { beforeId: "c", afterId: null } });
+  });
+
+  it("keeps the visible anchors when the full column matches", () => {
+    const outcome = resolveDrop(BOARD, drop({ issueId: "a", newIndex: 1 }), STATUSES, BOARD);
+
+    expect(outcome).toEqual({
+      kind: "move",
+      slot: { issueId: "a", status: "todo", beforeId: "b", afterId: "c" },
+    });
+  });
+
+  it("expands a visible slot to adjacent anchors in the full column", () => {
+    // The filter hides "b"; "d" is dropped between the visible "a" and "c".
+    const d = issue({ id: "d", status: "todo", position: 4096, number: 4 });
+    const visible = [BOARD[0]!, BOARD[2]!, d];
+    const outcome = resolveDrop(
+      visible,
+      drop({ issueId: "d", newIndex: 1 }),
+      STATUSES,
+      [...BOARD, d],
+    );
+
+    expect(outcome).toEqual({
+      kind: "move",
+      slot: {
+        issueId: "d",
+        status: "todo",
+        beforeId: "a",
+        afterId: "c",
+        requestBeforeId: "b",
+        requestAfterId: "c",
+      },
+    });
+  });
+
+  it("lands at the true bottom when hidden cards follow the last visible one", () => {
+    // Visible order is "c", "a"; "b" sits between them in the full column and
+    // "hidden" follows "a", so the visible bottom is not the column's bottom.
+    const c = issue({ id: "c", status: "todo", position: 1024, number: 1 });
+    const a = issue({ id: "a", status: "todo", position: 3072, number: 2 });
+    const b = issue({ id: "b", status: "todo", position: 2048, number: 3 });
+    const hidden = issue({ id: "hidden", status: "todo", position: 4096, number: 4 });
+    const outcome = resolveDrop(
+      [c, a],
+      drop({ issueId: "c", newIndex: 1 }),
+      STATUSES,
+      [c, b, a, hidden],
+    );
+
+    expect(outcome).toEqual({
+      kind: "move",
+      slot: {
+        issueId: "c",
+        status: "todo",
+        beforeId: "a",
+        afterId: null,
+        requestBeforeId: "hidden",
+        requestAfterId: null,
+      },
+    });
+  });
+
+  it("uses a hidden card above the first visible one when dropping at the top", () => {
+    const hidden = issue({ id: "hidden", status: "todo", position: 512, number: 4 });
+    const outcome = resolveDrop(
+      BOARD,
+      drop({ issueId: "c", newIndex: 0 }),
+      STATUSES,
+      [hidden, ...BOARD],
+    );
+
+    expect(outcome).toEqual({
+      kind: "move",
+      slot: {
+        issueId: "c",
+        status: "todo",
+        beforeId: null,
+        afterId: "a",
+        requestBeforeId: "hidden",
+        requestAfterId: "a",
+      },
+    });
+  });
+
+  it("falls back to visible anchors when the snapshot lacks the neighbour", () => {
+    const outcome = resolveDrop(
+      BOARD,
+      drop({ issueId: "a", newIndex: 1 }),
+      STATUSES,
+      [BOARD[1]!],
+    );
+
+    expect(outcome).toEqual({
+      kind: "move",
+      slot: { issueId: "a", status: "todo", beforeId: "b", afterId: "c" },
+    });
   });
 });
 

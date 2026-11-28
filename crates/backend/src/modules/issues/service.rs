@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use sqlx::executor::Executor;
-use sqlx_sqlite::{Sqlite, SqliteConnection};
+use sqlx_sqlite::SqliteConnection;
 use time::{Date, Month, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -12,10 +11,10 @@ use crate::{
     modules::{
         issues::{
             dto::{
-                CreateIssue, Issue, IssueList, LabelRef, ListIssuesQuery, MoveIssue, MoveResult,
-                SiblingUpdate, UpdateIssue,
+                CreateIssue, Issue, IssueList, ListIssuesQuery, MoveIssue, MoveResult,
+                SiblingUpdate, SubtaskProgress, UpdateIssue,
             },
-            repo::{self, ColumnCard, IssueChanges, IssueFilters, NewIssue},
+            repo::{self, ColumnCard, IssueChanges, IssueFilters, IssueRow, NewIssue},
         },
         meta::PRIORITIES,
     },
@@ -160,18 +159,95 @@ async fn ensure_labels_exist(
     Ok(())
 }
 
-/// Loads the labels of one issue through any SQLx executor.
-async fn fetch_labels<'e, E>(
-    executor: E,
+/// Attaches labels, parent summaries, and direct-subtask progress to a batch
+/// of issue rows.
+async fn hydrate_issues(
+    conn: &mut SqliteConnection,
     tenant: TenantId,
-    issue_id: &str,
-) -> Result<Vec<LabelRef>, AppError>
-where
-    E: Executor<'e, Database = Sqlite>,
-{
-    let ids = [issue_id.to_owned()];
-    let mut labels = repo::labels_for_issues(executor, tenant, &ids).await?;
-    Ok(labels.remove(issue_id).unwrap_or_default())
+    rows: Vec<IssueRow>,
+) -> Result<Vec<Issue>, AppError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let issue_ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    let mut parent_ids = rows
+        .iter()
+        .filter_map(|row| row.parent_id.clone())
+        .collect::<Vec<_>>();
+    parent_ids.sort_unstable();
+    parent_ids.dedup();
+
+    let mut labels = repo::labels_for_issues(&mut *conn, tenant, &issue_ids).await?;
+    let parents = repo::parents_for_issues(&mut *conn, tenant, &parent_ids).await?;
+    let progress = repo::subtask_progress(&mut *conn, tenant, &issue_ids).await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let issue_labels = labels.remove(&row.id).unwrap_or_default();
+            let parent = row
+                .parent_id
+                .as_deref()
+                .and_then(|parent_id| parents.get(parent_id).cloned());
+            let subtask_progress = progress
+                .get(&row.id)
+                .cloned()
+                .unwrap_or_else(SubtaskProgress::default);
+            repo::row_to_issue(row, issue_labels, parent, subtask_progress)
+        })
+        .collect())
+}
+
+/// Loads one issue row into the API representation.
+async fn hydrate_one(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    row: IssueRow,
+) -> Result<Issue, AppError> {
+    hydrate_issues(conn, tenant, vec![row])
+        .await?
+        .pop()
+        .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("hydrated issue disappeared")))
+}
+
+/// Builds a single-field validation error.
+fn field_error(field: &str, code: &str) -> AppError {
+    let mut fields = BTreeMap::new();
+    fields.insert(field.to_owned(), code.to_owned());
+    AppError::Validation { fields }
+}
+
+/// Parses a parent id into a canonical UUID.
+fn normalize_parent_id(value: &str, errors: &mut FieldErrors) -> Option<String> {
+    match Uuid::parse_str(value) {
+        Ok(uuid) => Some(uuid.to_string()),
+        Err(_) => {
+            errors.add("parent_id", "invalid");
+            None
+        }
+    }
+}
+
+/// Rejects a parent that does not exist for the tenant (a cross-tenant parent
+/// looks unknown), or that would close a cycle through `issue_id`.
+async fn ensure_parent_usable(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    parent_id: &str,
+    issue_id: Option<&str>,
+) -> Result<(), AppError> {
+    if repo::get_any(conn, tenant, parent_id).await?.is_none() {
+        return Err(field_error("parent_id", "unknown"));
+    }
+
+    if let Some(issue_id) = issue_id
+        && (issue_id == parent_id || repo::reaches_issue(conn, tenant, parent_id, issue_id).await?)
+    {
+        return Err(field_error("parent_id", "cycle"));
+    }
+
+    Ok(())
 }
 
 /// Returns whether `value` is a real `YYYY-MM-DD` calendar date.
@@ -227,6 +303,10 @@ pub async fn create(
         Some(raw) => normalize_label_ids(raw, &mut errors),
         None => Some(Vec::new()),
     };
+    let parent_id = match input.parent_id.as_deref() {
+        Some(raw) => normalize_parent_id(raw, &mut errors),
+        None => None,
+    };
 
     let status = input.status.as_deref().unwrap_or(DEFAULT_STATUS).to_owned();
     if !repo::status_exists(&state.pool, tenant, &status).await? {
@@ -245,6 +325,9 @@ pub async fn create(
             Box::pin(async move {
                 let conn = &mut **tx;
                 ensure_labels_exist(conn, tenant, &label_ids).await?;
+                if let Some(parent_id) = parent_id.as_deref() {
+                    ensure_parent_usable(conn, tenant, parent_id, None).await?;
+                }
                 let number = repo::next_number(conn, tenant).await?;
                 let position = repo::next_position(conn, tenant, &status).await?;
                 let now = now_rfc3339()?;
@@ -260,32 +343,49 @@ pub async fn create(
                         priority: &priority,
                         due_date: due_date.as_deref(),
                         position,
+                        parent_id: parent_id.as_deref(),
                         now: &now,
                     };
                     repo::insert(conn, tenant, &new).await?;
                 }
                 repo::replace_labels(conn, tenant, &id, &label_ids).await?;
-                let labels = fetch_labels(&mut *conn, tenant, &id).await?;
+                let row = repo::get_any(conn, tenant, &id).await?.ok_or_else(|| {
+                    AppError::Unexpected(anyhow::anyhow!("created issue missing"))
+                })?;
 
-                Ok(Issue {
-                    id,
-                    tenant_id: tenant.to_string(),
-                    number,
-                    title,
-                    description,
-                    status,
-                    priority,
-                    due_date,
-                    position,
-                    revision: 0,
-                    labels,
-                    archived_at: None,
-                    created_at: now.clone(),
-                    updated_at: now,
-                })
+                hydrate_one(conn, tenant, row).await
             })
         })
         .await
+}
+
+/// Collapses duplicate filter values while preserving their order.
+fn unique(values: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values
+        .into_iter()
+        .filter(|value| seen.insert(value.clone()))
+        .collect()
+}
+
+/// Normalizes multi-value filter UUIDs, collapsing duplicates.
+fn normalize_filter_ids(values: Vec<String>, errors: &mut FieldErrors) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut ids = Vec::with_capacity(values.len());
+
+    for value in values {
+        match Uuid::parse_str(&value) {
+            Ok(uuid) => {
+                let id = uuid.to_string();
+                if seen.insert(id.clone()) {
+                    ids.push(id);
+                }
+            }
+            Err(_) => errors.add("label_id", "invalid"),
+        }
+    }
+
+    ids
 }
 
 /// Lists issues for the tenant, validating filters first.
@@ -305,27 +405,23 @@ pub async fn list(
     } = query;
     let mut errors = FieldErrors::default();
 
-    if let Some(priority_value) = priority.as_deref()
-        && !PRIORITIES.contains(&priority_value)
+    let statuses = unique(status.unwrap_or_default());
+    if !statuses.is_empty() {
+        let existing = repo::existing_statuses(&state.pool, tenant, &statuses).await?;
+        if existing.len() != statuses.len() {
+            errors.add("status", "unknown");
+        }
+    }
+
+    let priorities = unique(priority.unwrap_or_default());
+    if priorities
+        .iter()
+        .any(|value| !PRIORITIES.contains(&value.as_str()))
     {
         errors.add("priority", "invalid");
     }
-    if let Some(status_value) = status.as_deref()
-        && !repo::status_exists(&state.pool, tenant, status_value).await?
-    {
-        errors.add("status", "unknown");
-    }
 
-    let label_id = match label_id {
-        None => None,
-        Some(raw) => match Uuid::parse_str(&raw) {
-            Ok(uuid) => Some(uuid.to_string()),
-            Err(_) => {
-                errors.add("label_id", "invalid");
-                None
-            }
-        },
-    };
+    let label_ids = normalize_filter_ids(label_id.unwrap_or_default(), &mut errors);
 
     let q = match q {
         None => None,
@@ -346,28 +442,19 @@ pub async fn list(
 
     let filters = IssueFilters {
         include_archived: include_archived.unwrap_or(false),
-        status,
-        priority,
-        label_id,
+        status: statuses,
+        priority: priorities,
+        label_id: label_ids,
         q,
         limit: i64::from(limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT)),
         offset: i64::from(offset.unwrap_or(0)),
     };
 
     let (rows, total) = repo::list(&state.pool, tenant, &filters).await?;
-    let issue_ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
-    let mut labels = repo::labels_for_issues(&state.pool, tenant, &issue_ids).await?;
+    let mut conn = state.pool.acquire().await?;
+    let items = hydrate_issues(&mut conn, tenant, rows).await?;
 
-    Ok(IssueList {
-        items: rows
-            .into_iter()
-            .map(|row| {
-                let issue_labels = labels.remove(&row.id).unwrap_or_default();
-                repo::row_to_issue(row, issue_labels)
-            })
-            .collect(),
-        total,
-    })
+    Ok(IssueList { items, total })
 }
 
 /// Loads a single issue, including archived issues.
@@ -375,8 +462,25 @@ pub async fn get(state: &AppState, tenant: TenantId, id: &str) -> Result<Issue, 
     let row = repo::get(&state.pool, tenant, id)
         .await?
         .ok_or(AppError::NotFound { resource: "issue" })?;
-    let labels = fetch_labels(&state.pool, tenant, id).await?;
-    Ok(repo::row_to_issue(row, labels))
+    let mut conn = state.pool.acquire().await?;
+    hydrate_one(&mut conn, tenant, row).await
+}
+
+/// Lists the direct subtasks of one issue, ordered like the board.
+///
+/// The parent may be archived: its children keep pointing at it, so the panel
+/// can say "父任务已归档" instead of losing the hierarchy.
+pub async fn children(state: &AppState, tenant: TenantId, id: &str) -> Result<IssueList, AppError> {
+    let mut conn = state.pool.acquire().await?;
+    if repo::get_any(&mut conn, tenant, id).await?.is_none() {
+        return Err(AppError::NotFound { resource: "issue" });
+    }
+
+    let rows = repo::list_children(&mut conn, tenant, id).await?;
+    let items = hydrate_issues(&mut conn, tenant, rows).await?;
+    let total = items.len() as i64;
+
+    Ok(IssueList { items, total })
 }
 
 /// Applies a partial update to a non-archived issue.
@@ -449,6 +553,18 @@ pub async fn update(
         }
     }
 
+    let mut parent_change: Option<Option<String>> = None;
+    if let Some(value) = input.parent_id {
+        match value {
+            None => parent_change = Some(None),
+            Some(raw) => {
+                if let Some(valid) = normalize_parent_id(&raw, &mut errors) {
+                    parent_change = Some(Some(valid));
+                }
+            }
+        }
+    }
+
     if input.status.is_some() {
         errors.add("status", "not_allowed");
     }
@@ -463,8 +579,7 @@ pub async fn update(
                 let current_row = repo::get_active(conn, tenant, &id)
                     .await?
                     .ok_or(AppError::NotFound { resource: "issue" })?;
-                let current_labels = fetch_labels(&mut *conn, tenant, &id).await?;
-                let current = repo::row_to_issue(current_row, current_labels);
+                let current = hydrate_one(conn, tenant, current_row).await?;
 
                 if let Some(expected) = expected_revision
                     && expected != current.revision
@@ -476,6 +591,10 @@ pub async fn update(
                 let description = description_change.unwrap_or_else(|| current.description.clone());
                 let priority = priority_change.unwrap_or_else(|| current.priority.clone());
                 let due_date = due_date_change.unwrap_or_else(|| current.due_date.clone());
+                let parent_id = match &parent_change {
+                    None => current.parent_id.clone(),
+                    Some(next) => next.clone(),
+                };
 
                 // The label request is a full replacement, so compare it as a
                 // set: reordering the ids is not an edit and must not bump the
@@ -500,9 +619,16 @@ pub async fn update(
                     && description == current.description
                     && priority == current.priority
                     && due_date == current.due_date
+                    && parent_id == current.parent_id
                     && !labels_changed
                 {
                     return Ok(current);
+                }
+
+                if parent_id != current.parent_id
+                    && let Some(parent) = parent_id.as_deref()
+                {
+                    ensure_parent_usable(conn, tenant, parent, Some(&id)).await?;
                 }
 
                 if let Some(Some(ids)) = &label_change
@@ -518,6 +644,7 @@ pub async fn update(
                     description: &description,
                     priority: &priority,
                     due_date: due_date.as_deref(),
+                    parent_id: parent_id.as_deref(),
                 };
 
                 let row = match repo::update(conn, tenant, &id, current.revision, &changes, &now)
@@ -535,8 +662,7 @@ pub async fn update(
                     repo::replace_labels(conn, tenant, &id, ids).await?;
                 }
 
-                let labels = fetch_labels(&mut *conn, tenant, &id).await?;
-                Ok(repo::row_to_issue(row, labels))
+                hydrate_one(conn, tenant, row).await
             })
         })
         .await
@@ -552,8 +678,7 @@ pub async fn archive(state: &AppState, tenant: TenantId, id: &str) -> Result<Iss
                 let current_row = repo::get_any(conn, tenant, &id)
                     .await?
                     .ok_or(AppError::NotFound { resource: "issue" })?;
-                let current_labels = fetch_labels(&mut *conn, tenant, &id).await?;
-                let current = repo::row_to_issue(current_row, current_labels);
+                let current = hydrate_one(conn, tenant, current_row).await?;
 
                 if current.archived_at.is_some() {
                     return Ok(current);
@@ -561,10 +686,7 @@ pub async fn archive(state: &AppState, tenant: TenantId, id: &str) -> Result<Iss
 
                 let now = now_rfc3339()?;
                 match repo::archive(conn, tenant, &id, &now).await? {
-                    Some(row) => {
-                        let labels = fetch_labels(&mut *conn, tenant, &id).await?;
-                        Ok(repo::row_to_issue(row, labels))
-                    }
+                    Some(row) => hydrate_one(conn, tenant, row).await,
                     None => Ok(current),
                 }
             })
@@ -639,8 +761,7 @@ pub async fn move_issue(
                 let current = repo::get_active(conn, tenant, &id)
                     .await?
                     .ok_or(AppError::NotFound { resource: "issue" })?;
-                let current_labels = fetch_labels(&mut *conn, tenant, &id).await?;
-                let current = repo::row_to_issue(current, current_labels);
+                let current = hydrate_one(conn, tenant, current).await?;
 
                 let column = repo::list_column(conn, tenant, &status, &id).await?;
 
@@ -773,10 +894,10 @@ pub async fn move_issue(
                 .await?
                 .ok_or(AppError::RevisionConflict)?;
 
-                let labels = fetch_labels(&mut *conn, tenant, &id).await?;
+                let issue = hydrate_one(conn, tenant, updated).await?;
 
                 Ok(MoveResult {
-                    issue: repo::row_to_issue(updated, labels),
+                    issue,
                     sibling_updates,
                 })
             })

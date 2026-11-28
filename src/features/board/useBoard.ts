@@ -10,9 +10,10 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/vue-query"
 import { resolveApiConfig, resetApiConfig } from "../../api/config";
 import { errorMessage, isApiError } from "../../api/errors";
 import {
-  BOARD_FILTERS,
   archiveIssue,
+  BOARD_FILTERS,
   createIssue,
+  listIssueChildren,
   listIssues,
   moveIssue,
   updateIssue,
@@ -32,7 +33,20 @@ import { newRequestId } from "../../api/requestId";
 import type { Issue, Label, StatusDefinition } from "../../api/schemas";
 import { useUiStore } from "../../stores/ui";
 import type { DraftPatch as IssueDraftPatch } from "../issue/useIssueDraft";
+import {
+  filterUrl,
+  isFilterActive,
+  normalizeFilter,
+  toIssueFilters,
+  type BoardFilter,
+} from "./boardFilters";
 import { buildColumns, sortByPosition } from "./boardGroups";
+import {
+  builtinViews,
+  findMatchingView,
+  type SavedView,
+  type ViewDisplay,
+} from "./boardViews";
 import {
   issueFromList,
   mirrorIssues,
@@ -73,7 +87,7 @@ export interface BoardBanner {
   detail: string;
 }
 
-export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
+export function useBoard() {
   const queryClient = useQueryClient();
   const ui = useUiStore();
 
@@ -124,9 +138,15 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     staleTime: 5 * 60_000,
   });
 
+  /** API filters derived from the active board filter. */
+  const issueFilters = computed<IssueFilters>(() => toIssueFilters(ui.filter));
+
   const issuesQuery = useQuery({
-    queryKey: computed(() => keys.issues(tenantId.value, filters)),
-    queryFn: ({ signal }) => listIssues(filters, { signal }),
+    queryKey: computed(() => keys.issues(tenantId.value, issueFilters.value)),
+    // Read the filters from the key so a request that starts while the user is
+    // still typing cannot store its page under a newer key.
+    queryFn: ({ signal, queryKey }) =>
+      listIssues(queryKey[2] as IssueFilters, { signal }),
     enabled: configReady,
     retry: 1,
     retryDelay: 500,
@@ -142,6 +162,17 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     staleTime: 5 * 60_000,
   });
 
+  const openIssueId = computed(() => ui.openIssueId);
+  // Direct subtasks of the open issue; the panel is the only consumer, so the
+  // query waits until one is open.
+  const childrenQuery = useQuery({
+    queryKey: computed(() => keys.issueChildren(tenantId.value, openIssueId.value ?? "")),
+    queryFn: ({ signal, queryKey }) => listIssueChildren(queryKey[2] as string, { signal }),
+    enabled: computed(() => configReady.value && openIssueId.value !== null),
+    retry: 1,
+    retryDelay: 500,
+  });
+
   const tenantName = computed(() => metaQuery.data.value?.tenant.name ?? "");
   const statuses = computed<StatusDefinition[]>(() => metaQuery.data.value?.statuses ?? []);
   const priorities = computed(() =>
@@ -151,17 +182,35 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
   );
   const issues = computed(() => issuesQuery.data.value?.items ?? []);
   const labels = computed<Label[]>(() => labelsQuery.data.value?.items ?? []);
+  const allColumnKeys = computed(() => statuses.value.map((status) => status.key));
+  /** Built-in views first, then views saved on this machine. */
+  const views = computed<SavedView[]>(() => [
+    ...builtinViews(statuses.value),
+    ...ui.savedViews,
+  ]);
+  const display = computed<ViewDisplay>(() => ({
+    grouping: "status",
+    showEmpty: ui.showEmpty,
+    hiddenColumns: [...ui.hiddenColumns],
+  }));
+  /** The view whose filter and display match the board, or `null` when custom. */
+  const activeViewName = computed(
+    () => findMatchingView(views.value, ui.filter, display.value)?.name ?? null,
+  );
+  const filterActive = computed(() => isFilterActive(ui.filter));
   const allColumns = computed(() => buildColumns(statuses.value, issues.value));
   /**
    * Columns actually rendered.
    *
-   * `FR-12` (column hiding) lands in M3-02; the store field exists now so the
-   * filter has a home. A column the metadata did not describe has no entry to
-   * hide by, so it always renders.
+   * Hidden columns are persisted (`FR-12`); an empty column disappears only
+   * when the display preference asks for it.
    */
   const columns = computed(() => {
     const hidden = new Set(ui.hiddenColumns);
-    return allColumns.value.filter((column) => !hidden.has(column.key));
+    return allColumns.value.filter(
+      (column) =>
+        !hidden.has(column.key) && (ui.showEmpty || column.issues.length > 0),
+    );
   });
   const total = computed(() => issuesQuery.data.value?.total ?? 0);
   /** Direct handle on the cached list, used by the detail panel. */
@@ -185,11 +234,23 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
 
   /**
    * The guidance card is for a genuinely empty board. It must not double as an
-   * error state: when loading failed the banner explains it, and the columns
-   * render whatever is cached.
+   * error state or as a filter result: when loading failed the banner explains
+   * it, and when a filter matched nothing the no-match notice does.
    */
   const showEmptyState = computed(
-    () => !isPending.value && issues.value.length === 0 && !issuesQuery.isError.value,
+    () =>
+      !isPending.value &&
+      issues.value.length === 0 &&
+      !issuesQuery.isError.value &&
+      !filterActive.value,
+  );
+  /** A filter that matches nothing; distinct from a board with no tasks. */
+  const showNoMatches = computed(
+    () =>
+      !isPending.value &&
+      issues.value.length === 0 &&
+      !issuesQuery.isError.value &&
+      filterActive.value,
   );
   const hasCachedIssues = computed(() => issues.value.length > 0);
 
@@ -246,6 +307,29 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     }
   });
 
+  // The URL is the shareable, refresh-proof copy of the filter (`FR-11`).
+  watch(
+    () => ui.filter,
+    (filter) => {
+      if (typeof window === "undefined") {
+        return;
+      }
+      window.history.replaceState(
+        window.history.state,
+        "",
+        filterUrl(window.location.href, filter),
+      );
+    },
+    { deep: true, immediate: true },
+  );
+
+  // A stored hidden-column list can outlive the statuses it names.
+  watch(
+    allColumnKeys,
+    (allKeys) => ui.ensureVisibleColumns(allKeys),
+    { immediate: true },
+  );
+
   async function retryAll(): Promise<void> {
     if (retrying.value) {
       return;
@@ -299,8 +383,14 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
 
     creating.value = true;
     createErrors.value = {};
-    const queryKey = keys.issues(tenantId.value, filters);
-    const placeholder = buildPlaceholder(queryClient, tenantId.value, filters, columnKey, title);
+    const queryKey = keys.issues(tenantId.value, issueFilters.value);
+    const placeholder = buildPlaceholder(
+      queryClient,
+      tenantId.value,
+      issueFilters.value,
+      columnKey,
+      title,
+    );
 
     queryClient.setQueryData(queryKey, (previous: IssueListCache | undefined) => {
       if (!previous) {
@@ -339,7 +429,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
 
     savingIssueId.value = issue.id;
     editErrors.value = {};
-    const queryKey = keys.issues(tenantId.value, filters);
+    const queryKey = keys.issues(tenantId.value, issueFilters.value);
     // Snapshot before the optimistic write so a failure restores it exactly.
     const previousList = queryClient.getQueryData<IssueListCache>(queryKey);
 
@@ -382,7 +472,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     }
 
     archiving.value = true;
-    const queryKey = keys.issues(tenantId.value, filters);
+    const queryKey = keys.issues(tenantId.value, issueFilters.value);
     const previousList = queryClient.getQueryData<IssueListCache>(queryKey);
     const wasOpen = ui.openIssueId === issue.id;
 
@@ -430,25 +520,58 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
   }
 
   /**
+   * Loads the unfiltered list a move needs to resolve its anchors.
+   *
+   * The move endpoint requires its two anchors to be adjacent in the full
+   * column, but the board cache only holds filtered issues. Fetching on demand
+   * keeps that order current without paying for a second list query whenever a
+   * filter changes. `undefined` means the snapshot is unavailable; the move
+   * then falls back to the visible neighbours, which the server may reject
+   * rather than write into the wrong slot.
+   */
+  async function fullColumnIssues(): Promise<readonly Issue[] | undefined> {
+    try {
+      const page = await queryClient.fetchQuery({
+        queryKey: keys.issues(tenantId.value, BOARD_FILTERS),
+        queryFn: ({ signal }) => listIssues(BOARD_FILTERS, { signal }),
+        // An old snapshot would name neighbours the server no longer has.
+        staleTime: 0,
+      });
+      return page.items.length > 0 ? page.items : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Applies a drop reported by a column's Sortable list.
    *
    * The cache is updated immediately and the request is queued behind any move
    * already in flight for the same issue. A rejected move puts the card back
    * where it was and refreshes the list rather than trusting a stale cache.
    */
-  function submitDrop(drop: BoardDrop): void {
+  async function submitDrop(drop: BoardDrop): Promise<void> {
     if (readOnly.value) {
       ui.setActionError("本地 API 不可用，暂时无法移动任务。");
       return;
     }
 
-    const queryKey = keys.issues(tenantId.value, filters);
+    // Anchors must be adjacent in the full column; a filter can hide the cards
+    // between the ones the user sees.
+    const fullIssues = filterActive.value ? await fullColumnIssues() : undefined;
+    // Re-read after the fetch: another write may have landed while it ran.
+    const queryKey = keys.issues(tenantId.value, issueFilters.value);
     const cached = queryClient.getQueryData<IssueListCache>(queryKey);
     if (!cached) {
       return;
     }
 
-    const outcome = resolveDrop(cached.items, drop, statuses.value.map((item) => item.key));
+    const outcome = resolveDrop(
+      cached.items,
+      drop,
+      statuses.value.map((item) => item.key),
+      fullIssues,
+    );
     if (outcome.kind === "stale") {
       ui.setActionError(`移动失败：${outcome.reason}。`);
       void reconcile();
@@ -472,7 +595,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
    */
   async function saveFields(issueId: string, patch: IssueDraftPatch): Promise<Issue> {
     const tenant = tenantId.value;
-    const queryKey = keys.issues(tenant, filters);
+    const queryKey = keys.issues(tenant, issueFilters.value);
     const issue = queryClient.getQueryData<IssueListCache>(queryKey)?.items
       .find((item) => item.id === issueId);
     if (!issue) {
@@ -505,7 +628,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
       throw new Error("本地 API 不可用，暂时无法移动任务");
     }
 
-    const queryKey = keys.issues(tenantId.value, filters);
+    const queryKey = keys.issues(tenantId.value, issueFilters.value);
     const current = queryClient.getQueryData<IssueListCache>(queryKey)?.items
       .find((item) => item.id === issueId);
     if (!current) {
@@ -520,13 +643,33 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
       cached.filter((item) => item.status === status && item.id !== issueId),
     );
     const last = column.length > 0 ? column[column.length - 1] : undefined;
-
-    await enqueueMove(queryKey, {
+    const slot: DropSlot = {
       issueId,
       status,
       beforeId: last?.id ?? null,
       afterId: null,
-    });
+    };
+
+    // A filter can hide the cards below the visible last one; the endpoint
+    // still needs adjacent full-column anchors.
+    if (filterActive.value) {
+      const fullIssues = await fullColumnIssues();
+      if (fullIssues) {
+        const fullColumn = sortByPosition(
+          fullIssues.filter(
+            (item) =>
+              item.status === status && item.id !== issueId && isDraggableIssue(item),
+          ),
+        );
+        const fullLast = fullColumn[fullColumn.length - 1]?.id ?? null;
+        if (fullLast !== slot.beforeId) {
+          slot.requestBeforeId = fullLast;
+          slot.requestAfterId = null;
+        }
+      }
+    }
+
+    await enqueueMove(queryKey, slot);
   }
 
   /**
@@ -573,10 +716,16 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     );
 
     try {
+      // Visible anchors place the card for the user; the request may need the
+      // full column's neighbours when a filter hides cards in between.
+      const requestBeforeId =
+        slot.requestBeforeId !== undefined ? slot.requestBeforeId : slot.beforeId;
+      const requestAfterId =
+        slot.requestAfterId !== undefined ? slot.requestAfterId : slot.afterId;
       const result = await moveIssue(slot.issueId, {
         status: slot.status,
-        before_id: slot.beforeId,
-        after_id: slot.afterId,
+        before_id: requestBeforeId,
+        after_id: requestAfterId,
         expected_status: current.status,
         expected_revision: current.revision,
       });
@@ -594,10 +743,10 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
           result.sibling_updates.some((sibling) => sibling.id === item.id),
       );
       mirrorIssues(queryClient, tenantId.value, touched);
-      // A rebalance renumbered the column; the response only lists siblings,
-      // so a refetch keeps every other position honest. Ordinary moves are
+      // A rebalance renumbered the column and a subtask changed its parent's
+      // completion; both need the server's view. An ordinary top-level move is
       // already fully described by the optimistic update and its echo.
-      if (result.sibling_updates.length > 0) {
+      if (result.sibling_updates.length > 0 || result.issue.parent_id !== null) {
         void reconcile();
       }
     } catch (error) {
@@ -670,6 +819,95 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     void reconcile();
   }
 
+  /**
+   * Creates a subtask under `parentId` and refreshes the parent's children.
+   *
+   * A subtask is still a normal issue, so the board list is reconciled as well;
+   * the parent's completion then comes back from the server.
+   */
+  async function addSubtask(parentId: string, title: string): Promise<void> {
+    if (readOnly.value) {
+      throw new Error("本地 API 不可用，暂时无法新建任务");
+    }
+    const created = await createIssue({ title, parent_id: parentId });
+    queryClient.setQueryData(keys.issue(tenantId.value, created.id), created);
+    await queryClient.invalidateQueries({
+      queryKey: keys.issueChildren(tenantId.value, parentId),
+    });
+    void reconcile();
+  }
+
+  /** Replaces the active filter; the query key and URL follow. */
+  function setFilter(filter: BoardFilter): void {
+    ui.setFilter(filter);
+  }
+
+  /** Clears every filter condition, restoring the full board. */
+  function clearFilter(): void {
+    ui.clearFilter();
+  }
+
+  /** Hides or reveals one column, respecting the three-column minimum. */
+  function toggleColumn(key: string): void {
+    ui.toggleColumn(key, allColumnKeys.value);
+  }
+
+  /** Shows or hides columns without issues. */
+  function setShowEmpty(value: boolean): void {
+    ui.setShowEmpty(value);
+  }
+
+  /**
+   * Saves the current filter and display as a named local view.
+   *
+   * Saving under an existing user view name replaces it; built-in names are
+   * reserved. The view never reaches the backend.
+   */
+  function saveView(rawName: string): void {
+    const name = rawName.trim();
+    if (!name) {
+      ui.setActionError("视图名称不能为空。");
+      return;
+    }
+    if (views.value.some((view) => view.builtin && view.name === name)) {
+      ui.setActionError(`内置视图“${name}”不能被覆盖，请换一个名称。`);
+      return;
+    }
+
+    const view: SavedView = {
+      name,
+      layout: "board",
+      filter: { ...normalizeFilter(ui.filter), q: ui.filter.q.trim() },
+      display: {
+        grouping: "status",
+        showEmpty: ui.showEmpty,
+        hiddenColumns: [...ui.hiddenColumns],
+      },
+      builtin: false,
+    };
+    ui.setSavedViews([...ui.savedViews.filter((saved) => saved.name !== name), view]);
+    ui.clearActionError();
+  }
+
+  /** Merges a view's filter and display into the current board state. */
+  function applyView(name: string): void {
+    const view = views.value.find((candidate) => candidate.name === name);
+    if (!view) {
+      return;
+    }
+    ui.setFilter(view.filter);
+    ui.setShowEmpty(view.display.showEmpty);
+    ui.setHiddenColumns(view.display.hiddenColumns, allColumnKeys.value);
+  }
+
+  /** Deletes a user-saved view; built-in views are not stored. */
+  function deleteView(name: string): void {
+    if (!ui.savedViews.some((view) => view.name === name)) {
+      return;
+    }
+    ui.setSavedViews(ui.savedViews.filter((view) => view.name !== name));
+  }
+
   return {
     // State
     ui,
@@ -682,6 +920,7 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     total,
     isPending,
     showEmptyState,
+    showNoMatches,
     banner,
     readOnly,
     actionError,
@@ -692,7 +931,23 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     archiving,
     createErrors,
     editErrors,
-    openIssueId: computed(() => ui.openIssueId),
+    /** Active filter, restored from the URL at startup. */
+    filter: computed(() => ui.filter),
+    /** Whether any filter condition is set. */
+    filterActive,
+    /** Built-in and user-saved views, built-ins first. */
+    views,
+    /** Name of the view matching the current state, or `null` when custom. */
+    activeViewName,
+    hiddenColumns: computed(() => ui.hiddenColumns),
+    showEmpty: computed(() => ui.showEmpty),
+    openIssueId,
+    /** Direct subtasks of the open issue. */
+    openIssueChildren: computed(() => childrenQuery.data.value?.items ?? []),
+    openIssueChildrenPending: computed(() => childrenQuery.isPending.value),
+    openIssueChildrenError: computed(() =>
+      childrenQuery.error.value ? errorMessage(childrenQuery.error.value) : "",
+    ),
     dragOverColumn: computed(() => ui.dragOverColumn),
     /** The issue whose detail panel is open, read from the list cache. */
     openIssueDetail: computed(
@@ -717,6 +972,14 @@ export function useBoard(filters: IssueFilters = BOARD_FILTERS) {
     addLabel,
     editLabel,
     removeLabel,
+    addSubtask,
+    setFilter,
+    clearFilter,
+    toggleColumn,
+    setShowEmpty,
+    applyView,
+    saveView,
+    deleteView,
   };
 }
 
@@ -745,6 +1008,9 @@ function buildPlaceholder(
     priority: "none",
     due_date: null,
     position: lastPosition + 1024,
+    parent_id: null,
+    parent: null,
+    subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],
     archived_at: null,

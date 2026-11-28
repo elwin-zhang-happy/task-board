@@ -26,6 +26,26 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// Deserializer for a repeatable filter parameter.
+///
+/// `serde_urlencoded` gives each struct field one string per key, so lists are
+/// sent comma-separated (`status=backlog,todo`). Empty segments are dropped, so
+/// `status=` means "no status filter".
+fn deserialize_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.map(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }))
+}
+
 /// Body accepted by `POST /api/issues`.
 ///
 /// Every field is optional so a missing `title` reaches service validation and
@@ -50,6 +70,9 @@ pub struct CreateIssue {
     /// Labels to attach; duplicates are collapsed.
     #[serde(default)]
     pub label_ids: Option<Vec<String>>,
+    /// Parent issue to nest this issue under.
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
 /// Body accepted by `POST /api/issues/{id}/move`.
@@ -116,6 +139,9 @@ pub struct UpdateIssue {
     /// Replacement label set; `null` or `[]` clears every label.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub label_ids: Option<Option<Vec<String>>>,
+    /// New parent; `null` detaches the issue and makes it top-level.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub parent_id: Option<Option<String>>,
     /// Rejected whenever present (including `null`).
     #[serde(default, deserialize_with = "deserialize_present")]
     pub status: Option<Value>,
@@ -133,6 +159,31 @@ pub struct LabelRef {
     pub name: String,
     /// Hex color.
     pub color: String,
+}
+
+/// Parent summary embedded in an issue.
+#[derive(Clone, Debug, Serialize)]
+pub struct ParentRef {
+    /// Parent issue identifier.
+    pub id: String,
+    /// Tenant-local issue number.
+    pub number: i64,
+    /// Title, so the panel can show the parent without a second request.
+    pub title: String,
+    /// Archival timestamp when the parent is archived.
+    pub archived_at: Option<String>,
+}
+
+/// Completion of an issue's direct subtasks.
+///
+/// Only direct, non-archived children are counted; the status category `done`
+/// or `closed` counts as completed. Grandchildren never contribute.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SubtaskProgress {
+    /// Number of direct, non-archived children.
+    pub total: i64,
+    /// How many of those are in a `done` or `closed` status.
+    pub completed: i64,
 }
 
 /// Full issue representation returned by the API.
@@ -156,6 +207,12 @@ pub struct Issue {
     pub due_date: Option<String>,
     /// Board ordering position within the status column.
     pub position: f64,
+    /// Parent issue identifier when nested.
+    pub parent_id: Option<String>,
+    /// Parent summary when the issue is nested.
+    pub parent: Option<ParentRef>,
+    /// Direct-subtask completion.
+    pub subtask_progress: SubtaskProgress,
     /// Optimistic concurrency revision.
     pub revision: i64,
     /// Labels; ordered by name.
@@ -178,16 +235,22 @@ pub struct IssueList {
 }
 
 /// Query string accepted by `GET /api/issues`.
+///
+/// List filters are comma-separated and combine with `AND`; values inside one
+/// filter match any of the listed values (`status=backlog,todo`).
 #[derive(Debug, Default, Deserialize)]
 pub struct ListIssuesQuery {
     /// Include archived issues; defaults to `false`.
     pub include_archived: Option<bool>,
-    /// Filter by status key.
-    pub status: Option<String>,
-    /// Filter by priority name.
-    pub priority: Option<String>,
-    /// Filter by label UUID.
-    pub label_id: Option<String>,
+    /// Filter by status keys.
+    #[serde(default, deserialize_with = "deserialize_list")]
+    pub status: Option<Vec<String>>,
+    /// Filter by priority names.
+    #[serde(default, deserialize_with = "deserialize_list")]
+    pub priority: Option<Vec<String>>,
+    /// Filter by label UUIDs.
+    #[serde(default, deserialize_with = "deserialize_list")]
+    pub label_id: Option<Vec<String>>,
     /// Case-insensitive substring search over title and description.
     pub q: Option<String>,
     /// Page size; defaults to 2000 and is capped at 2000.

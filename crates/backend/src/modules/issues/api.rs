@@ -29,6 +29,7 @@ pub fn routes() -> Router<AppState> {
             get(get_one).patch(update).delete(delete),
         )
         .route("/api/issues/{id}/move", axum::routing::post(move_one))
+        .route("/api/issues/{id}/children", get(children))
 }
 
 async fn list(
@@ -80,6 +81,14 @@ async fn move_one(
     ApiJson(input): ApiJson<MoveIssue>,
 ) -> Result<Json<MoveResult>, AppError> {
     Ok(Json(service::move_issue(&state, tenant, &id, input).await?))
+}
+
+async fn children(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<Json<IssueList>, AppError> {
+    Ok(Json(service::children(&state, tenant, &id).await?))
 }
 
 #[cfg(test)]
@@ -175,6 +184,19 @@ mod tests {
                 &format!("{}/move", issue_uri(id)),
                 tenant,
                 Some(body),
+            ),
+        )
+        .await
+    }
+
+    async fn children_of(app: &Router, tenant: TenantId, id: &str) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            request(
+                Method::GET,
+                &format!("{}/children", issue_uri(id)),
+                tenant,
+                None,
             ),
         )
         .await
@@ -687,6 +709,196 @@ mod tests {
         assert_eq!(payload["items"][0]["title"], "Labeled");
         assert_eq!(payload["items"][0]["labels"][0]["name"], "bug");
         assert_eq!(payload["items"][0]["labels"][0]["color"], "#ef4444");
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_multiple_statuses_and_priorities() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        for (title, status, priority) in [
+            ("Backlog high", "backlog", "high"),
+            ("Backlog low", "backlog", "low"),
+            ("Todo high", "todo", "high"),
+            ("Todo medium", "todo", "medium"),
+            ("Done high", "done", "high"),
+        ] {
+            create(
+                &app,
+                LOCAL_TENANT_ID,
+                json!({ "title": title, "status": status, "priority": priority }),
+            )
+            .await;
+        }
+
+        // Values within one filter match any listed value; filters combine
+        // with AND.
+        let (status, payload) = list_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            "status=backlog,todo&priority=high,medium",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["total"], json!(3));
+        assert_eq!(
+            titles_of(&payload),
+            ["Backlog high", "Todo high", "Todo medium"]
+        );
+
+        // Surrounding whitespace and duplicate values are tolerated.
+        let (_, payload) = list_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            "status=%20backlog%20,backlog&priority=low,none",
+        )
+        .await;
+        assert_eq!(payload["total"], json!(1));
+        assert_eq!(titles_of(&payload), ["Backlog low"]);
+
+        // A comma-separated value that matches nothing yields an empty page.
+        let (_, payload) = list_issues(&app, LOCAL_TENANT_ID, "status=cancelled").await;
+        assert_eq!(payload["total"], json!(0));
+        assert_eq!(payload["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_multiple_labels() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state.clone());
+
+        let (_, both) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Both" })).await;
+        let (_, first_only) = create(&app, LOCAL_TENANT_ID, json!({ "title": "First" })).await;
+        let (_, second_only) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Second" })).await;
+        create(&app, LOCAL_TENANT_ID, json!({ "title": "None" })).await;
+
+        let first = "01930000-0000-7000-8000-000000000001";
+        let second = "01930000-0000-7000-8000-000000000002";
+        for (id, name) in [(first, "bug"), (second, "feature")] {
+            query(
+                "INSERT INTO label (id, tenant_id, name, color, created_at) \
+                 VALUES (?, ?, ?, '#ef4444', '2026-11-27T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(LOCAL_TENANT_ID.to_string())
+            .bind(name)
+            .execute(&state.pool)
+            .await
+            .expect("label should be inserted");
+        }
+        for (issue, labels) in [
+            (&both, vec![first, second]),
+            (&first_only, vec![first]),
+            (&second_only, vec![second]),
+        ] {
+            for label in labels {
+                query("INSERT INTO issue_label (tenant_id, issue_id, label_id) VALUES (?, ?, ?)")
+                    .bind(LOCAL_TENANT_ID.to_string())
+                    .bind(created_id(issue))
+                    .bind(label)
+                    .execute(&state.pool)
+                    .await
+                    .expect("issue label should be inserted");
+            }
+        }
+
+        // Multiple labels match issues carrying any of them.
+        let (status, payload) =
+            list_issues(&app, LOCAL_TENANT_ID, &format!("label_id={first},{second}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["total"], json!(3));
+
+        // Label and status filters combine with AND.
+        query("UPDATE issue SET status = 'todo' WHERE id = ?")
+            .bind(created_id(&first_only))
+            .execute(&state.pool)
+            .await
+            .expect("issue status should be updated");
+        let (_, payload) = list_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            &format!("label_id={first},{second}&status=todo"),
+        )
+        .await;
+        assert_eq!(payload["total"], json!(1));
+        assert_eq!(titles_of(&payload), ["First"]);
+    }
+
+    #[tokio::test]
+    async fn list_combines_every_filter_with_and() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state.clone());
+
+        let (_, match_all) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Login bug", "status": "todo", "priority": "high" }),
+        )
+        .await;
+        create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Login polish", "status": "todo", "priority": "low" }),
+        )
+        .await;
+        create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Docs bug", "status": "backlog", "priority": "high" }),
+        )
+        .await;
+
+        let label_id = "01930000-0000-7000-8000-000000000003";
+        query(
+            "INSERT INTO label (id, tenant_id, name, color, created_at) \
+             VALUES (?, ?, 'bug', '#ef4444', '2026-11-27T00:00:00Z')",
+        )
+        .bind(label_id)
+        .bind(LOCAL_TENANT_ID.to_string())
+        .execute(&state.pool)
+        .await
+        .expect("label should be inserted");
+        query("INSERT INTO issue_label (tenant_id, issue_id, label_id) VALUES (?, ?, ?)")
+            .bind(LOCAL_TENANT_ID.to_string())
+            .bind(created_id(&match_all))
+            .bind(label_id)
+            .execute(&state.pool)
+            .await
+            .expect("issue label should be inserted");
+
+        let (status, payload) = list_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            &format!("status=todo&priority=high&label_id={label_id}&q=login"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["total"], json!(1));
+        assert_eq!(titles_of(&payload), ["Login bug"]);
+    }
+
+    #[tokio::test]
+    async fn list_rejects_invalid_multi_value_filters() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (status, error) = list_issues(&app, LOCAL_TENANT_ID, "status=todo,nope").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "status", "unknown");
+
+        let (status, error) = list_issues(&app, LOCAL_TENANT_ID, "priority=high,critical").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "priority", "invalid");
+
+        let label_id = "01930000-0000-7000-8000-000000000001";
+        let (status, error) = list_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            &format!("label_id={label_id},not-a-uuid"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "label_id", "invalid");
     }
 
     #[tokio::test]
@@ -2023,5 +2235,349 @@ mod tests {
         assert_eq!(titles_of(&list), ["Top", "Middle", "Bottom"]);
         assert_eq!(list["items"][0]["position"], json!(1.0));
         assert_eq!(list["items"][2]["position"], json!(2049.0));
+    }
+
+    #[tokio::test]
+    async fn creates_nested_issue_and_lists_direct_children() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, parent) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Parent" })).await;
+        let parent_id = created_id(&parent);
+        assert!(parent["parent_id"].is_null());
+        assert!(parent["parent"].is_null());
+        assert_eq!(
+            parent["subtask_progress"],
+            json!({ "total": 0, "completed": 0 })
+        );
+
+        let (status, child) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child", "parent_id": parent_id }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(child["parent_id"], json!(parent_id));
+        assert_eq!(child["parent"]["id"], json!(parent_id));
+        assert_eq!(child["parent"]["number"], json!(1));
+        assert_eq!(child["parent"]["title"], "Parent");
+        assert!(child["parent"]["archived_at"].is_null());
+
+        let (status, children) = children_of(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(children["total"], json!(1));
+        assert_eq!(titles_of(&children), ["Child"]);
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(
+            fetched["subtask_progress"],
+            json!({ "total": 1, "completed": 0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn children_endpoint_lists_only_one_level() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, parent) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Parent" })).await;
+        let parent_id = created_id(&parent);
+        let (_, child) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child", "parent_id": parent_id }),
+        )
+        .await;
+        let child_id = created_id(&child);
+        let (_, grandchild) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Grandchild", "parent_id": child_id }),
+        )
+        .await;
+
+        assert_eq!(
+            grandchild["parent"]["title"], "Child",
+            "the embedded parent names the direct parent only"
+        );
+
+        let (_, parent_children) = children_of(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(titles_of(&parent_children), ["Child"]);
+        assert_eq!(parent_children["total"], json!(1));
+
+        let (_, child_children) = children_of(&app, LOCAL_TENANT_ID, &child_id).await;
+        assert_eq!(titles_of(&child_children), ["Grandchild"]);
+
+        let (_, fetched_parent) = get_issue(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(
+            fetched_parent["subtask_progress"],
+            json!({ "total": 1, "completed": 0 }),
+            "a finishing grandchild must not count towards the parent"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtask_progress_counts_only_direct_children() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, parent) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Parent" })).await;
+        let parent_id = created_id(&parent);
+        let (_, child_one) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child one", "parent_id": parent_id }),
+        )
+        .await;
+        let child_one_id = created_id(&child_one);
+        let (_, child_two) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child two", "status": "todo", "parent_id": parent_id }),
+        )
+        .await;
+        let child_two_id = created_id(&child_two);
+        let (_, grandchild) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Grandchild", "status": "done", "parent_id": child_one_id }),
+        )
+        .await;
+        let grandchild_id = created_id(&grandchild);
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(
+            fetched["subtask_progress"],
+            json!({ "total": 2, "completed": 0 }),
+            "a done grandchild is not a direct child"
+        );
+
+        let (_, fetched_child) = get_issue(&app, LOCAL_TENANT_ID, &child_one_id).await;
+        assert_eq!(
+            fetched_child["subtask_progress"],
+            json!({ "total": 1, "completed": 1 })
+        );
+
+        // Completing one direct child moves the parent to partial completion.
+        // The `done` column already holds the grandchild, so the slot must name
+        // the card above it.
+        let (status, _) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &child_one_id,
+            json!({ "status": "done", "before_id": grandchild_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(
+            fetched["subtask_progress"],
+            json!({ "total": 2, "completed": 1 })
+        );
+
+        // `cancelled` is a closed status and also counts as completed.
+        let (status, _) = move_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &child_two_id,
+            json!({ "status": "cancelled" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(
+            fetched["subtask_progress"],
+            json!({ "total": 2, "completed": 2 })
+        );
+    }
+
+    #[tokio::test]
+    async fn archived_children_are_hidden_and_not_counted() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, parent) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Parent" })).await;
+        let parent_id = created_id(&parent);
+        let (_, child) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child", "parent_id": parent_id }),
+        )
+        .await;
+        let child_id = created_id(&child);
+
+        let (status, _) = delete_issue(&app, LOCAL_TENANT_ID, &child_id).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, children) = children_of(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(children["total"], json!(0));
+
+        let (_, fetched) = get_issue(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(
+            fetched["subtask_progress"],
+            json!({ "total": 0, "completed": 0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_self_parent_and_parent_cycles() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, a) = create(&app, LOCAL_TENANT_ID, json!({ "title": "A" })).await;
+        let a_id = created_id(&a);
+        let (_, b) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "B", "parent_id": a_id }),
+        )
+        .await;
+        let b_id = created_id(&b);
+        let (_, c) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "C", "parent_id": b_id }),
+        )
+        .await;
+        let c_id = created_id(&c);
+
+        let (status, error) =
+            patch_issue(&app, LOCAL_TENANT_ID, &a_id, json!({ "parent_id": a_id })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "parent_id", "cycle");
+
+        // A -> C would close the A -> B -> C chain.
+        let (status, error) =
+            patch_issue(&app, LOCAL_TENANT_ID, &a_id, json!({ "parent_id": c_id })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "parent_id", "cycle");
+
+        // Detaching B breaks the chain, so A can move under C afterwards.
+        let (status, detached) =
+            patch_issue(&app, LOCAL_TENANT_ID, &b_id, json!({ "parent_id": null })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detached["parent_id"].is_null());
+        assert!(detached["parent"].is_null());
+
+        let (status, reparented) =
+            patch_issue(&app, LOCAL_TENANT_ID, &a_id, json!({ "parent_id": c_id })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reparented["parent_id"], json!(c_id));
+        assert_eq!(reparented["parent"]["title"], "C");
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_and_cross_tenant_parents() {
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+
+        let (_, foreign) = create(&app, TENANT2, json!({ "title": "Foreign" })).await;
+        let foreign_id = created_id(&foreign);
+
+        let (status, error) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child", "parent_id": foreign_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "parent_id", "unknown");
+
+        let (status, error) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child", "parent_id": "not-a-uuid" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "parent_id", "invalid");
+
+        let (_, child) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Child" })).await;
+        let child_id = created_id(&child);
+        let (status, error) = patch_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &child_id,
+            json!({ "parent_id": foreign_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "parent_id", "unknown");
+
+        // The other tenant's issue is invisible to this tenant's children list.
+        let (status, _) = children_of(&app, LOCAL_TENANT_ID, &foreign_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = children_of(
+            &app,
+            LOCAL_TENANT_ID,
+            "01930000-0000-7000-8000-000000000000",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn archiving_parent_keeps_children_and_marks_parent_archived() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, parent) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Parent" })).await;
+        let parent_id = created_id(&parent);
+        let (_, child) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child", "parent_id": parent_id }),
+        )
+        .await;
+        let child_id = created_id(&child);
+
+        let (status, archived) = delete_issue(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!archived["archived_at"].is_null());
+
+        let (status, fetched_child) = get_issue(&app, LOCAL_TENANT_ID, &child_id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(fetched_child["archived_at"].is_null());
+        assert_eq!(fetched_child["parent_id"], json!(parent_id));
+        assert!(
+            !fetched_child["parent"]["archived_at"].is_null(),
+            "the child must report that its parent is archived"
+        );
+
+        let (status, children) = children_of(&app, LOCAL_TENANT_ID, &parent_id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(titles_of(&children), ["Child"]);
+    }
+
+    #[tokio::test]
+    async fn patching_the_same_parent_is_a_noop() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (_, parent) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Parent" })).await;
+        let parent_id = created_id(&parent);
+        let (_, child) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Child", "parent_id": parent_id }),
+        )
+        .await;
+        let child_id = created_id(&child);
+
+        let (status, unchanged) = patch_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &child_id,
+            json!({ "parent_id": parent_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unchanged["revision"], json!(0));
     }
 }

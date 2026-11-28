@@ -658,4 +658,70 @@ mod tests {
 
         pool.close().await;
     }
+
+    #[tokio::test]
+    async fn parent_triggers_reject_cross_tenant_and_self_parents() {
+        let (_temp_dir, _database_path, pool) = create_database().await;
+        let now = "2026-11-27T00:00:00Z";
+
+        for tenant in [
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+        ] {
+            query("INSERT OR IGNORE INTO tenant (id, name, created_at) VALUES (?1, 'Test', ?2)")
+                .bind(tenant)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .expect("tenant should be inserted");
+        }
+
+        for (id, tenant, number) in [
+            ("issue-1", "00000000-0000-0000-0000-000000000001", 1),
+            ("issue-2", "00000000-0000-0000-0000-000000000002", 1),
+            ("issue-3", "00000000-0000-0000-0000-000000000001", 2),
+        ] {
+            query(
+                "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?4)",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(number)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("issue should be inserted");
+        }
+
+        let cross_tenant = query("UPDATE issue SET parent_id = 'issue-2' WHERE id = 'issue-1'")
+            .execute(&pool)
+            .await;
+        assert!(cross_tenant.is_err(), "a cross-tenant parent must fail");
+
+        let self_parent = query("UPDATE issue SET parent_id = 'issue-1' WHERE id = 'issue-1'")
+            .execute(&pool)
+            .await;
+        assert!(self_parent.is_err(), "an issue cannot parent itself");
+
+        let inserted_with_foreign_parent = query(
+            "INSERT INTO issue (id, tenant_id, number, title, status, position, parent_id, created_at, updated_at)
+             VALUES ('issue-4', '00000000-0000-0000-0000-000000000001', 3, 'Test issue',
+                     'backlog', 2048, 'issue-2', ?1, ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await;
+        assert!(
+            inserted_with_foreign_parent.is_err(),
+            "an insert naming another tenant's issue must fail"
+        );
+
+        query("UPDATE issue SET parent_id = 'issue-1' WHERE id = 'issue-3'")
+            .execute(&pool)
+            .await
+            .expect("a same-tenant parent should be accepted");
+
+        pool.close().await;
+    }
 }

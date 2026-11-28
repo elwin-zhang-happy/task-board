@@ -36,6 +36,20 @@ export const labelRefSchema = z.object({
   color: z.string(),
 });
 
+/** Parent summary embedded in a nested issue. */
+export const parentRefSchema = z.object({
+  id: z.string(),
+  number: z.number(),
+  title: z.string(),
+  archived_at: z.string().nullable(),
+});
+
+/** Completion of an issue's direct subtasks. */
+export const subtaskProgressSchema = z.object({
+  total: z.number(),
+  completed: z.number(),
+});
+
 /** Full label returned by `/api/labels`. */
 export const labelSchema = z.object({
   id: z.string(),
@@ -62,6 +76,11 @@ export const issueSchema = z.object({
   priority: z.string(),
   due_date: z.string().nullable(),
   position: z.number(),
+  // The subtask fields default so a response from an older backend still
+  // renders as a flat issue instead of blanking the panel.
+  parent_id: z.string().nullable().default(null),
+  parent: parentRefSchema.nullable().default(null),
+  subtask_progress: subtaskProgressSchema.default({ total: 0, completed: 0 }),
   revision: z.number(),
   labels: z.array(labelRefSchema),
   archived_at: z.string().nullable(),
@@ -92,6 +111,8 @@ export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
 export type MetaResponse = z.infer<typeof metaResponseSchema>;
 export type LabelRef = z.infer<typeof labelRefSchema>;
+export type ParentRef = z.infer<typeof parentRefSchema>;
+export type SubtaskProgress = z.infer<typeof subtaskProgressSchema>;
 export type Label = z.infer<typeof labelSchema>;
 export type LabelList = z.infer<typeof labelListSchema>;
 export type Issue = z.infer<typeof issueSchema>;
