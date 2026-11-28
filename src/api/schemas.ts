@@ -106,6 +106,48 @@ export const moveResultSchema = z.object({
   sibling_updates: z.array(siblingUpdateSchema),
 });
 
+/** One comment on an issue, including one-level replies. */
+export const commentSchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  issue_id: z.string(),
+  parent_id: z.string().nullable(),
+  author_type: z.string(),
+  author_name: z.string().nullable(),
+  body: z.string(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+/** Comment list response. */
+export const commentListSchema = z.object({
+  items: z.array(commentSchema),
+  total: z.number(),
+});
+
+/** One changed field inside an `updated` activity payload. */
+export const activityChangeSchema = z.object({
+  field: z.string(),
+  from: z.unknown().optional(),
+  to: z.unknown().optional(),
+});
+
+/** One activity entry recorded by the backend. */
+export const activitySchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  issue_id: z.string(),
+  kind: z.string(),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  created_at: z.string(),
+});
+
+/** Activity list response. */
+export const activityListSchema = z.object({
+  items: z.array(activitySchema),
+  total: z.number(),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -119,3 +161,8 @@ export type Issue = z.infer<typeof issueSchema>;
 export type IssueList = z.infer<typeof issueListSchema>;
 export type SiblingUpdate = z.infer<typeof siblingUpdateSchema>;
 export type MoveResult = z.infer<typeof moveResultSchema>;
+export type Comment = z.infer<typeof commentSchema>;
+export type CommentList = z.infer<typeof commentListSchema>;
+export type ActivityChange = z.infer<typeof activityChangeSchema>;
+export type Activity = z.infer<typeof activitySchema>;
+export type ActivityList = z.infer<typeof activityListSchema>;

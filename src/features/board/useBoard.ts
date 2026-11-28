@@ -10,6 +10,13 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/vue-query"
 import { resolveApiConfig, resetApiConfig } from "../../api/config";
 import { errorMessage, isApiError } from "../../api/errors";
 import {
+  createComment as createCommentApi,
+  deleteComment as deleteCommentApi,
+  listComments,
+  updateComment as updateCommentApi,
+} from "../../api/comments";
+import { listIssueActivity } from "../../api/activity";
+import {
   archiveIssue,
   BOARD_FILTERS,
   createIssue,
@@ -30,7 +37,7 @@ import {
 } from "../../api/labels";
 import { getHealth, getMeta } from "../../api/meta";
 import { newRequestId } from "../../api/requestId";
-import type { Issue, Label, StatusDefinition } from "../../api/schemas";
+import type { CommentList, Issue, Label, StatusDefinition } from "../../api/schemas";
 import { useUiStore } from "../../stores/ui";
 import type { DraftPatch as IssueDraftPatch } from "../issue/useIssueDraft";
 import {
@@ -168,6 +175,26 @@ export function useBoard() {
   const childrenQuery = useQuery({
     queryKey: computed(() => keys.issueChildren(tenantId.value, openIssueId.value ?? "")),
     queryFn: ({ signal, queryKey }) => listIssueChildren(queryKey[2] as string, { signal }),
+    enabled: computed(() => configReady.value && openIssueId.value !== null),
+    retry: 1,
+    retryDelay: 500,
+  });
+
+  // The timeline lives in the detail panel, so both queries wait for it. The
+  // activity rows are written by the backend on issue writes; the client only
+  // reads them.
+  const commentsQuery = useQuery({
+    queryKey: computed(() => keys.issueComments(tenantId.value, openIssueId.value ?? "")),
+    queryFn: ({ signal, queryKey }) => listComments(queryKey[2] as string, { signal }),
+    enabled: computed(() => configReady.value && openIssueId.value !== null),
+    retry: 1,
+    retryDelay: 500,
+  });
+
+  const activityQuery = useQuery({
+    queryKey: computed(() => keys.issueActivity(tenantId.value, openIssueId.value ?? "")),
+    queryFn: ({ signal, queryKey }) =>
+      listIssueActivity(queryKey[2] as string, { signal }),
     enabled: computed(() => configReady.value && openIssueId.value !== null),
     retry: 1,
     retryDelay: 500,
@@ -611,6 +638,7 @@ export function useBoard() {
       expected_revision: patch.expected_revision,
     });
     patchCacheIssue(queryClient, tenant, queryKey, saved);
+    refreshActivity(issueId);
     return saved;
   }
 
@@ -749,6 +777,11 @@ export function useBoard() {
       if (result.sibling_updates.length > 0 || result.issue.parent_id !== null) {
         void reconcile();
       }
+      // A status change is audited; the panel's timeline must show it without
+      // a reload. Reordering inside one column writes no activity.
+      if (current.status !== slot.status) {
+        refreshActivity(slot.issueId);
+      }
     } catch (error) {
       rollbackPlacement(queryKey, current);
       ui.setActionError(`移动失败，请重试：${errorMessage(error)}`);
@@ -835,6 +868,96 @@ export function useBoard() {
       queryKey: keys.issueChildren(tenantId.value, parentId),
     });
     void reconcile();
+  }
+
+  /**
+   * Refetches the open issue's activity after a write that the backend audits.
+   *
+   * The query only exists while the panel is open; writes from the board (or
+   * for a different issue) do not pay for a refetch.
+   */
+  function refreshActivity(issueId: string): void {
+    if (openIssueId.value !== issueId) {
+      return;
+    }
+    void queryClient.invalidateQueries({
+      queryKey: keys.issueActivity(tenantId.value, issueId),
+    });
+  }
+
+  /**
+   * Adds a comment (or a one-level reply) to the panel's timeline.
+   *
+   * The created row is folded into the cache immediately; the background
+   * invalidation then reconciles author data and ordering with the server.
+   */
+  async function addComment(
+    issueId: string,
+    body: string,
+    parentId: string | null = null,
+  ): Promise<void> {
+    if (readOnly.value) {
+      throw new Error("本地 API 不可用，暂时无法添加评论");
+    }
+    const created = await createCommentApi(issueId, { body, parent_id: parentId });
+    const queryKey = keys.issueComments(tenantId.value, issueId);
+    queryClient.setQueryData<CommentList>(queryKey, (previous) =>
+      previous
+        ? {
+            ...previous,
+            items: [...previous.items, created],
+            total: previous.total + 1,
+          }
+        : previous,
+    );
+    void queryClient.invalidateQueries({ queryKey });
+  }
+
+  /** Replaces a comment body and folds the server copy into the timeline. */
+  async function editComment(
+    issueId: string,
+    commentId: string,
+    body: string,
+  ): Promise<void> {
+    if (readOnly.value) {
+      throw new Error("本地 API 不可用，暂时无法编辑评论");
+    }
+    const updated = await updateCommentApi(commentId, { body });
+    const queryKey = keys.issueComments(tenantId.value, issueId);
+    queryClient.setQueryData<CommentList>(queryKey, (previous) =>
+      previous
+        ? {
+            ...previous,
+            items: previous.items.map((comment) =>
+              comment.id === commentId ? updated : comment,
+            ),
+          }
+        : previous,
+    );
+  }
+
+  /** Deletes a comment; the backend also removes its direct replies. */
+  async function removeComment(issueId: string, commentId: string): Promise<void> {
+    if (readOnly.value) {
+      throw new Error("本地 API 不可用，暂时无法删除评论");
+    }
+    await deleteCommentApi(commentId);
+    const queryKey = keys.issueComments(tenantId.value, issueId);
+    queryClient.setQueryData<CommentList>(queryKey, (previous) => {
+      if (!previous) {
+        return previous;
+      }
+      const removed = previous.items.filter(
+        (comment) => comment.id === commentId || comment.parent_id === commentId,
+      ).length;
+      return {
+        ...previous,
+        items: previous.items.filter(
+          (comment) => comment.id !== commentId && comment.parent_id !== commentId,
+        ),
+        total: Math.max(0, previous.total - removed),
+      };
+    });
   }
 
   /** Replaces the active filter; the query key and URL follow. */
@@ -948,6 +1071,18 @@ export function useBoard() {
     openIssueChildrenError: computed(() =>
       childrenQuery.error.value ? errorMessage(childrenQuery.error.value) : "",
     ),
+    /** Comments of the open issue, oldest first. */
+    openIssueComments: computed(() => commentsQuery.data.value?.items ?? []),
+    openIssueCommentsPending: computed(() => commentsQuery.isPending.value),
+    openIssueCommentsError: computed(() =>
+      commentsQuery.error.value ? errorMessage(commentsQuery.error.value) : "",
+    ),
+    /** Backend-recorded activity of the open issue, oldest first. */
+    openIssueActivity: computed(() => activityQuery.data.value?.items ?? []),
+    openIssueActivityPending: computed(() => activityQuery.isPending.value),
+    openIssueActivityError: computed(() =>
+      activityQuery.error.value ? errorMessage(activityQuery.error.value) : "",
+    ),
     dragOverColumn: computed(() => ui.dragOverColumn),
     /** The issue whose detail panel is open, read from the list cache. */
     openIssueDetail: computed(
@@ -973,6 +1108,9 @@ export function useBoard() {
     editLabel,
     removeLabel,
     addSubtask,
+    addComment,
+    editComment,
+    removeComment,
     setFilter,
     clearFilter,
     toggleColumn,

@@ -5,7 +5,7 @@ import { createPinia } from "pinia";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
 import BoardPage from "./BoardPage.vue";
-import type { Issue, Label, MetaResponse } from "../../api/schemas";
+import type { Activity, Comment, Issue, Label, MetaResponse } from "../../api/schemas";
 import type { IssueFilters } from "../../api/issues";
 import { ApiError } from "../../api/errors";
 
@@ -56,6 +56,31 @@ function makeLabel(id: string, name: string, color = "#ef4444"): Label {
   };
 }
 
+function makeComment(
+  overrides: Partial<Comment> & Pick<Comment, "id" | "issue_id" | "body">,
+): Comment {
+  return {
+    tenant_id: TENANT,
+    parent_id: null,
+    author_type: "user",
+    author_name: null,
+    created_at: "2026-11-28T00:00:00Z",
+    updated_at: "2026-11-28T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeActivity(
+  overrides: Partial<Activity> & Pick<Activity, "id" | "issue_id" | "kind">,
+): Activity {
+  return {
+    tenant_id: TENANT,
+    payload: {},
+    created_at: "2026-11-27T00:00:00Z",
+    ...overrides,
+  };
+}
+
 type ApiModule = typeof import("../../api/issues");
 
 const apiMock = vi.hoisted(() => ({
@@ -65,6 +90,11 @@ const apiMock = vi.hoisted(() => ({
   archiveIssue: vi.fn(),
   moveIssue: vi.fn(),
   listIssueChildren: vi.fn(),
+  listComments: vi.fn(),
+  createComment: vi.fn(),
+  updateComment: vi.fn(),
+  deleteComment: vi.fn(),
+  listIssueActivity: vi.fn(),
   getMeta: vi.fn(),
   getHealth: vi.fn(),
   resolveApiConfig: vi.fn(),
@@ -108,6 +138,25 @@ vi.mock("../../api/labels", async (importOriginal) => {
   };
 });
 
+vi.mock("../../api/comments", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/comments")>();
+  return {
+    ...actual,
+    listComments: apiMock.listComments,
+    createComment: apiMock.createComment,
+    updateComment: apiMock.updateComment,
+    deleteComment: apiMock.deleteComment,
+  };
+});
+
+vi.mock("../../api/activity", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/activity")>();
+  return {
+    ...actual,
+    listIssueActivity: apiMock.listIssueActivity,
+  };
+});
+
 vi.mock("../../api/config", () => ({
   resolveApiConfig: apiMock.resolveApiConfig,
   resetApiConfig: apiMock.resetApiConfig,
@@ -140,11 +189,16 @@ function mountBoard() {
 class FakeBackend {
   items: Issue[] = [];
   labels: Label[] = [];
+  comments: Comment[] = [];
+  activity: Activity[] = [];
   createError: unknown;
   archiveError: unknown;
   moveError: unknown;
+  commentError: unknown;
   private nextNumber = 1;
   private nextLabel = 1;
+  private nextComment = 1;
+  private nextActivity = 1;
 
   list(filters: IssueFilters = {}): { items: Issue[]; total: number } {
     const items = this.items.filter((issue) => {
@@ -229,6 +283,10 @@ class FakeBackend {
     });
     this.nextNumber += 1;
     this.items.push(created);
+    this.recordActivity(created.id, "created", {
+      status: created.status,
+      priority: created.priority,
+    });
     return created;
   }
 
@@ -253,7 +311,25 @@ class FakeBackend {
     if (label_ids !== undefined) {
       saved.labels = this.labelRefs(label_ids ?? []);
     }
+
+    const changes: { field: string; from?: unknown; to?: unknown }[] = [];
+    for (const field of ["title", "description", "priority", "due_date"] as const) {
+      if (fields[field] !== undefined && fields[field] !== existing[field]) {
+        changes.push({ field, from: existing[field], to: fields[field] });
+      }
+    }
+    if (label_ids !== undefined) {
+      const before = existing.labels.map((label) => label.id).sort().join(",");
+      const after = [...(label_ids ?? [])].sort().join(",");
+      if (before !== after) {
+        changes.push({ field: "labels" });
+      }
+    }
+
     this.items = this.items.map((item) => (item.id === id ? saved : item));
+    if (changes.length > 0) {
+      this.recordActivity(id, "updated", { changes });
+    }
     return saved;
   }
 
@@ -266,6 +342,7 @@ class FakeBackend {
       throw new Error(`missing issue ${id}`);
     }
     this.items = this.items.filter((item) => item.id !== id);
+    this.recordActivity(id, "archived", {});
     return { ...existing, archived_at: "2026-11-28T00:00:00Z" };
   }
 
@@ -398,7 +475,106 @@ class FakeBackend {
       revision: existing.revision + 1,
     };
     this.items = this.items.map((item) => (item.id === id ? moved : item));
+    if (existing.status !== moved.status) {
+      this.recordActivity(id, "moved", {
+        from: existing.status,
+        to: moved.status,
+      });
+    }
     return { issue: moved, sibling_updates: [] };
+  }
+
+  /** Records one backend-style activity row. */
+  private recordActivity(
+    issueId: string,
+    kind: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const index = this.nextActivity++;
+    this.activity.push({
+      id: `activity-${index}`,
+      tenant_id: TENANT,
+      issue_id: issueId,
+      kind,
+      payload,
+      created_at: new Date(Date.UTC(2026, 10, 27, 0, 0, index)).toISOString(),
+    });
+  }
+
+  listComments(issueId: string): { items: Comment[]; total: number } {
+    const items = this.comments
+      .filter((comment) => comment.issue_id === issueId)
+      .sort((left, right) =>
+        left.created_at === right.created_at
+          ? left.id.localeCompare(right.id)
+          : left.created_at.localeCompare(right.created_at),
+      );
+    return { items, total: items.length };
+  }
+
+  async createComment(
+    issueId: string,
+    input: { body: string; parent_id?: string | null },
+  ): Promise<Comment> {
+    if (this.commentError) {
+      throw this.commentError;
+    }
+    const index = this.nextComment++;
+    const at = new Date(Date.UTC(2026, 10, 28, 0, 0, index)).toISOString();
+    const comment = makeComment({
+      id: `comment-${index}`,
+      issue_id: issueId,
+      body: input.body.trim(),
+      parent_id: input.parent_id ?? null,
+      created_at: at,
+      updated_at: at,
+    });
+    this.comments.push(comment);
+    return comment;
+  }
+
+  async updateComment(id: string, input: { body: string }): Promise<Comment> {
+    if (this.commentError) {
+      throw this.commentError;
+    }
+    const existing = this.comments.find((comment) => comment.id === id);
+    if (!existing) {
+      throw new Error(`missing comment ${id}`);
+    }
+    const saved: Comment = {
+      ...existing,
+      body: input.body.trim(),
+      updated_at: "2026-11-28T00:00:59Z",
+    };
+    this.comments = this.comments.map((comment) =>
+      comment.id === id ? saved : comment,
+    );
+    return saved;
+  }
+
+  async deleteComment(id: string): Promise<Comment> {
+    if (this.commentError) {
+      throw this.commentError;
+    }
+    const existing = this.comments.find((comment) => comment.id === id);
+    if (!existing) {
+      throw new Error(`missing comment ${id}`);
+    }
+    this.comments = this.comments.filter(
+      (comment) => comment.id !== id && comment.parent_id !== id,
+    );
+    return existing;
+  }
+
+  listActivity(issueId: string): { items: Activity[]; total: number } {
+    const items = this.activity
+      .filter((activity) => activity.issue_id === issueId)
+      .sort((left, right) =>
+        left.created_at === right.created_at
+          ? left.id.localeCompare(right.id)
+          : left.created_at.localeCompare(right.created_at),
+      );
+    return { items, total: items.length };
   }
 }
 
@@ -482,9 +658,12 @@ async function drag(
 function seed(items: Issue[], labels: Label[] = []): void {
   backend.items = items;
   backend.labels = labels;
+  backend.comments = [];
+  backend.activity = [];
   backend.createError = undefined;
   backend.archiveError = undefined;
   backend.moveError = undefined;
+  backend.commentError = undefined;
 }
 
 beforeEach(() => {
@@ -532,6 +711,18 @@ beforeEach(() => {
     backend.updateLabel(id, patch),
   );
   apiMock.deleteLabel.mockImplementation((id: string) => backend.deleteLabel(id));
+  apiMock.listComments.mockImplementation(async (id: string) => backend.listComments(id));
+  apiMock.createComment.mockImplementation(
+    (id: string, input: { body: string; parent_id?: string | null }) =>
+      backend.createComment(id, input),
+  );
+  apiMock.updateComment.mockImplementation((id: string, input: { body: string }) =>
+    backend.updateComment(id, input),
+  );
+  apiMock.deleteComment.mockImplementation((id: string) => backend.deleteComment(id));
+  apiMock.listIssueActivity.mockImplementation(async (id: string) =>
+    backend.listActivity(id),
+  );
 });
 
 afterEach(() => {
@@ -556,6 +747,11 @@ afterEach(() => {
   apiMock.createLabel.mockReset();
   apiMock.updateLabel.mockReset();
   apiMock.deleteLabel.mockReset();
+  apiMock.listComments.mockReset();
+  apiMock.createComment.mockReset();
+  apiMock.updateComment.mockReset();
+  apiMock.deleteComment.mockReset();
+  apiMock.listIssueActivity.mockReset();
   document.body.innerHTML = "";
 });
 
@@ -2153,5 +2349,226 @@ describe("BoardPage subtasks", () => {
     expect(
       (panel.find("input[aria-label='子任务标题']").element as HTMLInputElement).value,
     ).toBe("重复子任务");
+  });
+});
+
+describe("BoardPage comments and activity", () => {
+  /** Opens the panel of a named card and settles its timeline queries. */
+  async function openIssuePanel(wrapper: ReturnType<typeof mountBoard>, issueId: string) {
+    const card = wrapper
+      .findAll("article.card")
+      .find((candidate) => candidate.attributes("data-issue-id") === issueId);
+    if (!card) {
+      throw new Error(`no card for issue ${issueId}`);
+    }
+    await card.trigger("click");
+    await flushPromises();
+    await flushPromises();
+    return wrapper.find("aside.issue-panel");
+  }
+
+  function buttonWithText(container: DOMWrapper<Element>, text: string) {
+    const button = container.findAll("button").find((candidate) => candidate.text() === text);
+    if (!button) {
+      throw new Error(`no button labelled ${text}`);
+    }
+    return button;
+  }
+
+  function seedTimeline(): void {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "任务" })]);
+    backend.comments = [
+      makeComment({
+        id: "c1",
+        issue_id: "a",
+        body: "根评论",
+        created_at: "2026-11-28T00:00:01Z",
+        updated_at: "2026-11-28T00:00:01Z",
+      }),
+      makeComment({
+        id: "c2",
+        issue_id: "a",
+        body: "回复内容",
+        parent_id: "c1",
+        created_at: "2026-11-28T00:00:02Z",
+        updated_at: "2026-11-28T00:00:02Z",
+      }),
+    ];
+    backend.activity = [
+      makeActivity({
+        id: "act1",
+        issue_id: "a",
+        kind: "created",
+        created_at: "2026-11-27T00:00:01Z",
+      }),
+      makeActivity({
+        id: "act2",
+        issue_id: "a",
+        kind: "moved",
+        payload: { from: "backlog", to: "todo" },
+        created_at: "2026-11-27T00:00:02Z",
+      }),
+    ];
+  }
+
+  it("shows comments and activity in one timeline", async () => {
+    seedTimeline();
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    const activityTexts = panel.findAll(".timeline-activity").map((row) => row.text());
+    expect(activityTexts).toHaveLength(2);
+    expect(activityTexts[0]).toContain("创建了任务");
+    expect(activityTexts[1]).toContain("状态从「待办池」改为「待开始」");
+
+    expect(panel.find(".comment-body").text()).toContain("根评论");
+    expect(panel.find(".reply-list").text()).toContain("回复内容");
+    expect(panel.find(".timeline-count").text()).toContain("2 条评论");
+  });
+
+  it("adds a comment from the panel", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "任务" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    const composer = panel.find("textarea[aria-label='新增评论']");
+    await composer.setValue("新评论");
+    await buttonWithText(panel, "发表评论").trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.createComment).toHaveBeenCalledWith("a", {
+      body: "新评论",
+      parent_id: null,
+    });
+    expect(panel.find(".comment-body").text()).toContain("新评论");
+    expect((composer.element as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("replies under a comment but does not offer a reply on replies", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "任务" })]);
+    backend.comments = [
+      makeComment({ id: "c1", issue_id: "a", body: "根评论" }),
+    ];
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    await buttonWithText(panel, "回复").trigger("click");
+    const replyBox = panel.find("textarea[aria-label='回复评论']");
+    await replyBox.setValue("同意");
+    await buttonWithText(panel, "发表回复").trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.createComment).toHaveBeenCalledWith("a", {
+      body: "同意",
+      parent_id: "c1",
+    });
+    expect(panel.find(".reply-list").text()).toContain("同意");
+
+    const replyCard = panel.find(".reply-list .comment");
+    const replyButtons = replyCard.findAll("button").map((button) => button.text());
+    expect(replyButtons).not.toContain("回复");
+  });
+
+  it("edits and deletes a comment", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "任务" })]);
+    backend.comments = [
+      makeComment({ id: "c1", issue_id: "a", body: "旧评论" }),
+    ];
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    await buttonWithText(panel, "编辑").trigger("click");
+    await panel.find("textarea[aria-label='编辑评论']").setValue("改过的评论");
+    await buttonWithText(panel, "保存").trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.updateComment).toHaveBeenCalledWith("c1", {
+      body: "改过的评论",
+    });
+    expect(panel.find(".comment-body").text()).toContain("改过的评论");
+
+    await buttonWithText(panel, "删除").trigger("click");
+    await buttonWithText(panel, "确认删除").trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.deleteComment).toHaveBeenCalledWith("c1");
+    expect(panel.find(".comment-body").exists()).toBe(false);
+  });
+
+  it("collapses and expands replies", async () => {
+    seedTimeline();
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    expect(panel.find(".reply-list").exists()).toBe(true);
+
+    const toggle = panel.find(".reply-toggle");
+    expect(toggle.text()).toContain("收起回复");
+    await toggle.trigger("click");
+    await nextTick();
+
+    expect(panel.find(".reply-list").exists()).toBe(false);
+    expect(panel.find(".reply-toggle").text()).toContain("展开回复");
+
+    await panel.find(".reply-toggle").trigger("click");
+    await nextTick();
+    expect(panel.find(".reply-list").exists()).toBe(true);
+  });
+
+  it("adds a status change to the timeline", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "任务" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    await panel.find("select[aria-label='状态']").setValue("done");
+    await flushPromises();
+    await flushPromises();
+    await flushPromises();
+
+    expect(panel.find(".timeline-activity").text()).toContain(
+      "状态从「待开始」改为「已完成」",
+    );
+  });
+
+  it("keeps the typed comment and reports a failed create", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "任务" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const panel = await openIssuePanel(wrapper, "a");
+
+    backend.commentError = new ApiError({
+      status: 422,
+      code: "validation_failed",
+      message: "评论太长",
+      fields: { body: "too_long" },
+    });
+
+    const composer = panel.find("textarea[aria-label='新增评论']");
+    await composer.setValue("保留的评论");
+    await buttonWithText(panel, "发表评论").trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(panel.find(".timeline-note.error").text()).toContain(
+      "发表评论失败：评论太长",
+    );
+    expect((composer.element as HTMLTextAreaElement).value).toBe("保留的评论");
   });
 });

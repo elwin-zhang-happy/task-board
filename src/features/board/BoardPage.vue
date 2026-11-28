@@ -37,6 +37,12 @@ const {
   openIssueChildren,
   openIssueChildrenPending,
   openIssueChildrenError,
+  openIssueComments,
+  openIssueCommentsPending,
+  openIssueCommentsError,
+  openIssueActivity,
+  openIssueActivityPending,
+  openIssueActivityError,
   dragOverColumn,
   retryAll,
   openColumnCreator,
@@ -53,6 +59,9 @@ const {
   editLabel,
   removeLabel,
   addSubtask,
+  addComment,
+  editComment,
+  removeComment,
   submitDrop,
   setDragOverColumn,
   setFilter,
@@ -81,6 +90,33 @@ function createSubtask(title: string): Promise<void> {
     return Promise.resolve();
   }
   return addSubtask(parent.id, title);
+}
+
+/** Adds a comment or reply to the issue the panel is showing. */
+function createComment(body: string, parentId: string | null = null): Promise<void> {
+  const issue = openIssueDetail.value;
+  if (!issue) {
+    return Promise.resolve();
+  }
+  return addComment(issue.id, body, parentId);
+}
+
+/** Replaces a comment body on the issue the panel is showing. */
+function updateComment(commentId: string, body: string): Promise<void> {
+  const issue = openIssueDetail.value;
+  if (!issue) {
+    return Promise.resolve();
+  }
+  return editComment(issue.id, commentId, body);
+}
+
+/** Deletes a comment from the issue the panel is showing. */
+function deleteComment(commentId: string): Promise<void> {
+  const issue = openIssueDetail.value;
+  if (!issue) {
+    return Promise.resolve();
+  }
+  return removeComment(issue.id, commentId);
 }
 
 /** `C` opens the toolbar creator, unless focus is in a text control (`FR-13`). */
@@ -234,6 +270,15 @@ onBeforeUnmount(() => {
       :subtasks="openIssueChildren"
       :subtasks-pending="openIssueChildrenPending"
       :subtasks-error="openIssueChildrenError"
+      :comments="openIssueComments"
+      :comments-pending="openIssueCommentsPending"
+      :comments-error="openIssueCommentsError"
+      :activity="openIssueActivity"
+      :activity-pending="openIssueActivityPending"
+      :activity-error="openIssueActivityError"
+      :add-comment="createComment"
+      :edit-comment="updateComment"
+      :delete-comment="deleteComment"
       :read-only="readOnly"
       :archiving="archiving"
       :save="saveFields"
