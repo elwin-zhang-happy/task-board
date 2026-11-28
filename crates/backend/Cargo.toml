@@ -27,7 +27,7 @@ sqlx-sqlite = { version = "0.8", default-features = false, features = ["bundled"
 subtle = "2"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "serde"] }
-tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
 tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

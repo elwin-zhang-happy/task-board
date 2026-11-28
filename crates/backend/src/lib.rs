@@ -142,6 +142,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .merge(modules::meta::api::routes())
+        .merge(modules::agents::api::routes())
         .merge(modules::issues::api::routes())
         .merge(modules::labels::api::routes())
         .merge(modules::comments::api::routes())

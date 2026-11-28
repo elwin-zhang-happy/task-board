@@ -7,7 +7,7 @@
 | 预计 | 1–2 天 |
 | 对应需求 | FR-AG-01 |
 | 对应设计 | [§8.4](../../task-board-design.md#84-配置与探测) |
-| 状态 | [ ] 未开始 |
+| 状态 | [x] 已完成 |
 
 ## 目标
 
@@ -18,6 +18,8 @@
 - 配置包含可选的单次预算上限。
 
 ## 数据
+
+实现补充：`cli_path` 保存解析后的 CLI 绝对路径（迁移 `0005_agent.sql`）。设计 §8.3 的字段表没有列出这一列，但“保存绝对路径”与“GUI 启动时 PATH 很窄”需要它；`NULL` 表示下次探测时重新解析。
 
 ```sql
 CREATE TABLE agent (
@@ -33,6 +35,7 @@ CREATE TABLE agent (
   timeout_secs INTEGER NOT NULL DEFAULT 1800,
   concurrency INTEGER NOT NULL DEFAULT 1 CHECK (concurrency BETWEEN 1 AND 4),
   max_budget_usd REAL,
+  cli_path TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -40,6 +43,8 @@ CREATE TABLE agent (
 );
 CREATE INDEX ix_agent_tenant ON agent(tenant_id, enabled);
 ```
+
+`run` 表仍由 V1.1-02 创建；删除时的活跃 run 检查在表不存在时视为“没有活跃 run”，V1.1-02 合入后自动生效。
 
 ## 接口
 
@@ -64,13 +69,20 @@ CREATE INDEX ix_agent_tenant ON agent(tenant_id, enabled);
 4. `test`：`--max-turns 1 --max-budget-usd 0.01`，前端明确提示会产生少量费用。
 5. 设置页：表单 + 探测按钮 + 结果展示 + 首次启用确认；预算为空表示不设上限。
 
+## 实现位置
+
+- 后端：`crates/backend/src/modules/agents/`（`api` / `dto` / `repo` / `service` / `cli`），迁移 `crates/backend/migrations/0005_agent.sql`。
+- 前端：`src/api/agents.ts`、`src/features/settings/`，入口在工具栏「设置」。
+- CLI 解析顺序：显式 `cli_path`（canonicalize 后使用，找不到即失败）→ 空值时按 `PATH` → 常见安装位置；GUI 启动的窄 `PATH` 由保存的绝对路径兜底。
+- `test` 使用 `plan` 权限模式，避免测试连接修改仓库；模型输出按 `--output-format json` 的单对象或事件数组两种形状解析。
+
 ## 验收
 
-- [ ] 未安装 CLI 时 `probe` 返回 `installed:false`，运行入口禁用。
-- [ ] `repo_path` 非法时保存失败并给出原因。
-- [ ] 配置只在当前租户可见。
-- [ ] 删除有活跃 run 的 agent 返回 409。
-- [ ] 测试连接成功后能看到模型返回。
+- [x] 未安装 CLI 时 `probe` 返回 `installed:false`，运行入口禁用。
+- [x] `repo_path` 非法时保存失败并给出原因。
+- [x] 配置只在当前租户可见。
+- [x] 删除有活跃 run 的 agent 返回 409。
+- [x] 测试连接成功后能看到模型返回。
 
 ## 测试
 

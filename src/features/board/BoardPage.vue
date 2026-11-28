@@ -8,6 +8,8 @@ import FilterBar from "./FilterBar.vue";
 import IssueTable from "./IssueTable.vue";
 import SearchBar from "./SearchBar.vue";
 
+const emit = defineEmits<{ openSettings: [] }>();
+
 const {
   ui,
   tenantId,
@@ -268,6 +270,9 @@ onBeforeUnmount(() => {
           表格
         </button>
       </div>
+      <button type="button" class="settings-button" @click="emit('openSettings')">
+        设置
+      </button>
       <button type="button" class="primary" :disabled="readOnly" @click="openTopCreator">新建任务</button>
     </header>
 
@@ -490,6 +495,18 @@ onBeforeUnmount(() => {
   background: var(--surface);
   box-shadow: 0 1px 2px rgb(15 23 42 / 16%);
   font-weight: 600;
+}
+
+.settings-button {
+  flex: none;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface-soft);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
 }
 
 h1 {

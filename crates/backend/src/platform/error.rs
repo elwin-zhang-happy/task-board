@@ -48,6 +48,15 @@ pub enum AppError {
     #[error("tenant not found")]
     TenantNotFound,
 
+    /// A tenant-scoped resource is in a state that forbids the request.
+    #[error("{message}")]
+    Conflict {
+        /// Machine-readable error code.
+        code: &'static str,
+        /// Human-readable explanation.
+        message: &'static str,
+    },
+
     /// A tenant-scoped resource does not exist.
     #[error("{resource} not found")]
     NotFound { resource: &'static str },
@@ -85,6 +94,7 @@ impl IntoResponse for AppError {
                 "position_conflict",
                 "Issue position is stale; refresh the board and retry",
             ),
+            Self::Conflict { code, message } => (StatusCode::CONFLICT, *code, *message),
             Self::TenantRequired => (
                 StatusCode::BAD_REQUEST,
                 "tenant_required",

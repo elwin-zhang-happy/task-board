@@ -175,6 +175,48 @@ export const batchResultSchema = z.object({
   results: z.array(batchItemResultSchema),
 });
 
+/** Agent configuration returned by `/api/agents`. */
+export const agentSchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  name: z.string(),
+  runtime: z.string(),
+  model: z.string().nullable(),
+  repo_path: z.string(),
+  permission_mode: z.string(),
+  max_turns: z.number().nullable(),
+  timeout_secs: z.number(),
+  concurrency: z.number(),
+  max_budget_usd: z.number().nullable(),
+  cli_path: z.string().nullable(),
+  enabled: z.boolean(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+/** Agent list response. */
+export const agentListSchema = z.object({
+  items: z.array(agentSchema),
+  total: z.number(),
+});
+
+/** Result of probing the local CLI. */
+export const probeResultSchema = z.object({
+  installed: z.boolean(),
+  path: z.string().nullable().default(null),
+  version: z.string().nullable().default(null),
+  error: z.string().nullable().default(null),
+});
+
+/** Result of the user-triggered minimal CLI call. */
+export const testResultSchema = z.object({
+  ok: z.boolean(),
+  output: z.string().nullable().default(null),
+  cost_usd: z.number().nullable().default(null),
+  duration_ms: z.number().nullable().default(null),
+  error: z.string().nullable().default(null),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -197,3 +239,7 @@ export type SearchHit = z.infer<typeof searchHitSchema>;
 export type SearchResponse = z.infer<typeof searchResponseSchema>;
 export type BatchItemResult = z.infer<typeof batchItemResultSchema>;
 export type BatchResult = z.infer<typeof batchResultSchema>;
+export type Agent = z.infer<typeof agentSchema>;
+export type AgentList = z.infer<typeof agentListSchema>;
+export type ProbeResult = z.infer<typeof probeResultSchema>;
+export type TestResult = z.infer<typeof testResultSchema>;

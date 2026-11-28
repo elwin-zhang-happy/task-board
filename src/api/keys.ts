@@ -18,6 +18,7 @@ export const keys = {
   issueActivity: (tenantId: string, id: string) =>
     ["issue-activity", tenantId, id] as const,
   labels: (tenantId: string) => ["labels", tenantId] as const,
+  agents: (tenantId: string) => ["agents", tenantId] as const,
   search: (tenantId: string, q: string, limit: number) =>
     ["search", tenantId, q, limit] as const,
 };
