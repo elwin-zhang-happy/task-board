@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use sqlx_sqlite::SqliteConnection;
 use time::{Date, Month, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -9,12 +10,19 @@ use crate::{
     AppState,
     modules::{
         issues::{
-            dto::{CreateIssue, Issue, IssueList, ListIssuesQuery, UpdateIssue},
-            repo::{self, IssueChanges, IssueFilters, NewIssue},
+            dto::{
+                CreateIssue, Issue, IssueList, ListIssuesQuery, MoveIssue, MoveResult,
+                SiblingUpdate, UpdateIssue,
+            },
+            repo::{self, ColumnCard, IssueChanges, IssueFilters, NewIssue},
         },
         meta::PRIORITIES,
     },
-    platform::{error::AppError, tenant::TenantId},
+    platform::{
+        error::AppError,
+        position::{position_between, rebalanced_position},
+        tenant::TenantId,
+    },
 };
 
 const DEFAULT_STATUS: &str = "backlog";
@@ -427,4 +435,270 @@ pub async fn archive(state: &AppState, tenant: TenantId, id: &str) -> Result<Iss
             })
         })
         .await
+}
+
+/// Moves an issue to `status` and to the slot described by its neighbours.
+///
+/// Positions are computed server-side: the client only reports the cards that
+/// will sit above (`after_id`) and below (`before_id`) the moved card. A stale
+/// or inconsistent request returns `409 position_conflict`, a stale optimistic
+/// guard returns `409 revision_conflict`, and a request whose outcome already
+/// holds is a no-op so clients can retry safely.
+pub async fn move_issue(
+    state: &AppState,
+    tenant: TenantId,
+    id: &str,
+    input: MoveIssue,
+) -> Result<MoveResult, AppError> {
+    let MoveIssue {
+        status,
+        after_id,
+        before_id,
+        expected_revision,
+        expected_status,
+    } = input;
+
+    let mut errors = FieldErrors::default();
+
+    let status = match status.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => Some(value.to_owned()),
+        _ => {
+            errors.add("status", "required");
+            None
+        }
+    };
+    if let Some(value) = status.as_deref()
+        && !repo::status_exists(&state.pool, tenant, value).await?
+    {
+        errors.add("status", "unknown");
+    }
+
+    for (field, anchor) in [
+        ("after_id", after_id.as_deref()),
+        ("before_id", before_id.as_deref()),
+    ] {
+        if let Some(anchor) = anchor {
+            if anchor.trim().is_empty() {
+                errors.add(field, "invalid");
+            } else if anchor.eq_ignore_ascii_case(id) {
+                errors.add(field, "self");
+            }
+        }
+    }
+    if let (Some(after), Some(before)) = (after_id.as_deref(), before_id.as_deref())
+        && after.eq_ignore_ascii_case(before)
+    {
+        errors.add("after_id", "duplicate");
+        errors.add("before_id", "duplicate");
+    }
+
+    errors.finish()?;
+
+    let status = status.ok_or_else(|| missing_field("status"))?;
+    let id = id.to_owned();
+
+    state
+        .with_write_tx(|tx| {
+            Box::pin(async move {
+                let conn = &mut **tx;
+                let current = repo::get_active(conn, tenant, &id)
+                    .await?
+                    .ok_or(AppError::NotFound { resource: "issue" })?;
+                let current = repo::row_to_issue(current);
+
+                let column = repo::list_column(conn, tenant, &status, &id).await?;
+
+                // `before_id` names the card above the slot and `after_id` the
+                // card below it, matching the design's position arithmetic.
+                let before_index = match before_id.as_deref() {
+                    None => -1,
+                    Some(anchor) => match index_of(&column, anchor) {
+                        Some(index) => index as isize,
+                        None => return Err(anchor_error(conn, tenant, anchor).await?),
+                    },
+                };
+                let after_index = match after_id.as_deref() {
+                    None => column.len() as isize,
+                    Some(anchor) => match index_of(&column, anchor) {
+                        Some(index) => index as isize,
+                        None => return Err(anchor_error(conn, tenant, anchor).await?),
+                    },
+                };
+
+                // The two anchors must be adjacent: the moved card lands in the
+                // only slot between them.
+                if after_index != before_index + 1 {
+                    return Err(AppError::PositionConflict);
+                }
+
+                // A replay that finds the card already in the requested slot
+                // changes nothing, so it also ignores stale optimistic guards.
+                if current.status == status {
+                    let current_index = insertion_index(&column, current.position, &id);
+                    let card_above = current_index
+                        .checked_sub(1)
+                        .map(|index| column[index].id.as_str());
+                    let card_below = column.get(current_index).map(|card| card.id.as_str());
+                    if card_above == before_id.as_deref() && card_below == after_id.as_deref() {
+                        return Ok(MoveResult {
+                            issue: current,
+                            sibling_updates: Vec::new(),
+                        });
+                    }
+                }
+
+                if let Some(expected) = expected_revision
+                    && expected != current.revision
+                {
+                    return Err(AppError::RevisionConflict);
+                }
+                if let Some(expected) = expected_status.as_deref()
+                    && expected != current.status
+                {
+                    return Err(AppError::RevisionConflict);
+                }
+
+                let previous_position =
+                    (before_index >= 0).then(|| column[before_index as usize].position);
+                let next_position = (after_index < column.len() as isize)
+                    .then(|| column[after_index as usize].position);
+
+                let now = now_rfc3339()?;
+                let mut sibling_updates = Vec::new();
+
+                let new_position = match position_between(previous_position, next_position) {
+                    Some(position) => {
+                        if current.status == status && position == current.position {
+                            return Ok(MoveResult {
+                                issue: current,
+                                sibling_updates: Vec::new(),
+                            });
+                        }
+                        position
+                    }
+                    None => {
+                        // The neighbours are too close: renumber the whole column.
+                        let slot = (before_index + 1) as usize;
+                        let plan = rebalanced_column(&column, &id, slot);
+                        let moved_position = plan
+                            .iter()
+                            .find(|entry| entry.id == id)
+                            .map(|entry| entry.position)
+                            .ok_or_else(|| {
+                                AppError::Unexpected(anyhow::anyhow!(
+                                    "moved issue missing from its rebalanced column"
+                                ))
+                            })?;
+
+                        for entry in plan {
+                            if entry.id == id {
+                                continue;
+                            }
+                            if entry.previous != Some(entry.position) {
+                                repo::update_position(
+                                    conn,
+                                    tenant,
+                                    &status,
+                                    &entry.id,
+                                    entry.position,
+                                )
+                                .await?;
+                                sibling_updates.push(SiblingUpdate {
+                                    id: entry.id,
+                                    position: entry.position,
+                                });
+                            }
+                        }
+
+                        // The moved card can already sit on its rebalanced value;
+                        // then only its siblings moved and its revision stays put.
+                        if current.status == status && moved_position == current.position {
+                            return Ok(MoveResult {
+                                issue: current,
+                                sibling_updates,
+                            });
+                        }
+
+                        moved_position
+                    }
+                };
+
+                let updated = repo::apply_move(
+                    conn,
+                    tenant,
+                    &id,
+                    current.revision,
+                    &status,
+                    new_position,
+                    &now,
+                )
+                .await?
+                .ok_or(AppError::RevisionConflict)?;
+
+                Ok(MoveResult {
+                    issue: repo::row_to_issue(updated),
+                    sibling_updates,
+                })
+            })
+        })
+        .await
+}
+
+/// Finds an anchor inside the target column listing.
+fn index_of(column: &[ColumnCard], id: &str) -> Option<usize> {
+    column.iter().position(|card| card.id == id)
+}
+
+/// Returns where the moved card currently sits in the listing order.
+///
+/// The listing excludes the moved card, so this is the index it would have if
+/// it were included: positions order first, then identifiers, matching the
+/// board and list queries.
+fn insertion_index(column: &[ColumnCard], position: f64, id: &str) -> usize {
+    column
+        .iter()
+        .position(|card| (card.position, card.id.as_str()) < (position, id))
+        .unwrap_or(column.len())
+}
+
+/// Explains why an anchor that is absent from the target column is unusable.
+///
+/// An anchor missing from the tenant is a `404`; one that exists in the tenant
+/// but was archived or moved to another column is a stale request (`409`).
+/// Both stay indistinguishable from "does not exist" for cross-tenant callers.
+async fn anchor_error(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    anchor: &str,
+) -> Result<AppError, AppError> {
+    match repo::get_any(conn, tenant, anchor).await? {
+        Some(_) => Ok(AppError::PositionConflict),
+        None => Ok(AppError::NotFound { resource: "issue" }),
+    }
+}
+
+/// One card of a rebalanced column together with its old and new position.
+struct RebalancedCard {
+    id: String,
+    previous: Option<f64>,
+    position: f64,
+}
+
+/// Renumbers one column with the moved card inserted at `slot`.
+fn rebalanced_column(column: &[ColumnCard], moved_id: &str, slot: usize) -> Vec<RebalancedCard> {
+    let mut order: Vec<(String, Option<f64>)> = column
+        .iter()
+        .map(|card| (card.id.clone(), Some(card.position)))
+        .collect();
+    order.insert(slot.min(column.len()), (moved_id.to_owned(), None));
+
+    order
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, previous))| RebalancedCard {
+            id,
+            previous,
+            position: rebalanced_position(index),
+        })
+        .collect()
 }

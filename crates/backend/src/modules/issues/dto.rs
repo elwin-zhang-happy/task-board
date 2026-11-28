@@ -49,6 +49,48 @@ pub struct CreateIssue {
     pub due_date: Option<String>,
 }
 
+/// Body accepted by `POST /api/issues/{id}/move`.
+///
+/// The client reports the drop neighbours rather than a position: `before_id`
+/// is the card immediately above the moved card and `after_id` the card
+/// immediately below, matching the board order. Both `null` means the target
+/// column is empty.
+#[derive(Debug, Deserialize)]
+pub struct MoveIssue {
+    /// Target workflow status; required.
+    pub status: Option<String>,
+    /// Identifier of the card that will precede the moved card; `null` at the top.
+    #[serde(default)]
+    pub before_id: Option<String>,
+    /// Identifier of the card that will follow the moved card; `null` at the bottom.
+    #[serde(default)]
+    pub after_id: Option<String>,
+    /// Optimistic concurrency guard against a stale read of the issue.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    /// Optimistic concurrency guard against a stale read of the column.
+    #[serde(default)]
+    pub expected_status: Option<String>,
+}
+
+/// One sibling whose stored position changed during a column rebalance.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SiblingUpdate {
+    /// Issue identifier.
+    pub id: String,
+    /// New board position.
+    pub position: f64,
+}
+
+/// Response body for `POST /api/issues/{id}/move`.
+#[derive(Debug, Serialize)]
+pub struct MoveResult {
+    /// The moved issue in its new state.
+    pub issue: Issue,
+    /// Cards renumbered by a rebalance, in board order; empty when none.
+    pub sibling_updates: Vec<SiblingUpdate>,
+}
+
 /// Body accepted by `PATCH /api/issues/{id}`.
 ///
 /// Absent fields are left unchanged. An explicit `null` clears nullable fields

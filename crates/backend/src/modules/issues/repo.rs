@@ -62,6 +62,24 @@ impl<'r> sqlx::from_row::FromRow<'r, SqliteRow> for IssueRow {
     }
 }
 
+/// One card of a board column as ordered by position.
+#[derive(Debug)]
+pub struct ColumnCard {
+    /// Issue identifier.
+    pub id: String,
+    /// Board position inside the column.
+    pub position: f64,
+}
+
+impl<'r> sqlx::from_row::FromRow<'r, SqliteRow> for ColumnCard {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            position: row.try_get("position")?,
+        })
+    }
+}
+
 /// Values required to insert a new issue.
 pub struct NewIssue<'a> {
     /// Pre-generated issue UUID.
@@ -138,6 +156,18 @@ SET archived_at = ?, updated_at = ?, revision = revision + 1 \
 WHERE tenant_id = ? AND id = ? AND archived_at IS NULL \
 RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
           archived_at, created_at, updated_at";
+
+const MOVE_RETURNING: &str = "\
+UPDATE issue \
+SET status = ?, position = ?, revision = revision + 1, updated_at = ? \
+WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
+RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, revision, \
+          archived_at, created_at, updated_at";
+
+const COLUMN_SELECT: &str = "\
+SELECT id, position FROM issue \
+WHERE tenant_id = ? AND status = ? AND archived_at IS NULL AND id <> ? \
+ORDER BY position ASC, id ASC";
 
 const ITEM_SELECT: &str = "\
 SELECT issue.id, issue.tenant_id, issue.number, issue.title, issue.description, issue.status, \
@@ -333,6 +363,73 @@ pub async fn archive(
         .bind(id)
         .fetch_optional(&mut *conn)
         .await
+}
+
+/// Lists the active cards of one board column, excluding the moved card.
+///
+/// The returned order matches the list endpoint: position, then identifier.
+pub async fn list_column(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    status: &str,
+    exclude_id: &str,
+) -> Result<Vec<ColumnCard>, sqlx::Error> {
+    query_as::<_, ColumnCard>(COLUMN_SELECT)
+        .bind(tenant.to_string())
+        .bind(status)
+        .bind(exclude_id)
+        .fetch_all(&mut *conn)
+        .await
+}
+
+/// Applies a status and position change with a revision compare-and-set.
+///
+/// `None` means the row was missing, archived, or its revision no longer
+/// matched the value read earlier in the same transaction.
+pub async fn apply_move(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    id: &str,
+    old_revision: i64,
+    status: &str,
+    position: f64,
+    now: &str,
+) -> Result<Option<IssueRow>, sqlx::Error> {
+    query_as::<_, IssueRow>(MOVE_RETURNING)
+        .bind(status)
+        .bind(position)
+        .bind(now)
+        .bind(tenant.to_string())
+        .bind(id)
+        .bind(old_revision)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// Rewrites one sibling's position during a column rebalance.
+///
+/// Only the position changes: revision and `updated_at` describe user edits, so
+/// a rebalance must not invalidate a cached `expected_revision` on a card whose
+/// fields did not change.
+pub async fn update_position(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    status: &str,
+    id: &str,
+    position: f64,
+) -> Result<(), sqlx::Error> {
+    query(
+        "UPDATE issue SET position = ? \
+         WHERE tenant_id = ? AND status = ? AND id = ? AND archived_at IS NULL",
+    )
+    .bind(position)
+    .bind(tenant.to_string())
+    .bind(status)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+
+    Ok(())
 }
 
 fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, tenant: TenantId, filters: &IssueFilters) {
