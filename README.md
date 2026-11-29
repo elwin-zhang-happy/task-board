@@ -8,6 +8,7 @@
 - 技术设计文档：[docs/task-board-design.md](docs/task-board-design.md)
 - 实施路线图：[docs/task-board-plan.md](docs/task-board-plan.md)
 - 逐项实现文档：[docs/implementation/](docs/implementation/README.md)
+- HTTP 接口文档：[docs/http-api.md](docs/http-api.md)
 
 ## 目标架构（规划中）
 
