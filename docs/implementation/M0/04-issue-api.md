@@ -34,7 +34,7 @@
 2. `repo.rs`：
    - `list(tenant, filters)`：`WHERE tenant_id = ?` + `archived_at IS NULL`。
    - `get(tenant, id)`：跨租户返回 `None`。
-   - `insert(tenant, ...)`：事务内分配编号。
+   - `insert(tenant, ...)`：事务内分配编号；新任务插入目标列顶部（空列 `1024`，否则 `MIN(position) - 1024`）。
    - `update(tenant, id, patch)`、`archive(tenant, id)`：成功时递增 `revision`。
 3. `service.rs`：
    - 标题 trim 后 1–200；描述 ≤ 20,000；`due_date` 校验真实日期；请求体上限 1 MiB。

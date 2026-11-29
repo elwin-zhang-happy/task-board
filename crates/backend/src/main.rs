@@ -5,7 +5,6 @@ use task_board_backend::{
     platform::{auth::ApiToken, config::AppConfig},
     serve, serve_with_token,
 };
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(name = "task-board-server", about = "Standalone Task Board backend")]
@@ -29,13 +28,6 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("task_board_backend=info,server=info")),
-        )
-        .init();
-
     let args = Args::parse();
     let api_token = match args.token.as_deref().map(str::trim) {
         Some(token) if !token.is_empty() => Some(ApiToken::from_secret(token)),
@@ -45,6 +37,13 @@ async fn main() -> anyhow::Result<()> {
         args.db,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port),
     );
+
+    if let Err(error) = task_board_backend::platform::logging::init_logging(
+        &config.data_dir(),
+        "task_board_backend=info,server=info",
+    ) {
+        eprintln!("failed to initialize file logging: {error}");
+    }
 
     match api_token {
         Some(api_token) => serve_with_token(config, api_token).await,

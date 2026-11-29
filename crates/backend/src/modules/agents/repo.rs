@@ -81,6 +81,7 @@ pub fn row_to_agent(row: AgentRow) -> Agent {
         concurrency: row.concurrency,
         max_budget_usd: row.max_budget_usd,
         cli_path: row.cli_path,
+        cli_available: false,
         enabled: row.enabled,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -230,6 +231,30 @@ pub async fn delete(
         .await?;
 
     Ok(())
+}
+
+/// One enabled agent that should be probed at startup.
+#[derive(Debug)]
+pub struct ProbeTarget {
+    /// Agent identifier.
+    pub id: String,
+    /// Owning tenant; parsed back into a [`TenantId`] by the caller.
+    pub tenant_id: String,
+}
+
+/// Lists every enabled agent across tenants for the startup probe.
+pub async fn list_enabled(pool: &DatabasePool) -> Result<Vec<ProbeTarget>, sqlx::Error> {
+    let rows = query("SELECT id, tenant_id FROM agent WHERE enabled = 1 ORDER BY tenant_id, name")
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ProbeTarget {
+                id: row.try_get("id")?,
+                tenant_id: row.try_get("tenant_id")?,
+            })
+        })
+        .collect()
 }
 
 /// Returns whether the tenant has a queued or running run for this agent.

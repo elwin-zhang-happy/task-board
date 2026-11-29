@@ -208,6 +208,19 @@ mod tests {
         }
     }
 
+    struct StderrFailingExecutor;
+
+    impl RunExecutor for StderrFailingExecutor {
+        fn execute(&self, _context: RunContext) -> RunFuture {
+            Box::pin(async {
+                let mut outcome = RunOutcome::failed("exit_nonzero", "the agent failed");
+                outcome.stderr_tail =
+                    vec!["error line one".to_owned(), "error line two".to_owned()];
+                outcome
+            })
+        }
+    }
+
     /// Reports a branch, commit, and changed files for the finalize comment.
     struct SucceedingArtifactsExecutor;
 
@@ -219,6 +232,7 @@ mod tests {
                     exit_code: Some(0),
                     error_code: None,
                     error_message: None,
+                    stderr_tail: Vec::new(),
                     cost_usd: Some(0.01),
                     session_id: Some("sess-comment".to_owned()),
                     worktree_path: Some("/tmp/run-worktree".to_owned()),
@@ -253,6 +267,7 @@ mod tests {
                     exit_code: None,
                     error_code: Some("cancelled".to_owned()),
                     error_message: None,
+                    stderr_tail: Vec::new(),
                     cost_usd: None,
                     session_id: None,
                     worktree_path: Some("/tmp/run-worktree".to_owned()),
@@ -534,6 +549,30 @@ mod tests {
 
         assert_eq!(run_b["status"], "queued");
         assert_eq!(run_c["status"], "queued");
+        assert_eq!(run_b["queue_position"], json!(1));
+        assert_eq!(run_c["queue_position"], json!(2));
+
+        let (_, queued_list) = list_runs(&app, LOCAL_TENANT_ID, "status=queued").await;
+        let positions = queued_list["items"]
+            .as_array()
+            .expect("queued runs should be an array")
+            .iter()
+            .map(|run| {
+                (
+                    run["id"].as_str().expect("id").to_owned(),
+                    run["queue_position"].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            positions.contains(&(run_b_id.clone(), json!(1))),
+            "{positions:?}"
+        );
+        assert!(
+            positions.contains(&(run_c_id.clone(), json!(2))),
+            "{positions:?}"
+        );
+
         assert_eq!(
             issue_status(&app, LOCAL_TENANT_ID, &issue_b).await,
             "backlog",
@@ -919,6 +958,32 @@ mod tests {
         assert!(summary.contains("运行失败（exit_nonzero）"), "{summary}");
         assert!(summary.contains("the agent failed"), "{summary}");
         assert_ne!(issue_status(&app, LOCAL_TENANT_ID, &issue).await, "done");
+    }
+
+    #[tokio::test]
+    async fn failed_comment_includes_the_stderr_tail() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) =
+            test_support::state_with_executor(Arc::new(StderrFailingExecutor)).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Break it", Some("todo")).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id(&run), &["failed"]).await;
+
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue).await;
+        let summary = comments["items"]
+            .as_array()
+            .expect("comments should be an array")
+            .iter()
+            .filter(|comment| comment["author_type"] == "agent")
+            .filter_map(|comment| comment["body"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(summary.contains("stderr 尾部（2 行）"), "{summary}");
+        assert!(summary.contains("error line one"), "{summary}");
+        assert!(summary.contains("error line two"), "{summary}");
     }
 
     #[tokio::test]

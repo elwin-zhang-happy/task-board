@@ -94,7 +94,7 @@ data: {"issue":{...}}
 - 回放 `GET /api/runs/{id}/events?after_seq=`：先校验 run 属于租户（跨租户 404），负游标返回 422，按 `seq` 升序返回记录。
 - 回放最多返回 `after_seq` 之后的最新 2000 条事件（`REPLAY_LIMIT`），与前端保留上限一致；单 run 最多 50,000 条事件，全量返回会生成过大的响应体。
 - 广播点：触发（queued）、promote（running + issue in_progress）、取消请求、finalize（终态）都会发布 `run.updated`；issue 状态变化发布 `issue.updated`。触发/取消事件在唤醒 worker/执行器之前发布，避免 queued 快照晚于 running 到达。
-- 结束事务：成功 → `in_review`，失败 → `blocked`，取消 → 恢复 `previous_status`；仍使用 `issue.status='in_progress' AND archived_at IS NULL` 的 CAS，未命中时追加系统评论。成功后写入 `author_type='agent'` 评论，包含分支、commit 或 patch、变更文件与费用；失败评论包含 error_code、错误信息和 stderr 尾部；取消写“运行已取消”。评论 `metadata` 记录 run id、状态、分支、worktree、commit/patch 与变更文件。任何路径都不会进入 `done`。
+- 结束事务：成功 → `in_review`，失败 → `blocked`，取消 → 恢复 `previous_status`；仍使用 `issue.status='in_progress' AND archived_at IS NULL` 的 CAS，未命中时追加系统评论。成功后写入 `author_type='agent'` 评论，包含分支、commit 或 patch、变更文件与费用；失败评论包含 error_code、错误信息和 stderr 尾部（环形缓冲最多 200 行，随 `RunOutcome.stderr_tail` 传入评论）；取消写“运行已取消”。评论 `metadata` 记录 run id、状态、分支、worktree、commit/patch 与变更文件。任何路径都不会进入 `done`。
 - 原始 `stdout.ndjson` / `stderr.log` / `run.json` 随启动 GC 按保留期限清理；有未提交改动的 worktree 仍跳过。
 - 前端 SSE 客户端（fetch 流、退避重连、2000 条截断、时间线）属于 V1.1-05；本阶段未改前端。
 

@@ -661,8 +661,9 @@ CREATE TABLE run_event (
 -- 字段：id, tenant_id, issue_id, parent_id, author_type, author_name, body, metadata, created_at, updated_at
 -- 外键：(tenant_id, issue_id) -> issue(tenant_id, id)
 
-ALTER TABLE issue ADD COLUMN assignee_kind TEXT;
-ALTER TABLE issue ADD COLUMN assignee_id   TEXT;
+-- 实现取舍：不在 issue 上重复保存 assignee_kind/assignee_id。
+-- 每次运行的执行者由 run.agent_id 唯一记录，避免同一任务多次运行时覆盖历史；
+-- 需要“当前指派”时可由最新 run 派生。
 ```
 
 - `previous_status` 在 run 真正开始时写入，排队阶段可为空；多次运行互不覆盖。
@@ -866,7 +867,7 @@ git -C "$REPO" worktree add \
 ### 8.17 与 MVP 的兼容边界
 
 - 看板接口不变；新增 `/api/agents`、`/api/runs`、`/api/events/stream`。
-- `issue` 仅加两列；V1.1 表全部带 `tenant_id`。
+- `issue` 不新增列；执行者由 `run.agent_id` 记录，V1.1 表全部带 `tenant_id`。
 - `agent/` 不被 `modules/` 反向依赖；关闭 V1.1 仍可编译运行。
 
 ## 9. 数据模型（MVP）

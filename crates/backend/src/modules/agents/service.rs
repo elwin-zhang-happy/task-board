@@ -208,7 +208,10 @@ struct AgentChanges {
 /// Lists every agent of the tenant.
 pub async fn list(state: &AppState, tenant: TenantId) -> Result<AgentList, AppError> {
     let rows = repo::list(&state.pool, tenant).await?;
-    let items = rows.into_iter().map(repo::row_to_agent).collect::<Vec<_>>();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(mark_cli_available(repo::row_to_agent(row)).await);
+    }
     let total = i64::try_from(items.len())
         .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))?;
     Ok(AgentList { items, total })
@@ -299,19 +302,21 @@ pub async fn create(
         concurrency,
         max_budget_usd,
         cli_path,
+        cli_available: false,
         enabled: input.enabled.unwrap_or(true),
         created_at: now.clone(),
         updated_at: now,
     };
 
-    state
+    let agent = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 repo::insert(tx, tenant, &agent).await?;
                 Ok(agent)
             })
         })
-        .await
+        .await?;
+    Ok(mark_cli_available(agent).await)
 }
 
 /// Applies a partial update. Absent fields stay unchanged.
@@ -441,7 +446,7 @@ pub async fn update(
     errors.finish()?;
 
     let id = id.to_owned();
-    state
+    let agent = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -463,6 +468,7 @@ pub async fn update(
                     concurrency: changes.concurrency.unwrap_or(current.concurrency),
                     max_budget_usd: changes.max_budget_usd.unwrap_or(current.max_budget_usd),
                     cli_path: changes.cli_path.unwrap_or(current.cli_path),
+                    cli_available: false,
                     enabled: changes.enabled.unwrap_or(current.enabled),
                     created_at: current.created_at,
                     updated_at: now_rfc3339()?,
@@ -474,7 +480,8 @@ pub async fn update(
                 }
             })
         })
-        .await
+        .await?;
+    Ok(mark_cli_available(agent).await)
 }
 
 /// Deletes an agent; an agent with queued or running runs returns `409`.
@@ -510,6 +517,46 @@ pub async fn delete(state: &AppState, tenant: TenantId, id: &str) -> Result<Agen
             })
         })
         .await
+}
+
+/// Probes every enabled agent once after startup.
+///
+/// The probe resolves and persists each CLI path and records the version, so
+/// the settings page and the board have a current answer without waiting for
+/// the user to open settings. It runs in the background and never blocks
+/// serving requests.
+pub async fn probe_enabled(state: &AppState) -> Result<(), AppError> {
+    let targets = repo::list_enabled(&state.pool).await?;
+    for target in targets {
+        let Ok(tenant) = target.tenant_id.parse::<TenantId>() else {
+            tracing::warn!(
+                tenant_id = %target.tenant_id,
+                agent_id = %target.id,
+                "startup probe skipped an invalid tenant id"
+            );
+            continue;
+        };
+
+        match probe(state, tenant, &target.id).await {
+            Ok(result) => {
+                tracing::info!(
+                    tenant_id = %tenant,
+                    agent_id = %target.id,
+                    installed = result.installed,
+                    version = result.version.as_deref().unwrap_or(""),
+                    error = result.error.as_deref().unwrap_or(""),
+                    "startup CLI probe finished"
+                );
+            }
+            Err(error) => tracing::warn!(
+                tenant_id = %tenant,
+                agent_id = %target.id,
+                %error,
+                "startup CLI probe failed"
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Probes the configured CLI and stores the resolved absolute path.
@@ -565,10 +612,22 @@ pub async fn test(state: &AppState, tenant: TenantId, id: &str) -> Result<TestRe
 }
 
 async fn load(state: &AppState, tenant: TenantId, id: &str) -> Result<Agent, AppError> {
-    repo::get(&state.pool, tenant, id)
+    let agent = repo::get(&state.pool, tenant, id)
         .await?
         .map(repo::row_to_agent)
-        .ok_or(AppError::NotFound { resource: "agent" })
+        .ok_or(AppError::NotFound { resource: "agent" })?;
+    Ok(mark_cli_available(agent).await)
+}
+
+/// Fills `cli_available` from the resolved path without spawning the CLI.
+async fn mark_cli_available(mut agent: Agent) -> Agent {
+    agent.cli_available = match agent.cli_path.as_deref() {
+        Some(path) => cli::existing_binary(&cli::expand_path(path))
+            .await
+            .is_some(),
+        None => false,
+    };
+    agent
 }
 
 /// Stores the path the CLI was found at, so later runs skip `PATH` lookups.

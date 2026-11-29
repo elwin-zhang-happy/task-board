@@ -50,10 +50,18 @@ describe("RunButton", () => {
     const wrapper = mountButton([makeAgent("a1", "Disabled", false)]);
 
     await wrapper.get('[data-test="run-open"]').trigger("click");
-    expect(wrapper.text()).toContain("还没有启用的智能体");
+    expect(wrapper.text()).toContain("还没有可用的智能体");
     await wrapper.get('[data-test="run-settings"]').trigger("click");
 
     expect(wrapper.emitted("openSettings")).toHaveLength(1);
+  });
+
+  it("disables the trigger when the CLI is not available", async () => {
+    const wrapper = mountButton([{ ...makeAgent("a1", "Coder"), cli_available: false }]);
+
+    await wrapper.get('[data-test="run-open"]').trigger("click");
+    expect(wrapper.text()).toContain("还没有可用的智能体");
+    expect(wrapper.find('[data-test="run-confirm"]').exists()).toBe(false);
   });
 
   it("does not open while disabled", async () => {

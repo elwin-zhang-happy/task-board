@@ -155,6 +155,15 @@ impl AppState {
         // API starts serving; queued runs are picked up by the scheduler.
         state.runs.recover().await?;
 
+        // Resolve each enabled CLI in the background so the first run does not
+        // depend on the user opening settings. Failures are logged per agent.
+        let probe_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::modules::agents::service::probe_enabled(&probe_state).await {
+                tracing::warn!(%error, "startup CLI probe failed");
+            }
+        });
+
         // Collect worktrees that outlived the retention period without
         // delaying API startup. Dirty worktrees are never removed.
         tokio::spawn(async move {

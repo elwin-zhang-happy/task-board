@@ -321,6 +321,28 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn reports_cli_availability_from_the_saved_path() {
+        let fixture = Fixture::new();
+        let cli = fixture.script("claude", "echo version");
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let body = json!({
+            "name": "Coder",
+            "repo_path": fixture.repo.to_str().expect("repo path"),
+            "cli_path": cli.to_str().expect("cli path"),
+        });
+        let (status, created) = create_agent(&app, LOCAL_TENANT_ID, body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["cli_available"], json!(true));
+
+        fs::remove_file(&cli).expect("fake CLI should be removable");
+        let (_, list) = list_agents(&app, LOCAL_TENANT_ID).await;
+        assert_eq!(list["items"][0]["cli_available"], json!(false));
+    }
+
+    #[tokio::test]
     async fn create_applies_defaults_and_accepts_limits() {
         let fixture = Fixture::new();
         let (_temp_dir, state) = state().await;

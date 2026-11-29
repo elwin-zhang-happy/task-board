@@ -601,15 +601,19 @@ pub async fn next_number(
     .await
 }
 
-/// Computes the next board position at the bottom of a status column.
+/// Computes the board position that puts a new issue at the top of a column.
+///
+/// Columns keep the same 1024 step used by `move`: an empty column starts at
+/// 1024 and later arrivals use `MIN(position) - 1024`, so the newest card is
+/// always first without renumbering the column.
 pub async fn next_position(
     conn: &mut SqliteConnection,
     tenant: TenantId,
     status: &str,
 ) -> Result<f64, sqlx::Error> {
     query_scalar::<_, f64>(
-        "SELECT COALESCE(MAX(position), 0.0) + 1024.0 FROM issue \
-         WHERE tenant_id = ? AND status = ? AND archived_at IS NULL",
+        "SELECT CASE WHEN COUNT(*) = 0 THEN 1024.0 ELSE MIN(position) - 1024.0 END \
+         FROM issue WHERE tenant_id = ? AND status = ? AND archived_at IS NULL",
     )
     .bind(tenant.to_string())
     .bind(status)

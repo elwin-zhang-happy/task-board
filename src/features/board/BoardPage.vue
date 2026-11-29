@@ -101,6 +101,7 @@ const {
 const {
   agents: runAgents,
   activeRunByIssue,
+  badgeRunByIssue,
   issueRuns: openIssueRuns,
   currentRun,
   eventsFor: eventsForRun,
@@ -389,6 +390,7 @@ onBeforeUnmount(() => {
             :priorities="priorities"
             :agents="runAgents"
             :active-run-by-issue="activeRunByIssue"
+            :badge-run-by-issue="badgeRunByIssue"
             :creating="ui.creatingColumn === column.key"
             :editing-id="ui.editingIssueId"
             :archiving-id="ui.archivingIssueId"

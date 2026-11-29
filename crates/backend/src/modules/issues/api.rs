@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(first["number"], json!(1));
         assert_eq!(second["number"], json!(2));
         assert_eq!(first["position"], json!(1024.0));
-        assert_eq!(second["position"], json!(2048.0));
+        assert_eq!(second["position"], json!(0.0));
     }
 
     #[tokio::test]
@@ -341,7 +341,7 @@ mod tests {
 
         assert_eq!(backlog_one["position"], json!(1024.0));
         assert_eq!(todo_one["position"], json!(1024.0));
-        assert_eq!(backlog_two["position"], json!(2048.0));
+        assert_eq!(backlog_two["position"], json!(0.0));
     }
 
     #[tokio::test]
@@ -634,7 +634,7 @@ mod tests {
             .iter()
             .map(|item| item["title"].as_str().expect("title").to_owned())
             .collect::<Vec<_>>();
-        assert_eq!(titles, ["A", "C", "B"]);
+        assert_eq!(titles, ["C", "A", "B"]);
     }
 
     #[tokio::test]
@@ -782,7 +782,7 @@ mod tests {
         assert_eq!(payload["total"], json!(3));
         assert_eq!(
             titles_of(&payload),
-            ["Backlog high", "Todo high", "Todo medium"]
+            ["Backlog high", "Todo medium", "Todo high"]
         );
 
         // Surrounding whitespace and duplicate values are tolerated.
@@ -1484,17 +1484,19 @@ mod tests {
         .await;
         let after_id = created_id(&after);
 
-        // Top: `after_id` names the card below the slot. The moved card comes
-        // from another column and lands above `Anchor` at `1024 - 1024`.
+        // New issues are inserted at the top, so the column reads
+        // [After, Anchor] when `moved` arrives from backlog.
+        //
+        // Top: `after_id` names the current first card.
         let (status, payload) = move_issue(
             &app,
             LOCAL_TENANT_ID,
             &moved_id,
-            json!({ "status": "todo", "before_id": null, "after_id": anchor_id }),
+            json!({ "status": "todo", "before_id": null, "after_id": after_id }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(payload["issue"]["position"], json!(0.0));
+        assert_eq!(payload["issue"]["position"], json!(-1024.0));
         assert_eq!(payload["issue"]["revision"], json!(1));
 
         // Repeating the same move is a no-op: same position, same revision.
@@ -1502,45 +1504,45 @@ mod tests {
             &app,
             LOCAL_TENANT_ID,
             &moved_id,
-            json!({ "status": "todo", "before_id": null, "after_id": anchor_id }),
+            json!({ "status": "todo", "before_id": null, "after_id": after_id }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(payload["issue"]["position"], json!(0.0));
+        assert_eq!(payload["issue"]["position"], json!(-1024.0));
         assert_eq!(payload["issue"]["revision"], json!(1));
 
         let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
-        assert_eq!(titles_of(&list), ["Moved", "Anchor", "After"]);
+        assert_eq!(titles_of(&list), ["Moved", "After", "Anchor"]);
 
         // Middle: `before_id` names the card above the slot.
         let (status, payload) = move_issue(
             &app,
             LOCAL_TENANT_ID,
             &moved_id,
-            json!({ "status": "todo", "before_id": anchor_id, "after_id": after_id }),
+            json!({ "status": "todo", "before_id": after_id, "after_id": anchor_id }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(payload["issue"]["position"], json!(1536.0));
+        assert_eq!(payload["issue"]["position"], json!(512.0));
         assert_eq!(payload["issue"]["revision"], json!(2));
 
         let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
-        assert_eq!(titles_of(&list), ["Anchor", "Moved", "After"]);
+        assert_eq!(titles_of(&list), ["After", "Moved", "Anchor"]);
 
         // Bottom: `after_id` is null at the end of the column.
         let (status, payload) = move_issue(
             &app,
             LOCAL_TENANT_ID,
             &moved_id,
-            json!({ "status": "todo", "before_id": after_id, "after_id": null }),
+            json!({ "status": "todo", "before_id": anchor_id, "after_id": null }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(payload["issue"]["position"], json!(3072.0));
+        assert_eq!(payload["issue"]["position"], json!(2048.0));
         assert_eq!(payload["issue"]["revision"], json!(3));
 
         let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
-        assert_eq!(titles_of(&list), ["Anchor", "After", "Moved"]);
+        assert_eq!(titles_of(&list), ["After", "Anchor", "Moved"]);
     }
 
     #[tokio::test]
@@ -1572,7 +1574,7 @@ mod tests {
 
         assert_eq!(
             titles_of(&list_issues(&app, LOCAL_TENANT_ID, "status=todo").await.1),
-            ["First", "Second", "Third"]
+            ["Third", "Second", "First"]
         );
 
         // Moving a card to the top of its own column is a real move, not a
@@ -1581,11 +1583,11 @@ mod tests {
             &app,
             LOCAL_TENANT_ID,
             &second_id,
-            json!({ "status": "todo", "before_id": null, "after_id": first_id }),
+            json!({ "status": "todo", "before_id": null, "after_id": third_id }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "moving up should succeed");
-        assert_eq!(payload["issue"]["position"], json!(0.0));
+        assert_eq!(payload["issue"]["position"], json!(-2048.0));
         assert_eq!(payload["issue"]["revision"], json!(1));
 
         // Moving the same card back down past the card now above it must also
@@ -1594,21 +1596,21 @@ mod tests {
             &app,
             LOCAL_TENANT_ID,
             &second_id,
-            json!({ "status": "todo", "before_id": third_id, "after_id": null }),
+            json!({ "status": "todo", "before_id": first_id, "after_id": null }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "moving down should succeed");
         assert_eq!(payload["issue"]["revision"], json!(2));
 
         let (_, list) = list_issues(&app, LOCAL_TENANT_ID, "status=todo").await;
-        assert_eq!(titles_of(&list), ["First", "Third", "Second"]);
+        assert_eq!(titles_of(&list), ["Third", "First", "Second"]);
 
         // Repeating the last move is still a no-op: the card is where it was.
         let (status, payload) = move_issue(
             &app,
             LOCAL_TENANT_ID,
             &second_id,
-            json!({ "status": "todo", "before_id": third_id, "after_id": null }),
+            json!({ "status": "todo", "before_id": first_id, "after_id": null }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1620,13 +1622,6 @@ mod tests {
         let (_temp_dir, state) = state().await;
         let app = crate::router(state);
 
-        let (_, top) = create(
-            &app,
-            LOCAL_TENANT_ID,
-            json!({ "title": "Top", "status": "todo" }),
-        )
-        .await;
-        let top_id = created_id(&top);
         let (_, bottom) = create(
             &app,
             LOCAL_TENANT_ID,
@@ -1634,6 +1629,13 @@ mod tests {
         )
         .await;
         let bottom_id = created_id(&bottom);
+        let (_, top) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Top", "status": "todo" }),
+        )
+        .await;
+        let top_id = created_id(&top);
 
         let mut inserted = Vec::new();
         let mut rebalanced = false;
@@ -2077,6 +2079,8 @@ mod tests {
             .await;
             anchors.push(created_id(&created));
         }
+        // New issues land on top, so the creation order is bottom-to-top.
+        anchors.reverse();
 
         let mut movers = Vec::new();
         for index in 0..2 {
@@ -2135,13 +2139,6 @@ mod tests {
         // Eight cards race into the single slot between `Top` and `Bottom`.
         // Exactly one may win; the rest must report `409 position_conflict`
         // because their neighbours are no longer adjacent.
-        let (_, top) = create(
-            &app,
-            LOCAL_TENANT_ID,
-            json!({ "title": "Top", "status": "todo" }),
-        )
-        .await;
-        let top_id = created_id(&top);
         let (_, bottom) = create(
             &app,
             LOCAL_TENANT_ID,
@@ -2149,6 +2146,13 @@ mod tests {
         )
         .await;
         let bottom_id = created_id(&bottom);
+        let (_, top) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Top", "status": "todo" }),
+        )
+        .await;
+        let top_id = created_id(&top);
 
         let mut ids = Vec::new();
         for index in 0..8 {
@@ -2214,13 +2218,6 @@ mod tests {
         let (_temp_dir, state) = state().await;
         let app = crate::router(state.clone());
 
-        let (_, top) = create(
-            &app,
-            LOCAL_TENANT_ID,
-            json!({ "title": "Top", "status": "todo" }),
-        )
-        .await;
-        let top_id = created_id(&top);
         let (_, bottom) = create(
             &app,
             LOCAL_TENANT_ID,
@@ -2228,6 +2225,13 @@ mod tests {
         )
         .await;
         let bottom_id = created_id(&bottom);
+        let (_, top) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Top", "status": "todo" }),
+        )
+        .await;
+        let top_id = created_id(&top);
 
         // Force the gap below 1e-3, then insert there to trigger a rebalance.
         query("UPDATE issue SET position = 1024.0 WHERE id = ?")

@@ -80,6 +80,7 @@ CREATE INDEX ix_run_queue ON run(tenant_id, status, created_at);
 - [x] 运行期间用户改状态后，取消/finalize 不覆盖用户操作。
 - [x] 强杀应用后重启，run 为 `failed(interrupted)`。
 - [x] 跨租户无法触发/查看/取消。
+- [x] `queued` run 返回 `queue_position`，卡片显示“排队中 · 第 N 位”。
 
 ## 测试
 
@@ -102,6 +103,7 @@ CREATE INDEX ix_run_queue ON run(tenant_id, status, created_at);
 - 成功 → `in_review`，失败 → `blocked`，取消/超时 → `previous_status`；所有回写使用 `status='in_progress' AND archived_at IS NULL` 条件更新，未更新时只追加系统评论。
 - `run.agent_id` 外键使有运行历史的 agent 无法删除；`DELETE /api/agents/{id}` 在存在历史 run 时返回 `409 agent_has_runs`，提示改用禁用。
 - 触发前校验 agent 启停与 CLI 绝对路径可执行，未通过返回 `409 agent_cli_unavailable`，不产生 queued 记录。
+- `Run` 响应增加 `queue_position`：仅 `queued` 状态有值，按同一 agent 的 `(created_at, id)` FIFO 顺序计算 1-based 位置；列表、详情与触发响应都会填充。
 
 ## 验证记录
 

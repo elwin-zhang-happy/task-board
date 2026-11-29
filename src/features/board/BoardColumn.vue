@@ -14,8 +14,10 @@ const props = defineProps<{
   priorities: readonly string[];
   /** Enabled agents offered by a card's run dialog. */
   agents: readonly Agent[];
-  /** Active run per issue, used for the card badge. */
+  /** Active run per issue, used to disable the run trigger. */
   activeRunByIssue: ReadonlyMap<string, Run>;
+  /** Newest run per issue, including terminal states, used for the badge. */
+  badgeRunByIssue: ReadonlyMap<string, Run>;
   /** Whether this column's inline creator is open. */
   creating: boolean;
   /** Issue id currently being edited inline, or `null`. */
@@ -225,6 +227,7 @@ function errorsFor(issueId: string): Record<string, string> {
           :priorities="priorities"
           :agents="agents"
           :active-run="activeRunByIssue.get(issue.id)"
+          :badge-run="badgeRunByIssue.get(issue.id)"
           :editing="editingId === issue.id"
           :busy="archiving && archivingId === issue.id"
           :saving="saving && editingId === issue.id"

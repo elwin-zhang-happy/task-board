@@ -89,6 +89,8 @@ pub struct RunOutcome {
     pub error_code: Option<String>,
     /// Human-readable failure message.
     pub error_message: Option<String>,
+    /// Last 200 stderr lines, kept separately for the failure comment.
+    pub stderr_tail: Vec<String>,
     /// Cost reported by the runtime.
     pub cost_usd: Option<f64>,
     /// CLI session identifier.
@@ -109,6 +111,7 @@ impl RunOutcome {
             exit_code: Some(0),
             error_code: None,
             error_message: None,
+            stderr_tail: Vec::new(),
             cost_usd: None,
             session_id: None,
             worktree_path: None,
@@ -124,6 +127,7 @@ impl RunOutcome {
             exit_code: None,
             error_code: Some(code.into()),
             error_message: Some(message.into()),
+            stderr_tail: Vec::new(),
             cost_usd: None,
             session_id: None,
             worktree_path: None,
@@ -139,6 +143,7 @@ impl RunOutcome {
             exit_code: None,
             error_code: Some("cancelled".to_owned()),
             error_message: Some("run was cancelled".to_owned()),
+            stderr_tail: Vec::new(),
             cost_usd: None,
             session_id: None,
             worktree_path: None,
@@ -154,6 +159,7 @@ impl RunOutcome {
             exit_code: None,
             error_code: Some("timeout".to_owned()),
             error_message: Some("run exceeded the configured timeout".to_owned()),
+            stderr_tail: Vec::new(),
             cost_usd: None,
             session_id: None,
             worktree_path: None,

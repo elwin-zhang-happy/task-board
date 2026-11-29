@@ -25,7 +25,9 @@ const emit = defineEmits<{
 const open = ref(false);
 const selectedId = ref("");
 
-const enabledAgents = computed(() => props.agents.filter((agent) => agent.enabled));
+const enabledAgents = computed(() =>
+  props.agents.filter((agent) => agent.enabled && agent.cli_available !== false),
+);
 const selectedAgent = computed(() =>
   enabledAgents.value.find((agent) => agent.id === selectedId.value),
 );
@@ -130,7 +132,7 @@ function goToSettings(): void {
 
         <template v-else>
           <p class="empty">
-            还没有启用的智能体。先在设置中创建并启用一个，才能运行任务。
+            还没有可用的智能体。先在设置中创建并启用一个，并确保 CLI 探测通过。
           </p>
           <footer>
             <button type="button" class="primary" data-test="run-settings" @click="goToSettings">

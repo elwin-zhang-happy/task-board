@@ -17,7 +17,7 @@
 - `src-tauri/`：Tauri 2 外壳，用 `tauri-plugin-httpd` 托管后端 Router，只负责窗口与 `api_config`
 - 所有业务数据带 `tenant_id`；MVP 只有一个本地租户，结构上预留服务器与多租户拆分
 
-> 当前状态：M0–M5 已完成（M0-03 的 Windows/Linux 冒烟待补），V1.1-01「智能体配置与探测」与 V1.1-02「运行队列」已完成，后续 worktree、事件流与运行面板待做。`crates/backend` 提供 SQLite 租户基础设施、`/api/health`、`/api/meta`、Issue 的列表/创建/详情/更新/归档、位置算法、标签、子任务、评论/活动、FTS5 搜索与批量编辑；Tauri 外壳通过 `tauri-plugin-httpd` 托管 API，前端经 `api_config` 与 HTTP 访问。前端提供看板/表格两种视图、跨列拖拽、筛选与本地视图、搜索、批量操作，以及任务详情侧栏（字段自动保存、子任务、评论与活动）。V1.1 设置页支持租户内智能体配置、CLI 绝对路径解析与 `--version` 探测、用户主动触发的最小连接测试（会产生少量费用）；未安装 CLI 时明确提示并禁用运行入口。运行队列提供 `/api/issues/{id}/run`（202）、`/api/runs` 历史与 `/api/runs/{id}/cancel`，按 agent 并发上限 FIFO 调度，支持排队/运行中取消、超时、启动与退出恢复；本阶段以可注入的 `RunExecutor` 占位，worktree 与 CLI 进程由 V1.1-03 接入。
+> 当前状态：M0–M5 与 V1.1-01 ~ V1.1-05 已完成（M0-03 的 Windows/Linux 冒烟待补）。`crates/backend` 提供 SQLite 租户基础设施、Issue/标签/子任务/评论与活动/FTS5 搜索/批量编辑，以及智能体配置、CLI 启动探测、运行队列、worktree 隔离、事件流与状态回写。Tauri 外壳通过 `tauri-plugin-httpd` 托管 API，前端经 `api_config` 与 HTTP 访问。前端提供看板/表格两种视图、跨列拖拽、筛选与本地视图、搜索、批量操作、任务详情侧栏，以及运行徽标、排队位置、流式日志、取消/重跑和「通过」验收入口。后端结构化日志同时写入 stderr 与 `<data_dir>/logs`（按天滚动保留 7 天）。
 
 ## 开发
 

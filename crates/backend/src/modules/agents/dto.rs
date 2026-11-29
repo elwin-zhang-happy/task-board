@@ -122,6 +122,11 @@ pub struct Agent {
     pub max_budget_usd: Option<f64>,
     /// Resolved absolute CLI path, or `null` when none was found.
     pub cli_path: Option<String>,
+    /// Whether `cli_path` currently points at an executable binary.
+    ///
+    /// This is a lightweight filesystem check, not a version probe; it lets the
+    /// board disable runs for a missing CLI without spawning a process.
+    pub cli_available: bool,
     /// Whether runs may be started with this agent.
     pub enabled: bool,
     /// Creation timestamp (RFC 3339 UTC).

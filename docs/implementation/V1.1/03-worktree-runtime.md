@@ -69,7 +69,7 @@ git -C "$REPO" worktree add \
 - 环境变量：不使用 `env_clear()`；保留 `PATH`、`HOME`、`LANG`/`LC_*`、代理、证书与 `CLAUDE_*`/`ANTHROPIC_*`，移除其余变量；`PWD` 显式设为 worktree。
 - 取消：Unix 用 `process_group(0)` 建组，SIGTERM 后最多 4 秒再 SIGKILL；`ProcessGroup` 的 Drop 也会 SIGKILL，覆盖 executor future 被丢弃的情况。Windows 使用 `taskkill /T`（必要时 `/F`）。超时沿用 executor 已收集的 worktree/branch/exit_code/cost，只是把结果标为 `timeout`。
 - 持久化：成功运行由运行器 `git add -A && git commit`（固定 agent 身份）；commit 失败则导出 `changes.patch` 并校验非空。两者都失败时 run 以 `persist_failed` 失败且不清理 worktree。失败/取消的 worktree 保留原样，GC 会跳过有未提交改动的目录。
-- 清理：默认保留 7 天；`TASK_BOARD_WORKTREE_CLEANUP=keep|on_success|never` 选择策略。`on_success` 仅在改动已持久化后删除；启动时后台 GC，只删除干净且过期的 worktree，分支永不自动删除。
+- 清理：默认保留 7 天；`TASK_BOARD_WORKTREE_CLEANUP=keep|keep:<N>|keep_days:<N>|on_success|never` 选择策略（也接受裸天数）。`on_success` 仅在改动已持久化后删除；启动时后台 GC，只删除干净且过期的 worktree，分支永不自动删除。
 - 运行元数据 `run.json` 记录 repo、worktree、branch、base_head、commit/patch、变更文件、退出码、session 与 cost，供 V1.1-04 写评论/摘要使用。
 - 未在真实 CLI 上验证 stdin 大 prompt；默认测试全部使用 fake CLI。
 - 退出：`RunService::shutdown` 先把活动 run 记为 `failed(interrupted)`、回写 issue，再向所有活动 runner 发取消信号，并在 5 秒宽限内等待进程组退出；Tauri 退出最多等待 6 秒。仅记状态不杀进程会让 CLI 在应用退出后继续运行并产生费用。

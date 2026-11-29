@@ -21,6 +21,8 @@ pub struct RunRow {
     pub agent_id: String,
     /// Current status.
     pub status: String,
+    /// 1-based position among the agent's queued runs; `null` unless queued.
+    pub queue_position: Option<i64>,
     /// Issue snapshot used as the prompt.
     pub prompt: String,
     /// Issue status captured when the run was triggered.
@@ -61,6 +63,7 @@ impl<'r> sqlx::from_row::FromRow<'r, SqliteRow> for RunRow {
             issue_id: row.try_get("issue_id")?,
             agent_id: row.try_get("agent_id")?,
             status: row.try_get("status")?,
+            queue_position: row.try_get("queue_position").unwrap_or(None),
             prompt: row.try_get("prompt")?,
             previous_status: row.try_get("previous_status")?,
             issue_revision: row.try_get("issue_revision")?,
@@ -88,6 +91,7 @@ pub fn row_to_run(row: RunRow) -> Run {
         issue_id: row.issue_id,
         agent_id: row.agent_id,
         status: row.status,
+        queue_position: row.queue_position,
         prompt: row.prompt,
         previous_status: row.previous_status,
         issue_revision: row.issue_revision,
@@ -274,6 +278,70 @@ pub async fn list(
         query = query.bind(status);
     }
     query.fetch_all(pool).await
+}
+
+/// Returns every queued run of one tenant in FIFO order.
+///
+/// Queue positions are computed from this list, so the order must match the
+/// scheduler's `(created_at, id)` ordering exactly.
+pub async fn list_queued_for_tenant(
+    pool: &DatabasePool,
+    tenant: TenantId,
+) -> Result<Vec<RunRow>, sqlx::Error> {
+    query_as::<_, RunRow>(
+        "SELECT id, tenant_id, issue_id, agent_id, status, prompt, previous_status, \
+         issue_revision, session_id, worktree_path, branch, exit_code, error_code, \
+         error_message, cost_usd, cancel_requested_at, started_at, ended_at, created_at, \
+         updated_at FROM run \
+         WHERE tenant_id = ? AND status = 'queued' ORDER BY created_at ASC, id ASC",
+    )
+    .bind(tenant.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+/// Counts queued runs of the same agent that are ahead of one run.
+pub async fn queued_ahead(
+    pool: &DatabasePool,
+    tenant: TenantId,
+    agent_id: &str,
+    created_at: &str,
+    id: &str,
+) -> Result<i64, sqlx::Error> {
+    query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM run \
+         WHERE tenant_id = ? AND agent_id = ? AND status = 'queued' \
+           AND (created_at < ? OR (created_at = ? AND id < ?))",
+    )
+    .bind(tenant.to_string())
+    .bind(agent_id)
+    .bind(created_at)
+    .bind(created_at)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Counts queued runs ahead of one run on a transaction connection.
+pub async fn queued_ahead_in(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    agent_id: &str,
+    created_at: &str,
+    id: &str,
+) -> Result<i64, sqlx::Error> {
+    query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM run \
+         WHERE tenant_id = ? AND agent_id = ? AND status = 'queued' \
+           AND (created_at < ? OR (created_at = ? AND id < ?))",
+    )
+    .bind(tenant.to_string())
+    .bind(agent_id)
+    .bind(created_at)
+    .bind(created_at)
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// Returns every queued run across tenants, in FIFO order.

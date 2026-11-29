@@ -4,7 +4,7 @@ import { computed } from "vue";
 import type { Run } from "../../api/schemas";
 
 const props = defineProps<{
-  run: Pick<Run, "status" | "cancel_requested_at">;
+  run: Pick<Run, "status" | "cancel_requested_at" | "queue_position">;
 }>();
 
 const label = computed(() => {
@@ -13,7 +13,9 @@ const label = computed(() => {
   }
   switch (props.run.status) {
     case "queued":
-      return "排队中";
+      return props.run.queue_position
+        ? `排队中 · 第 ${props.run.queue_position} 位`
+        : "排队中";
     case "running":
       return "运行中";
     case "succeeded":

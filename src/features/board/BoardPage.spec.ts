@@ -115,6 +115,7 @@ function makeRun(overrides: Partial<Run> & Pick<Run, "id" | "issue_id">): Run {
     tenant_id: TENANT,
     agent_id: "agent-1",
     status: "running",
+    queue_position: null,
     prompt: "prompt",
     previous_status: "todo",
     issue_revision: 1,
@@ -362,12 +363,18 @@ class FakeBackend {
     const parent = input.parent_id
       ? this.items.find((item) => item.id === input.parent_id)
       : undefined;
+    const status = input.status ?? "backlog";
+    const columnPositions = this.items
+      .filter((item) => item.status === status)
+      .map((item) => item.position);
+    const position =
+      columnPositions.length === 0 ? 1024 : Math.min(...columnPositions) - 1024;
     const created = makeIssue({
       id: `created-${this.nextNumber}`,
-      status: input.status ?? "backlog",
+      status,
       title: input.title,
       number: this.nextNumber,
-      position: 1024 + this.items.length * 1024,
+      position,
       labels: this.labelRefs(input.label_ids ?? []),
       parent_id: parent?.id ?? null,
       parent: parent
@@ -1064,6 +1071,25 @@ describe("BoardPage", () => {
     expect(after.findAll("article.card")).toHaveLength(1);
     expect(after.text()).toContain("新任务");
     expect(after.find("form.creator").exists()).toBe(false);
+  });
+
+  it("inserts a newly created issue at the top of its column", async () => {
+    seed([makeIssue({ id: "old", status: "todo", number: 1, title: "旧任务", position: 1024 })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    const todo = wrapper.find('section[aria-label="待开始"]');
+    await todo.find("button.add").trigger("click");
+    await todo.find("input[aria-label='新任务标题']").setValue("新任务");
+    await todo.find("form.creator").trigger("submit");
+    await flushPromises();
+    await flushPromises();
+
+    const titles = wrapper
+      .find('section[aria-label="待开始"]')
+      .findAll("article.card .title")
+      .map((title) => title.text());
+    expect(titles).toEqual(["新任务", "旧任务"]);
   });
 
   it("keeps the creator open and shows a field error on 422", async () => {
@@ -2122,6 +2148,27 @@ describe("BoardPage shortcuts", () => {
     expect(wrapper.find("aside.issue-panel").exists()).toBe(false);
     expect(wrapper.find('section[aria-label="已完成"]').text()).toContain("键盘改过");
   });
+
+  it("approves an in-review issue with the 通过 button", async () => {
+    seed([makeIssue({ id: "a", status: "in_review", number: 1, title: "待验收" })]);
+
+    const wrapper = mountBoard();
+    await flushPromises();
+    await wrapper.find("article.card").trigger("click");
+    await flushPromises();
+    await flushPromises();
+    const panel = wrapper.find("aside.issue-panel");
+
+    await panel.get('[data-test="issue-approve"]').trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.moveIssue).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({ status: "done" }),
+    );
+    expect(backend.items.find((item) => item.id === "a")?.status).toBe("done");
+  });
 });
 
 describe("BoardPage search and keyboard navigation", () => {
@@ -3011,7 +3058,12 @@ describe("BoardPage comments and activity", () => {
   it("starts a run from a card after confirming the agent", async () => {
     seed([makeIssue({ id: "a", status: "todo", number: 1, title: "A" })]);
     let active: Run[] = [];
-    const queued = makeRun({ id: "run-1", issue_id: "a", status: "queued" });
+    const queued = makeRun({
+      id: "run-1",
+      issue_id: "a",
+      status: "queued",
+      queue_position: 2,
+    });
     apiMock.listAgents.mockResolvedValue({ items: [makeAgent()], total: 1 });
     apiMock.listRuns.mockImplementation(async () => ({
       items: active,
@@ -3032,6 +3084,6 @@ describe("BoardPage comments and activity", () => {
     await flushPromises();
 
     expect(apiMock.triggerRun).toHaveBeenCalledWith("a", "agent-1");
-    expect(wrapper.text()).toContain("排队中");
+    expect(wrapper.text()).toContain("排队中 · 第 2 位");
   });
 });

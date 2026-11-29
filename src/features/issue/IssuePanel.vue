@@ -267,6 +267,16 @@ onBeforeUnmount(() => {
       <footer class="panel-actions">
         <template v-if="!confirmingArchive">
           <button
+            v-if="issue.status === 'in_review'"
+            type="button"
+            class="primary"
+            data-test="issue-approve"
+            :disabled="busy || archiving || readOnly"
+            @click="changeStatus('done')"
+          >
+            通过
+          </button>
+          <button
             type="button"
             class="danger"
             :disabled="busy || archiving"

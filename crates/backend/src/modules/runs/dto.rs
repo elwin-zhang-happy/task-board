@@ -89,6 +89,8 @@ pub struct Run {
     pub agent_id: String,
     /// `queued`, `running`, `succeeded`, `failed`, or `cancelled`.
     pub status: String,
+    /// 1-based position among the agent's queued runs; `null` unless queued.
+    pub queue_position: Option<i64>,
     /// Immutable issue snapshot used as the run prompt.
     pub prompt: String,
     /// Issue status captured when the run was triggered; restored on cancel.

@@ -236,7 +236,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 }
 ```
 
-成功返回 `201` 和任务对象。新任务追加到目标列末尾。`label_ids` 中的未知标签、
+成功返回 `201` 和任务对象。新任务插入目标列顶部。`label_ids` 中的未知标签、
 `parent_id` 的未知/成环引用返回 `422`。
 
 ### 5.4 详情 `GET /api/issues/{id}`
@@ -456,6 +456,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
   "concurrency": 1,
   "max_budget_usd": null,
   "cli_path": "/usr/local/bin/claude",
+  "cli_available": true,
   "enabled": true,
   "created_at": "...",
   "updated_at": "..."
@@ -470,6 +471,10 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | DELETE | `/api/agents/{id}` | — | 有活动运行 → `409 agent_has_active_runs`；有历史 → `409 agent_has_runs` |
 | POST | `/api/agents/{id}/probe` | 无 | 解析并调用 CLI `--version`，写回 `cli_path` |
 | POST | `/api/agents/{id}/test` | 无 | 发起一次最小模型调用，**会产生费用** |
+
+`cli_available` 由服务端根据 `cli_path` 是否存在且可执行计算，不会启动进程；它为 `false`
+时看板会禁用运行入口。服务启动后会在后台对所有 `enabled` 智能体执行一次 `probe`，
+解析并保存 CLI 绝对路径，同时把版本写入日志。
 
 创建字段：
 
@@ -518,6 +523,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
   "issue_id": "...",
   "agent_id": "...",
   "status": "queued",
+  "queue_position": 1,
   "prompt": "触发时固化的任务快照",
   "previous_status": "todo",
   "issue_revision": 3,
@@ -543,6 +549,9 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | GET | `/api/runs/{id}` | — | 单个运行 |
 | POST | `/api/runs/{id}/cancel` | — | 终态运行原样返回；排队中立即取消，运行中请求取消 |
 | GET | `/api/runs/{id}/events` | `?after_seq=<n>` | `{items, total}`，返回 `after_seq` 之后最新的 2000 条，按序号升序 |
+
+`queue_position` 只在 `status = queued` 时有值，是同一智能体 FIFO 队列中的 1-based 位置；
+其他状态为 `null`。
 
 触发前置条件（`409`）：
 

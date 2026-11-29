@@ -75,6 +75,8 @@ CREATE INDEX ix_agent_tenant ON agent(tenant_id, enabled);
 - 前端：`src/api/agents.ts`、`src/features/settings/`，入口在工具栏「设置」。
 - CLI 解析顺序：显式 `cli_path`（canonicalize 后使用，找不到即失败）→ 空值时按 `PATH` → 常见安装位置；GUI 启动的窄 `PATH` 由保存的绝对路径兜底。
 - `test` 使用 `plan` 权限模式，避免测试连接修改仓库；模型输出按 `--output-format json` 的单对象或事件数组两种形状解析。
+- 服务启动后由 `AppState::initialize_with_token` 后台调用 `probe_enabled`，对每个 `enabled` agent 执行一次 `probe`，解析并保存 CLI 绝对路径、记录版本；不阻塞启动。
+- `Agent` 响应增加 `cli_available`，由服务端检查 `cli_path` 是否可执行；前端据此过滤运行入口，未探测到 CLI 时禁用运行。
 
 ## 验收
 

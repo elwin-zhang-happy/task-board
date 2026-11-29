@@ -15,6 +15,8 @@ const props = defineProps<{
   agents: readonly Agent[];
   /** This issue's queued or running run, if any. */
   activeRun?: Run;
+  /** Newest run of any status, shown as a badge. */
+  badgeRun?: Run;
   /** Whether this card is in inline edit mode. */
   editing: boolean;
   /** Disables actions while an archive request is in flight. */
@@ -36,6 +38,7 @@ const emit = defineEmits<{
 }>();
 
 const priority = computed(() => priorityDisplay(props.issue.priority));
+const displayedRun = computed(() => props.badgeRun ?? props.activeRun);
 const overdue = computed(() => isOverdue(props.issue.due_date));
 const isDraft = computed(() => props.issue.number <= 0);
 
@@ -119,7 +122,7 @@ function errorFor(field: string): string | undefined {
       <div class="head-left">
         <span v-if="!isDraft" class="number">#{{ issue.number }}</span>
         <span v-else class="number">创建中…</span>
-        <RunBadge v-if="activeRun" :run="activeRun" />
+        <RunBadge v-if="displayedRun" :run="displayedRun" />
       </div>
       <span v-if="!isDraft" class="card-actions">
         <!-- Since the whole card opens the panel, the actions must not bubble. -->

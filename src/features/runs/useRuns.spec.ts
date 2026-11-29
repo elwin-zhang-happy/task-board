@@ -46,6 +46,7 @@ function makeRun(overrides: Partial<Run> = {}): Run {
     issue_id: "issue-1",
     agent_id: "agent-1",
     status: "running",
+    queue_position: null,
     prompt: "prompt",
     previous_status: "todo",
     issue_revision: 1,
@@ -149,6 +150,30 @@ describe("run event history", () => {
     await api?.loadEvents("run-1");
 
     expect(apiMock.listRunEvents).toHaveBeenCalledWith("run-1", 0);
+  });
+
+  it("keeps a terminal run for the card badge", async () => {
+    let deliver: ((event: unknown) => void) | undefined;
+    apiMock.streamEvents.mockImplementation((onEvent: (event: unknown) => void) => {
+      deliver = onEvent;
+      return new Promise<void>(() => undefined);
+    });
+
+    mountHarness();
+    await flushPromises();
+
+    const running = makeRun({ updated_at: "2026-11-29T00:00:02Z" });
+    const succeeded = makeRun({
+      status: "succeeded",
+      updated_at: "2026-11-29T00:00:03Z",
+      ended_at: "2026-11-29T00:00:03Z",
+    });
+    deliver?.({ event: "run.updated", data: { run: running } });
+    deliver?.({ event: "run.updated", data: { run: succeeded } });
+    await flushPromises();
+
+    expect(api?.activeRuns.value).toHaveLength(0);
+    expect(api?.badgeRunByIssue.value.get("issue-1")?.status).toBe("succeeded");
   });
 
   it("does not resurrect a terminal run from a stale cancel response", async () => {

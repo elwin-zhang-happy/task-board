@@ -48,13 +48,27 @@ impl Default for CleanupPolicy {
 impl CleanupPolicy {
     /// Parses the value of `TASK_BOARD_WORKTREE_CLEANUP`.
     ///
-    /// Unknown values return `None` so the caller can log and keep the default.
+    /// Accepted forms are `keep` (default 7 days), `keep:<N>`, `keep_days:<N>`,
+    /// a bare number of days, `on_success`, and `never`. Unknown values return
+    /// `None` so the caller can log and keep the default.
     pub fn from_setting(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
             "" | "keep" | "keep_days" => Some(Self::default()),
             "on_success" | "on-success" => Some(Self::OnSuccess),
             "never" => Some(Self::Never),
-            _ => None,
+            other => {
+                let days = other
+                    .strip_prefix("keep:")
+                    .or_else(|| other.strip_prefix("keep_days:"))
+                    .or_else(|| other.strip_prefix("keep="))
+                    .or_else(|| other.strip_prefix("keep_days="))
+                    .unwrap_or(other);
+                days.parse::<u32>()
+                    .ok()
+                    .filter(|days| *days > 0)
+                    .map(Self::KeepDays)
+            }
         }
     }
 
@@ -1097,6 +1111,19 @@ mod tests {
             CleanupPolicy::from_setting("never"),
             Some(CleanupPolicy::Never)
         );
+        assert_eq!(
+            CleanupPolicy::from_setting("keep:14"),
+            Some(CleanupPolicy::KeepDays(14))
+        );
+        assert_eq!(
+            CleanupPolicy::from_setting("keep_days=3"),
+            Some(CleanupPolicy::KeepDays(3))
+        );
+        assert_eq!(
+            CleanupPolicy::from_setting("30"),
+            Some(CleanupPolicy::KeepDays(30))
+        );
+        assert_eq!(CleanupPolicy::from_setting("keep:0"), None);
         assert_eq!(CleanupPolicy::from_setting("sometimes"), None);
     }
 

@@ -17,26 +17,8 @@ use tauri::{AppHandle, Manager, RunEvent};
 
 use crate::state::{ApiConfig, StartupPhase, StartupState};
 
-/// Installs the process-wide tracing subscriber used by the desktop process.
-///
-/// Without this, `tracing` events emitted by the backend are silently dropped.
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,task_board=info"));
-    if let Err(error) = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .with_writer(std::io::stderr)
-        .try_init()
-    {
-        eprintln!("failed to initialize tracing: {error}");
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    init_tracing();
-
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main_window(app);
@@ -45,6 +27,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![api_config::api_config])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
+            if let Err(error) =
+                backend::platform::logging::init_logging(&app_data_dir, "warn,task_board=info")
+            {
+                eprintln!("failed to initialize file logging: {error}");
+            }
             let database_url = format!(
                 "sqlite://{}?mode=rwc",
                 app_data_dir.join("task-board.db").display()

@@ -1,10 +1,10 @@
 // Run state for the board: active badges, history, live SSE updates, actions.
 
-import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch, type Ref } from "vue";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 
 import { listAgents } from "../../api/agents";
-import { errorMessage } from "../../api/errors";
+import { errorMessage, isApiError } from "../../api/errors";
 import { streamEvents, type StreamEvent } from "../../api/events";
 import { keys } from "../../api/keys";
 import {
@@ -25,6 +25,25 @@ export function isActiveRun(run: Pick<Run, "status">): boolean {
 /** Exponential reconnect delay, capped at 30 seconds. */
 export function reconnectDelay(attempt: number): number {
   return Math.min(30_000, 500 * 2 ** Math.min(Math.max(attempt, 0), 6));
+}
+
+/** User-facing text for the trigger's documented conflict codes. */
+function triggerErrorMessage(value: unknown): string {
+  if (isApiError(value)) {
+    switch (value.code) {
+      case "run_already_active":
+        return "该任务正在运行，请等待当前运行结束";
+      case "agent_cli_unavailable":
+        return "智能体 CLI 不可用，请先在设置中探测并重试";
+      case "agent_disabled":
+        return "智能体已停用";
+      case "issue_archived":
+        return "已归档的任务不能运行";
+      default:
+        break;
+    }
+  }
+  return errorMessage(value);
 }
 
 /**
@@ -50,7 +69,10 @@ export function useRuns(
     enabled,
     retry: 1,
     retryDelay: 500,
-    staleTime: 60_000,
+    // The startup probe fills `cli_available` shortly after launch; polling
+    // lets the card's run button recover without reopening the settings page.
+    staleTime: 15_000,
+    refetchInterval: 15_000,
   });
 
   const activeRunsQuery = useQuery({
@@ -88,6 +110,41 @@ export function useRuns(
     return map;
   });
   const issueRuns = computed(() => issueRunsQuery.data.value?.items ?? []);
+
+  /**
+   * The newest run seen for each issue, including terminal states.
+   *
+   * `activeRuns` only contains queued/running rows, but FR-AG-03 asks the card
+   * to show `succeeded`/`failed`/`cancelled` as well. SSE `run.updated` events
+   * and the panel's history query feed this map.
+   */
+  const latestRunByIssue = reactive(new Map<string, Run>());
+
+  function rememberRun(run: Run): void {
+    const latest = latestRunByIssue.get(run.issue_id);
+    if (!latest || latest.updated_at <= run.updated_at) {
+      latestRunByIssue.set(run.issue_id, run);
+    }
+  }
+
+  watch(
+    issueRuns,
+    (runs) => {
+      for (const run of runs) {
+        rememberRun(run);
+      }
+    },
+    { immediate: true },
+  );
+
+  const badgeRunByIssue = computed(() => {
+    const map = new Map(latestRunByIssue);
+    for (const [issueId, run] of activeRunByIssue.value) {
+      map.set(issueId, run);
+    }
+    return map;
+  });
+
   const currentRun = computed<Run | undefined>(() => {
     const issueId = openIssueId.value;
     if (!issueId) {
@@ -263,6 +320,9 @@ export function useRuns(
 
   function setActiveRuns(runs: readonly Run[]): void {
     const items = runs.filter((run) => isActiveRun(run) && acceptRun(run));
+    for (const run of items) {
+      rememberRun(run);
+    }
     queryClient.setQueryData<RunList>(keys.activeRuns(tenantId.value), {
       items,
       total: items.length,
@@ -297,6 +357,7 @@ export function useRuns(
     if (!acceptRun(run)) {
       return;
     }
+    rememberRun(run);
     queryClient.setQueryData<RunList>(
       keys.activeRuns(tenantId.value),
       (previous) => {
@@ -315,6 +376,7 @@ export function useRuns(
     if (!acceptRun(run)) {
       return;
     }
+    rememberRun(run);
     const key = keys.issueRuns(tenantId.value, run.issue_id);
     const previous = queryClient.getQueryData<RunList>(key);
     if (!previous) {
@@ -338,7 +400,7 @@ export function useRuns(
       });
       return run;
     } catch (cause) {
-      error.value = `运行失败：${errorMessage(cause)}`;
+      error.value = `运行失败：${triggerErrorMessage(cause)}`;
       throw cause;
     }
   }
@@ -374,6 +436,7 @@ export function useRuns(
     agents,
     activeRuns,
     activeRunByIssue,
+    badgeRunByIssue,
     issueRuns,
     currentRun,
     issueRunsPending: computed(() => issueRunsQuery.isPending.value),

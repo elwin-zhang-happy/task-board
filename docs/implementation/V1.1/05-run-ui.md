@@ -56,6 +56,8 @@ features/runs/
 - [x] 取消有确认，5 秒内变为已取消（浏览器实测确认后约 1 秒内显示已取消；后端 finalize 为毫秒级）。
 - [x] 关闭再打开，正在运行的任务状态与日志恢复（刷新后徽标仍为运行中，面板通过 snapshot + `after_seq` 回放日志）。
 - [x] 失败运行能看到错误与 stderr 尾部（`RunPanel` 显示 error_code/error_message，时间线显示 stderr 行）。
+- [x] 卡片显示 `succeeded`/`failed`/`cancelled` 终态徽标。
+- [x] `in_review` 详情面板提供「通过」按钮，点击后进入 `done`。
 
 ## 测试
 
@@ -74,6 +76,9 @@ features/runs/
 - 后端回放返回 `after_seq` 之后最近的 2000 条；时间线底部提示“仅显示最近 2000 条”。
 - 未实现：向上滚动加载更早日志。后端只有 `after_seq`，没有 `before_seq`；超过 2000 条时无法在面板内继续向上翻页。
 - dev 浏览器已用 fake CLI 验证：触发、首条日志、运行中徽标、面板历史/时间线/费用/分支、刷新恢复运行态与日志、取消确认与终态。真实 Claude CLI 的交互尚未人工验证。
+- 队列位置：`RunBadge` 在 `queued` 时显示“排队中 · 第 N 位”，数据来自 `Run.queue_position`。
+- 卡片徽标：`useRuns` 维护每个 issue 的最新运行（含 `succeeded`/`failed`/`cancelled`），通过 SSE `run.updated` 与面板历史更新；卡片显示终态徽标，运行按钮仍只在没有活动运行时出现。
+- 验收：详情面板在 issue 处于 `in_review` 时显示「通过」按钮，点击后复用 move 逻辑进入 `done`；不会自动进入 `done`。
 
 ## 风险
 

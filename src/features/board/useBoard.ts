@@ -1434,10 +1434,10 @@ function buildPlaceholder(
   title: string,
 ): Issue {
   const current = client.getQueryData<IssueListCache>(keys.issues(tenant, filters));
-  const lastPosition = Math.max(
-    0,
-    ...(current?.items ?? []).filter((item) => item.status === status).map((item) => item.position),
-  );
+  const positions = (current?.items ?? [])
+    .filter((item) => item.status === status)
+    .map((item) => item.position);
+  const firstPosition = positions.length === 0 ? 1024 : Math.min(...positions) - 1024;
   const now = new Date().toISOString();
 
   return {
@@ -1449,7 +1449,7 @@ function buildPlaceholder(
     status,
     priority: "none",
     due_date: null,
-    position: lastPosition + 1024,
+    position: firstPosition,
     parent_id: null,
     parent: null,
     subtask_progress: { total: 0, completed: 0 },

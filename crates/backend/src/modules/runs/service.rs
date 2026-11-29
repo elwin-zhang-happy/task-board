@@ -238,7 +238,19 @@ impl RunService {
                     let row = repo::get_in(conn, tenant, &id).await?.ok_or_else(|| {
                         AppError::Unexpected(anyhow::anyhow!("created run is missing"))
                     })?;
-                    Ok(repo::row_to_run(row))
+                    let mut run = repo::row_to_run(row);
+                    run.queue_position = Some(
+                        repo::queued_ahead_in(
+                            conn,
+                            tenant,
+                            &run.agent_id,
+                            &run.created_at,
+                            &run.id,
+                        )
+                        .await?
+                            + 1,
+                    );
+                    Ok(run)
                 })
             })
             .await?;
@@ -261,19 +273,52 @@ impl RunService {
         let statuses = unique_statuses(query.status.unwrap_or_default())?;
 
         let rows = repo::list(&self.pool, tenant, issue_id, &statuses).await?;
-        let items = rows.into_iter().map(repo::row_to_run).collect::<Vec<_>>();
+        let mut items = rows.into_iter().map(repo::row_to_run).collect::<Vec<_>>();
+        self.fill_queue_positions(tenant, &mut items).await?;
         let total = i64::try_from(items.len())
             .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))?;
 
         Ok(RunList { items, total })
     }
 
+    /// Adds the per-agent queue position to every queued run in `items`.
+    async fn fill_queue_positions(
+        &self,
+        tenant: TenantId,
+        items: &mut [Run],
+    ) -> Result<(), AppError> {
+        if !items.iter().any(|run| run.status == "queued") {
+            return Ok(());
+        }
+
+        let queued = repo::list_queued_for_tenant(&self.pool, tenant).await?;
+        let mut per_agent: HashMap<String, i64> = HashMap::new();
+        let mut positions: HashMap<String, i64> = HashMap::new();
+        for row in queued {
+            let next = per_agent.entry(row.agent_id.clone()).or_insert(0);
+            *next += 1;
+            positions.insert(row.id, *next);
+        }
+        for item in items {
+            item.queue_position = positions.get(&item.id).copied();
+        }
+        Ok(())
+    }
+
     /// Loads one run, scoped to the tenant.
     pub async fn get(&self, tenant: TenantId, id: &str) -> Result<Run, AppError> {
-        repo::get(&self.pool, tenant, id)
+        let mut run = repo::get(&self.pool, tenant, id)
             .await?
             .map(repo::row_to_run)
-            .ok_or(AppError::NotFound { resource: "run" })
+            .ok_or(AppError::NotFound { resource: "run" })?;
+        if run.status == "queued" {
+            run.queue_position = Some(
+                repo::queued_ahead(&self.pool, tenant, &run.agent_id, &run.created_at, &run.id)
+                    .await?
+                    + 1,
+            );
+        }
+        Ok(run)
     }
 
     /// Replays persisted events after `after_seq`, scoped to the tenant.
@@ -1298,6 +1343,13 @@ fn build_run_comment(run: &RunRow, outcome: &RunOutcome, transitioned: bool) -> 
                 .filter(|message| !message.is_empty())
             {
                 lines.push(message.to_owned());
+            }
+            if !outcome.stderr_tail.is_empty() {
+                lines.push(format!(
+                    "- stderr 尾部（{} 行）：",
+                    outcome.stderr_tail.len()
+                ));
+                lines.extend(outcome.stderr_tail.iter().cloned());
             }
             if let Some(branch) = run.branch.as_deref() {
                 lines.push(format!("- 分支：{branch}"));
