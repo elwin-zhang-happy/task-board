@@ -45,6 +45,24 @@ cargo run -p task-board-backend --bin server -- --port 17820
 - 支持任务更新、运行状态、运行日志、以及消费过慢时的 `resync` 提示。
 - 浏览器原生 `EventSource` 无法携带 Bearer 头，客户端应使用 `fetch` 读取事件流。
 
+### 1.1 后台常驻与菜单栏
+
+桌面应用默认常驻后台，关闭窗口不退出，适合长时间挂着 agent 运行：
+
+- 关闭主窗口（macOS 红色按钮或 `Cmd+W`）只隐藏窗口；进程、本地 API 与运行队列继续工作，正在运行和排队的 agent 任务不受影响。
+- 菜单栏图标常驻，左键打开菜单：
+  - 「打开看板」「运行中：N」「排队中：N」「登录时启动」「退出 Task Board」。
+  - 双击图标可直接打开看板；macOS 点击 Dock 图标同样会恢复窗口。
+  - 计数来自进程内运行队列，每 3 秒刷新；macOS 在图标旁显示 `● N`（有运行中任务）或 `◷ N`（仅排队），空闲时只显示图标。
+- 「登录时启动」只登记下次登录的启动项，不会立刻另起实例，也不影响当前进程：
+  - macOS：`~/Library/LaunchAgents/com.taskboard.app.plist`
+  - Windows：当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+  - Linux：`~/.config/autostart/task-board.desktop`
+  - 登录启动会带 `--background`：不显示窗口，macOS 下不占 Dock；从菜单栏打开看板后恢复普通应用形态。
+- 单实例：重复启动只会聚焦已有窗口；带 `--background` 的重复启动不会抢焦点。
+- 退出：菜单栏「退出 Task Board」或 `Cmd+Q`。退出前会把仍在运行的 run 标记为中断，与崩溃后下次启动的恢复逻辑一致。
+- 这是常驻桌面进程，不是系统守护进程：进程被强杀或崩溃后不会自动拉起。需要崩溃自愈或完全无界面时，请使用独立 `server` 配合 launchd/systemd 管理。
+
 ---
 
 ## 2. 看板与任务
