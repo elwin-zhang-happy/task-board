@@ -673,8 +673,18 @@ impl RunService {
                 // Wake the executor through the same channel used by an
                 // explicit cancel, then stop waiting after the grace period.
                 let _ = self.signal_cancel(&run.id).await;
-                let _ = tokio::time::timeout(CANCEL_GRACE, &mut execution).await;
-                RunOutcome::timed_out()
+                match tokio::time::timeout(CANCEL_GRACE, &mut execution).await {
+                    // Keep the runtime's worktree, branch, exit code, and cost
+                    // so an interrupted run can still be inspected.
+                    Ok(mut outcome) => {
+                        outcome.kind = RunOutcomeKind::TimedOut;
+                        outcome.error_code = Some("timeout".to_owned());
+                        outcome.error_message =
+                            Some("run exceeded the configured timeout".to_owned());
+                        outcome
+                    }
+                    Err(_) => RunOutcome::timed_out(),
+                }
             }
         }
     }

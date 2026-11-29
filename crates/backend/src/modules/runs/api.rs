@@ -78,7 +78,7 @@ mod tests {
     use super::*;
     use crate::{
         AppState,
-        modules::runs::executor::{RunContext, RunExecutor, RunFuture, RunOutcome},
+        modules::runs::executor::{RunContext, RunExecutor, RunFuture, RunOutcome, RunOutcomeKind},
         platform::{
             auth::ApiToken,
             config::AppConfig,
@@ -171,6 +171,34 @@ mod tests {
     impl RunExecutor for FailingExecutor {
         fn execute(&self, _context: RunContext) -> RunFuture {
             Box::pin(async { RunOutcome::failed("exit_nonzero", "the agent failed") })
+        }
+    }
+
+    /// Reports details a real runtime would have collected before timing out.
+    struct WorktreeOutcomeExecutor;
+
+    impl RunExecutor for WorktreeOutcomeExecutor {
+        fn execute(&self, mut context: RunContext) -> RunFuture {
+            Box::pin(async move {
+                loop {
+                    if *context.cancel.borrow() {
+                        break;
+                    }
+                    if context.cancel.changed().await.is_err() {
+                        break;
+                    }
+                }
+                RunOutcome {
+                    kind: RunOutcomeKind::Cancelled,
+                    exit_code: None,
+                    error_code: Some("cancelled".to_owned()),
+                    error_message: None,
+                    cost_usd: None,
+                    session_id: None,
+                    worktree_path: Some("/tmp/run-worktree".to_owned()),
+                    branch: Some("agent/TASK-1-test".to_owned()),
+                }
+            })
         }
     }
 
@@ -700,6 +728,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeout_keeps_the_runtime_worktree_and_branch() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) =
+            test_support::state_with_executor(Arc::new(WorktreeOutcomeExecutor)).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1).await;
+
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Slow", Some("todo")).await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+
+        let failed = wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["failed"]).await;
+        assert_eq!(failed["error_code"], "timeout");
+        assert_eq!(failed["worktree_path"], "/tmp/run-worktree");
+        assert_eq!(failed["branch"], "agent/TASK-1-test");
+    }
+
+    #[tokio::test]
     async fn successful_run_moves_the_issue_to_review() {
         let fixture = Fixture::new();
         let (_temp_dir, state) =
@@ -969,5 +1015,102 @@ mod tests {
         );
         assert_eq!(second["ended_at"], first_cancelled["ended_at"]);
         assert_eq!(first["status"], "running");
+    }
+
+    #[tokio::test]
+    async fn real_runtime_completes_a_run_through_the_queue() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::modules::runs::{ClaudeRuntime, CleanupPolicy, NullEventSink, WorktreeManager};
+
+        fn git(repo: &std::path::Path, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .expect("git should run");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).expect("repo directory should be created");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("README.md"), "hello\n").expect("seed file should be written");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let cli = temp.path().join("claude");
+        fs::write(
+            &cli,
+            "#!/bin/sh\n\
+             printf 'agent output\\n' > agent-output.txt\n\
+             printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0.02}'\n",
+        )
+        .expect("fake CLI should be written");
+        let mut permissions = fs::metadata(&cli).expect("fake CLI").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&cli, permissions).expect("fake CLI should be executable");
+
+        let runtime = Arc::new(ClaudeRuntime::new(
+            WorktreeManager::new(temp.path().join("data")),
+            CleanupPolicy::Never,
+            Arc::new(NullEventSink),
+        ));
+        let (_db_temp, state) = test_support::state_with_executor(runtime).await;
+        let app = crate::router(state);
+
+        let (code, agent) = send(
+            app.clone(),
+            request(
+                Method::POST,
+                "/api/agents",
+                LOCAL_TENANT_ID,
+                Some(json!({
+                    "name": "Runner",
+                    "repo_path": repo.to_str().expect("repo path"),
+                    "cli_path": cli.to_str().expect("cli path"),
+                    "concurrency": 1,
+                    "timeout_secs": 30,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "agent setup failed: {agent}");
+        let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Real runtime").await;
+        let (code, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent_id).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "trigger failed: {run}");
+        let id = run_id(&run);
+
+        let finished = wait_for_run(&app, LOCAL_TENANT_ID, &id, &["succeeded"]).await;
+        assert_eq!(finished["cost_usd"], json!(0.02));
+        let branch = finished["branch"].as_str().expect("branch").to_owned();
+        assert!(branch.starts_with("agent/TASK-"));
+        let worktree = PathBuf::from(finished["worktree_path"].as_str().expect("worktree path"));
+        assert!(worktree.join("agent-output.txt").is_file());
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "in_review"
+        );
+        git(
+            &repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        );
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .expect("git status should run");
+        assert!(status.stdout.is_empty(), "main repo must stay untouched");
     }
 }

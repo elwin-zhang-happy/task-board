@@ -7,7 +7,7 @@
 | 预计 | 3–4 天 |
 | 对应需求 | FR-AG-03、FR-AG-05 |
 | 对应设计 | [§8.6](../../task-board-design.md#86-执行流程)、[§8.9](../../task-board-design.md#89-worktree-隔离与清理) |
-| 状态 | [ ] 未开始 |
+| 状态 | [x] 已完成 |
 
 ## 目标
 
@@ -47,18 +47,31 @@ git -C "$REPO" worktree add \
 
 ## 验收
 
-- [ ] 运行前后主仓库 `git status` 无未预期变更（作为检测，不作为安全保证）。
-- [ ] worktree 路径在应用数据目录、按租户分开。
-- [ ] 非 git 项目触发运行被拒绝。
-- [ ] 取消后子进程与孙进程都退出。
-- [ ] 清理前改动已 commit 或 patch 已保存；分支保留。
-- [ ] `plan`/`dontAsk` 配置真实生效，不被硬编码覆盖。
+- [x] 运行前后主仓库 `git status` 无未预期变更（作为检测，不作为安全保证）。
+- [x] worktree 路径在应用数据目录、按租户分开。
+- [x] 非 git 项目触发运行被拒绝。
+- [x] 取消后子进程与孙进程都退出。
+- [x] 清理前改动已 commit 或 patch 已保存；分支保留。
+- [x] `plan`/`dontAsk` 配置真实生效，不被硬编码覆盖。
 
 ## 测试
 
 - fake CLI：成功、失败、挂起、超大输出、非 NDJSON。
 - 进程组 kill 测试（含孙进程）。
 - worktree 创建失败、磁盘不足、分支冲突。
+
+## 实现补充
+
+- 数据目录：`AppConfig::data_dir()` 从 SQLite 路径推导。桌面端数据库在 `app_data_dir`，worktree 落在 `<app_data>/tenants/<tenant>/worktrees/<run_id>`；独立服务器使用数据库所在目录。
+- 接线：`ClaudeRuntime` 实现 `RunExecutor`，由 `AppState::initialize_with_token` 装配并启动后台 GC。`AppState::with_token` 继续使用 `HoldExecutor`，测试不会误启动真实 CLI。
+- 事件 seam：`RunEventSink` + `NullEventSink`；V1.1-04 替换为 `run_event` 落库与 SSE。原始日志写入 `<data_dir>/tenants/<tenant>/runs/<run_id>/`（`stdout.ndjson`、`stderr.log`、`run.json`），目录 `0700`、文件 `0600`，写入前统一脱敏。
+- 运行参数：`-p`、`--output-format stream-json --verbose`、`--permission-mode`（来自 agent，拒绝 `bypassPermissions`）、可选 `--model`/`--max-turns`/`--max-budget-usd`、`--session-id`。Prompt 超过 32KB 改走 stdin；其余作为末尾位置参数，不经过 shell。
+- 环境变量：不使用 `env_clear()`；保留 `PATH`、`HOME`、`LANG`/`LC_*`、代理、证书与 `CLAUDE_*`/`ANTHROPIC_*`，移除其余变量；`PWD` 显式设为 worktree。
+- 取消：Unix 用 `process_group(0)` 建组，SIGTERM 后最多 4 秒再 SIGKILL；`ProcessGroup` 的 Drop 也会 SIGKILL，覆盖 executor future 被丢弃的情况。Windows 使用 `taskkill /T`（必要时 `/F`）。超时沿用 executor 已收集的 worktree/branch/exit_code/cost，只是把结果标为 `timeout`。
+- 持久化：成功运行由运行器 `git add -A && git commit`（固定 agent 身份）；commit 失败则导出 `changes.patch` 并校验非空。两者都失败时 run 以 `persist_failed` 失败且不清理 worktree。失败/取消的 worktree 保留原样，GC 会跳过有未提交改动的目录。
+- 清理：默认保留 7 天；`TASK_BOARD_WORKTREE_CLEANUP=keep|on_success|never` 选择策略。`on_success` 仅在改动已持久化后删除；启动时后台 GC，只删除干净且过期的 worktree，分支永不自动删除。
+- 运行元数据 `run.json` 记录 repo、worktree、branch、base_head、commit/patch、变更文件、退出码、session 与 cost，供 V1.1-04 写评论/摘要使用。
+- 未在真实 CLI 上验证 stdin 大 prompt；默认测试全部使用 fake CLI。
 
 ## 风险
 

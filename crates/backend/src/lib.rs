@@ -30,7 +30,7 @@ use tower_http::{catch_panic::CatchPanicLayer, cors::CorsLayer};
 
 use crate::{
     modules::runs::{
-        RunService,
+        ClaudeRuntime, CleanupPolicy, NullEventSink, RunService, WorktreeManager,
         executor::{HoldExecutor, RunExecutor},
     },
     platform::{
@@ -71,6 +71,10 @@ pub struct AppState {
 
 impl AppState {
     /// Creates application state with an explicit API token.
+    ///
+    /// Uses [`HoldExecutor`], so tests never spawn a real CLI. Production
+    /// entry points go through [`Self::initialize_with_token`], which wires
+    /// the worktree/CLI runtime.
     pub fn with_token(config: AppConfig, pool: DatabasePool, api_token: ApiToken) -> Self {
         Self::with_executor(config, pool, api_token, Arc::new(HoldExecutor))
     }
@@ -116,11 +120,33 @@ impl AppState {
     /// Returns an error when the database cannot be opened, backed up, or
     /// migrated.
     pub async fn initialize_with_token(config: AppConfig, token: ApiToken) -> anyhow::Result<Self> {
+        let data_dir = config.data_dir();
         let pool = initialize_database(config.database_url()).await?;
-        let state = Self::with_token(config, pool, token);
+
+        let worktrees = WorktreeManager::new(data_dir);
+        let runtime = Arc::new(ClaudeRuntime::new(
+            worktrees,
+            worktree_cleanup_policy(),
+            Arc::new(NullEventSink),
+        ));
+        let state = Self::with_executor(config, pool, token, runtime.clone());
         // Runs left `running` by a previous process are reconciled before the
         // API starts serving; queued runs are picked up by the scheduler.
         state.runs.recover().await?;
+
+        // Collect worktrees that outlived the retention period without
+        // delaying API startup. Dirty worktrees are never removed.
+        tokio::spawn(async move {
+            if let Some(report) = runtime.gc_worktrees().await {
+                tracing::info!(
+                    removed = report.removed,
+                    skipped_dirty = report.skipped_dirty,
+                    failed = report.failed,
+                    "startup worktree GC finished"
+                );
+            }
+        });
+
         Ok(state)
     }
 
@@ -169,6 +195,23 @@ impl fmt::Debug for AppState {
             .field("config", &self.config)
             .finish()
     }
+}
+
+/// Reads the worktree cleanup policy from the environment.
+///
+/// The desktop app uses the default (`keep`); the standalone server can opt
+/// into `on_success` or `never` without a schema change.
+fn worktree_cleanup_policy() -> CleanupPolicy {
+    let Ok(value) = std::env::var("TASK_BOARD_WORKTREE_CLEANUP") else {
+        return CleanupPolicy::default();
+    };
+    CleanupPolicy::from_setting(&value).unwrap_or_else(|| {
+        tracing::warn!(
+            value = %value,
+            "unknown TASK_BOARD_WORKTREE_CLEANUP value; using the default policy"
+        );
+        CleanupPolicy::default()
+    })
 }
 
 /// Builds the HTTP router shared by the desktop host and standalone server.
