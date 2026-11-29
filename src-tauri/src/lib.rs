@@ -93,7 +93,7 @@ fn shutdown_runs(app: &AppHandle) {
     };
     let manager = Arc::clone(&runs);
     let reconciled = tauri::async_runtime::block_on(async {
-        tokio::time::timeout(Duration::from_secs(3), manager.shutdown()).await
+        tokio::time::timeout(Duration::from_secs(6), manager.shutdown()).await
     });
 
     match reconciled {

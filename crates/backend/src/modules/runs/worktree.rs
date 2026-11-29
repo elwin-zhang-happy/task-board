@@ -111,6 +111,8 @@ pub struct GcReport {
     pub logs_removed: usize,
     /// Worktrees kept because they still had uncommitted changes.
     pub skipped_dirty: usize,
+    /// Run log directories kept because they hold the only saved patch.
+    pub skipped_patches: usize,
     /// Directories skipped because they are not readable git worktrees.
     pub skipped_invalid: usize,
     /// Worktrees or logs that could not be removed.
@@ -535,7 +537,10 @@ impl WorktreeManager {
             }
 
             // Raw logs follow the same retention window. They contain no
-            // worktree state, so an expired directory is simply removed.
+            // worktree state, so an expired directory is normally removed --
+            // except when it holds `changes.patch`. That patch is the only
+            // durable copy of a run whose commit failed, so it must survive
+            // even after the log retention window.
             let logs = tenant_entry.path().join("runs");
             if let Ok(mut entries) = tokio::fs::read_dir(&logs).await {
                 while let Ok(Some(entry)) = entries.next_entry().await {
@@ -545,6 +550,13 @@ impl WorktreeManager {
                     if !metadata.is_dir()
                         || metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH) > cutoff
                     {
+                        continue;
+                    }
+                    if tokio::fs::try_exists(entry.path().join("changes.patch"))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        report.skipped_patches += 1;
                         continue;
                     }
                     if tokio::fs::remove_dir_all(entry.path()).await.is_ok() {
@@ -564,6 +576,7 @@ impl WorktreeManager {
             removed = report.removed,
             logs_removed = report.logs_removed,
             skipped_dirty = report.skipped_dirty,
+            skipped_patches = report.skipped_patches,
             skipped_invalid = report.skipped_invalid,
             failed = report.failed,
             "worktree garbage collection finished"
@@ -1021,6 +1034,33 @@ mod tests {
             &fixture.repo,
             &["rev-parse", "--verify", "refs/heads/agent/TASK-2-rundirty"],
         );
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_run_directories_that_hold_the_only_saved_patch() {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let patch_run = manager.runs_dir(LOCAL_TENANT_ID, "run-patch-kept");
+        create_private_dir(&patch_run).expect("run directory should be created");
+        write_private_file(&patch_run.join("changes.patch"), b"diff --git a b\n")
+            .await
+            .expect("patch should be written");
+        let plain_run = manager.runs_dir(LOCAL_TENANT_ID, "run-logs-only");
+        create_private_dir(&plain_run).expect("run directory should be created");
+        fs::write(plain_run.join("stderr.log"), "old log\n").expect("log should be written");
+
+        let report = manager.gc(Duration::ZERO).await;
+
+        assert!(
+            patch_run.join("changes.patch").is_file(),
+            "the only saved patch must survive log collection"
+        );
+        assert!(
+            !plain_run.exists(),
+            "expired logs should still be collected"
+        );
+        assert_eq!(report.skipped_patches, 1);
+        assert_eq!(report.logs_removed, 1);
     }
 
     #[tokio::test]

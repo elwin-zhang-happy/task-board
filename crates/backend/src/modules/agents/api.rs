@@ -675,6 +675,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn probe_reports_a_non_executable_file_as_not_installed() {
+        let fixture = Fixture::new();
+        let cli = fixture.bin_dir.join("claude-noexec");
+        fs::write(&cli, "#!/bin/sh\nexit 0\n").expect("CLI file should be written");
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let mut body = fixture.agent_body("Coder");
+        body["cli_path"] = json!(cli.to_str().expect("cli path"));
+        let id = make_agent(&app, LOCAL_TENANT_ID, body).await;
+
+        let (status, result) = probe_agent(&app, LOCAL_TENANT_ID, &id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["installed"], json!(false));
+        assert_eq!(result["error"], "not_found");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn probe_times_out_on_a_hung_binary() {
         let fixture = Fixture::new();
         let script = fixture.script("claude-hung", "exec sleep 30");

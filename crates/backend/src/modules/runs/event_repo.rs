@@ -20,6 +20,13 @@ pub struct NewRunEvent {
     pub created_at: String,
 }
 
+/// Most events one replay response returns.
+///
+/// A run may persist up to 50,000 events; returning them all would build a
+/// multi-megabyte JSON body and exhaust the client's memory. The timeline only
+/// renders the newest 2,000 anyway, so the replay returns that window.
+pub const REPLAY_LIMIT: i64 = 2_000;
+
 /// One event row read back for replay.
 #[derive(Debug)]
 pub struct RunEventRow {
@@ -85,20 +92,29 @@ pub async fn append_batch(
     .await
 }
 
-/// Lists events after `after_seq`, oldest first.
+/// Lists the newest `limit` events after `after_seq`, oldest first.
+///
+/// The inner query takes the newest rows so an initial replay of a long run
+/// starts at the end; the outer ordering keeps the API contract (ascending
+/// `seq`) that the timeline relies on.
 pub async fn list_after(
     pool: &DatabasePool,
     tenant: TenantId,
     run_id: &str,
     after_seq: i64,
+    limit: i64,
 ) -> Result<Vec<RunEventRow>, sqlx::Error> {
     query_as::<_, RunEventRow>(
-        "SELECT run_id, seq, kind, payload, created_at FROM run_event \
-         WHERE tenant_id = ? AND run_id = ? AND seq > ? ORDER BY seq ASC",
+        "SELECT run_id, seq, kind, payload, created_at FROM (\
+           SELECT run_id, seq, kind, payload, created_at FROM run_event \
+           WHERE tenant_id = ? AND run_id = ? AND seq > ? \
+           ORDER BY seq DESC LIMIT ?\
+         ) ORDER BY seq ASC",
     )
     .bind(tenant.to_string())
     .bind(run_id)
     .bind(after_seq)
+    .bind(limit.max(1))
     .fetch_all(pool)
     .await
 }

@@ -287,7 +287,14 @@ impl RunService {
             return Err(AppError::NotFound { resource: "run" });
         }
 
-        let rows = event_repo::list_after(&self.pool, tenant, run_id, after_seq).await?;
+        let rows = event_repo::list_after(
+            &self.pool,
+            tenant,
+            run_id,
+            after_seq,
+            event_repo::REPLAY_LIMIT,
+        )
+        .await?;
         let items = rows
             .into_iter()
             .map(|row| RunEventRecord {
@@ -373,10 +380,49 @@ impl RunService {
         Ok(())
     }
 
-    /// Marks active runs interrupted and stops the worker. Called on exit.
+    /// Marks active runs interrupted, stops their process groups, and stops the
+    /// worker. Called on exit.
+    ///
+    /// Rows are reconciled first so the runners' own `finalize` calls become
+    /// no-ops: an application exit must record `failed(interrupted)`, not a
+    /// user cancellation. Cancellation is then signalled anyway, because the
+    /// child process group belongs to this process and would otherwise keep
+    /// running (and spending money) after the app quits.
     pub async fn shutdown(self: &Arc<Self>) -> Result<(), AppError> {
         self.stopping.store(true, Ordering::SeqCst);
-        self.reconcile_running().await
+        self.reconcile_running().await?;
+
+        let run_ids = self
+            .cancellations
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for run_id in &run_ids {
+            self.signal_cancel(run_id).await;
+        }
+
+        // Give each runner a bounded chance to kill its group and clear its
+        // claim. The host bounds this call too, but returning early would leave
+        // the last few processes behind.
+        let deadline = tokio::time::Instant::now() + CANCEL_GRACE;
+        loop {
+            let remaining = self.claimed.lock().await.len();
+            if remaining == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    remaining,
+                    "runs did not stop within the shutdown grace period"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        Ok(())
     }
 
     async fn worker(self: Arc<Self>) {

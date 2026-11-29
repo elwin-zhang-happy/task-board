@@ -159,6 +159,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingExecutor {
         executed: Mutex<Vec<String>>,
+        cancelled: Arc<Mutex<Vec<String>>>,
     }
 
     impl RunExecutor for RecordingExecutor {
@@ -167,13 +168,23 @@ mod tests {
                 .lock()
                 .expect("execution log should lock")
                 .push(context.run_id.clone());
+            let cancelled = Arc::clone(&self.cancelled);
+            let run_id = context.run_id.clone();
 
             Box::pin(async move {
                 loop {
                     if *context.cancel.borrow() {
+                        cancelled
+                            .lock()
+                            .expect("cancellation log should lock")
+                            .push(run_id.clone());
                         return RunOutcome::cancelled();
                     }
                     if context.cancel.changed().await.is_err() {
+                        cancelled
+                            .lock()
+                            .expect("cancellation log should lock")
+                            .push(run_id.clone());
                         return RunOutcome::cancelled();
                     }
                 }
@@ -1121,6 +1132,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_stops_live_executors_and_marks_runs_interrupted() {
+        let fixture = Fixture::new();
+        let executor = Arc::new(RecordingExecutor::default());
+        let (_temp_dir, state) = test_support::state_with_executor(executor.clone()).await;
+        let app = crate::router(state.clone());
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Exit", Some("todo")).await;
+        let (code, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "trigger failed: {run}");
+        let id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &id, &["running"]).await;
+
+        state
+            .runs
+            .shutdown()
+            .await
+            .expect("shutdown should succeed");
+
+        let (_, stopped) = get_run(&app, LOCAL_TENANT_ID, &id).await;
+        assert_eq!(stopped["status"], "failed");
+        assert_eq!(stopped["error_code"], "interrupted");
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "blocked",
+            "an interrupted run blocks the issue"
+        );
+        assert!(
+            executor
+                .cancelled
+                .lock()
+                .expect("cancellation log should lock")
+                .contains(&id),
+            "shutdown must wake live executors so their process groups are killed"
+        );
+    }
+
+    #[tokio::test]
     async fn cancel_is_idempotent() {
         let fixture = Fixture::new();
         let (_temp_dir, state) = state().await;
@@ -1218,6 +1266,49 @@ mod tests {
         .await;
         assert_eq!(code, StatusCode::NOT_FOUND, "{cross_tenant}");
         drop(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn replay_returns_only_the_newest_window_of_a_long_run() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state.clone());
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Long replay").await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let id = run_id(&run);
+
+        let total = 2_005_i64;
+        query(
+            "WITH RECURSIVE seqs(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seqs WHERE n < ?) \
+             INSERT INTO run_event \
+             (tenant_id, run_id, seq, kind, payload, created_at) \
+             SELECT ?, ?, n, 'assistant', '{}', '2026-11-29T00:00:00Z' FROM seqs",
+        )
+        .bind(total)
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .expect("events should be inserted");
+
+        let (code, replay) = send(
+            app.clone(),
+            request(
+                Method::GET,
+                &format!("/api/runs/{id}/events"),
+                LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "replay failed: {replay}");
+        let items = replay["items"]
+            .as_array()
+            .expect("items should be an array");
+        assert_eq!(items.len(), 2_000, "replay must be bounded");
+        assert_eq!(items[0]["seq"], 6, "the window starts at the newest rows");
+        assert_eq!(items[items.len() - 1]["seq"], total);
     }
 
     #[tokio::test]

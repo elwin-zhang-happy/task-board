@@ -313,9 +313,10 @@ mod tests {
         wanted: usize,
     ) -> Vec<event_repo::RunEventRow> {
         for _ in 0..200 {
-            let rows = event_repo::list_after(pool, LOCAL_TENANT_ID, run_id, 0)
-                .await
-                .expect("events should list");
+            let rows =
+                event_repo::list_after(pool, LOCAL_TENANT_ID, run_id, 0, event_repo::REPLAY_LIMIT)
+                    .await
+                    .expect("events should list");
             if rows.len() >= wanted {
                 return rows;
             }
@@ -351,9 +352,10 @@ mod tests {
             json!({ "index": 0 })
         );
 
-        let replay = event_repo::list_after(&pool, LOCAL_TENANT_ID, "run-1", 5)
-            .await
-            .expect("replay should list");
+        let replay =
+            event_repo::list_after(&pool, LOCAL_TENANT_ID, "run-1", 5, event_repo::REPLAY_LIMIT)
+                .await
+                .expect("replay should list");
         assert_eq!(
             replay.iter().map(|row| row.seq).collect::<Vec<_>>(),
             vec![6, 7]

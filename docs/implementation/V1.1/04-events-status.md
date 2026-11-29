@@ -92,6 +92,7 @@ data: {"issue":{...}}
 - 事件上限：单 run 50,000 条；超出后丢弃 `assistant`/`delta`/`tool_result`/`stderr` 等低价值事件，写入一条 `warning`，`result` 始终保留。
 - SSE `GET /api/events/stream`：沿用 Bearer + `X-Tenant-ID` 中间件；先订阅再查询快照（避免快照与订阅之间的空窗），随后推送过滤后的租户事件。快照包含最多 2000 个 issue 与 `queued`/`running` run；15 秒 keep-alive；订阅者落后时发送 `resync`。
 - 回放 `GET /api/runs/{id}/events?after_seq=`：先校验 run 属于租户（跨租户 404），负游标返回 422，按 `seq` 升序返回记录。
+- 回放最多返回 `after_seq` 之后的最新 2000 条事件（`REPLAY_LIMIT`），与前端保留上限一致；单 run 最多 50,000 条事件，全量返回会生成过大的响应体。
 - 广播点：触发（queued）、promote（running + issue in_progress）、取消请求、finalize（终态）都会发布 `run.updated`；issue 状态变化发布 `issue.updated`。触发/取消事件在唤醒 worker/执行器之前发布，避免 queued 快照晚于 running 到达。
 - 结束事务：成功 → `in_review`，失败 → `blocked`，取消 → 恢复 `previous_status`；仍使用 `issue.status='in_progress' AND archived_at IS NULL` 的 CAS，未命中时追加系统评论。成功后写入 `author_type='agent'` 评论，包含分支、commit 或 patch、变更文件与费用；失败评论包含 error_code、错误信息和 stderr 尾部；取消写“运行已取消”。评论 `metadata` 记录 run id、状态、分支、worktree、commit/patch 与变更文件。任何路径都不会进入 `done`。
 - 原始 `stdout.ndjson` / `stderr.log` / `run.json` 随启动 GC 按保留期限清理；有未提交改动的 worktree 仍跳过。

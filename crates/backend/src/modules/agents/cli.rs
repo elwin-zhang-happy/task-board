@@ -73,11 +73,22 @@ pub(crate) fn expand_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Returns the canonical path when `path` points at an existing file.
+/// Returns the canonical path when `path` points at an existing executable.
+///
+/// A file without an execute bit is not a usable CLI: reporting it as
+/// installed would let the settings page succeed while every run fails at
+/// spawn time.
 pub(crate) async fn existing_binary(path: &Path) -> Option<PathBuf> {
     let metadata = tokio::fs::metadata(path).await.ok()?;
     if !metadata.is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
     }
     tokio::fs::canonicalize(path).await.ok()
 }

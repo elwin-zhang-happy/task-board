@@ -404,7 +404,8 @@ pub async fn finish(
 ) -> Result<Option<RunRow>, sqlx::Error> {
     query_as::<_, RunRow>(&format!(
         "UPDATE run SET status = ?, exit_code = ?, error_code = ?, error_message = ?, \
-         cost_usd = ?, session_id = ?, worktree_path = ?, branch = ?, ended_at = ?, updated_at = ? \
+         cost_usd = ?, session_id = ?, worktree_path = COALESCE(?, worktree_path), \
+         branch = COALESCE(?, branch), ended_at = ?, updated_at = ? \
          WHERE tenant_id = ? AND id = ? AND status = 'running' {RETURNING_RUN}"
     ))
     .bind(finish.status)

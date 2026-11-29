@@ -72,6 +72,8 @@ git -C "$REPO" worktree add \
 - 清理：默认保留 7 天；`TASK_BOARD_WORKTREE_CLEANUP=keep|on_success|never` 选择策略。`on_success` 仅在改动已持久化后删除；启动时后台 GC，只删除干净且过期的 worktree，分支永不自动删除。
 - 运行元数据 `run.json` 记录 repo、worktree、branch、base_head、commit/patch、变更文件、退出码、session 与 cost，供 V1.1-04 写评论/摘要使用。
 - 未在真实 CLI 上验证 stdin 大 prompt；默认测试全部使用 fake CLI。
+- 退出：`RunService::shutdown` 先把活动 run 记为 `failed(interrupted)`、回写 issue，再向所有活动 runner 发取消信号，并在 5 秒宽限内等待进程组退出；Tauri 退出最多等待 6 秒。仅记状态不杀进程会让 CLI 在应用退出后继续运行并产生费用。
+- GC：含 `changes.patch` 的 runs 目录不随日志保留期删除；commit 失败时 patch 是唯一持久化副本。
 
 ## 风险
 
