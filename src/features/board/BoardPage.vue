@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
+import type { Issue } from "../../api/schemas";
 import IssuePanel from "../issue/IssuePanel.vue";
+import { useRuns } from "../runs/useRuns";
 import { useBoard } from "./useBoard";
 import BoardColumn from "./BoardColumn.vue";
 import FilterBar from "./FilterBar.vue";
@@ -95,6 +97,42 @@ const {
   saveView,
   deleteView,
 } = useBoard();
+
+const {
+  agents: runAgents,
+  activeRunByIssue,
+  issueRuns: openIssueRuns,
+  currentRun,
+  eventsFor: eventsForRun,
+  loadEvents: loadRunEvents,
+  start: startRunWithAgent,
+  cancel: cancelRunById,
+  error: runError,
+  clearError: clearRunError,
+} = useRuns(tenantId, computed(() => tenantId.value !== ""), openIssueId);
+
+/** Starts a run from a card's dialog; failures land in the banner. */
+function startRun(issue: Issue, agentId: string): void {
+  void startRunWithAgent(issue, agentId).catch(() => undefined);
+}
+
+/** Starts a run for the issue currently open in the detail panel. */
+function startRunForOpenIssue(agentId: string): void {
+  const issue = openIssueDetail.value;
+  if (issue) {
+    startRun(issue, agentId);
+  }
+}
+
+/** Cancels a run; the backend reports the terminal state through the queue. */
+async function cancelRun(runId: string): Promise<void> {
+  await cancelRunById(runId).catch(() => undefined);
+}
+
+/** Opens the settings page from a run dialog. */
+function openSettingsPage(): void {
+  emit("openSettings");
+}
 
 /**
  * Closes the panel.
@@ -308,6 +346,11 @@ onBeforeUnmount(() => {
       <button type="button" class="dismiss" aria-label="关闭提示" @click="ui.clearActionError()">×</button>
     </div>
 
+    <div v-if="runError" class="action-error" role="alert">
+      <span>{{ runError }}</span>
+      <button type="button" class="dismiss" aria-label="关闭运行提示" @click="clearRunError()">×</button>
+    </div>
+
     <div v-if="batchNotice" class="batch-notice" role="status">
       <span>{{ batchNotice }}</span>
       <button type="button" class="dismiss" aria-label="关闭批量结果" @click="ui.clearBatchNotice()">×</button>
@@ -344,6 +387,8 @@ onBeforeUnmount(() => {
             :key="column.key"
             :column="column"
             :priorities="priorities"
+            :agents="runAgents"
+            :active-run-by-issue="activeRunByIssue"
             :creating="ui.creatingColumn === column.key"
             :editing-id="ui.editingIssueId"
             :archiving-id="ui.archivingIssueId"
@@ -366,6 +411,8 @@ onBeforeUnmount(() => {
             @confirm-archive="(issue) => void submitArchive(issue).catch(() => undefined)"
             @cancel-archive="ui.cancelArchive()"
             @open="openIssue"
+            @run="startRun"
+            @open-settings="openSettingsPage"
             @drop="submitDrop"
             @drag-over="setDragOverColumn"
             @drag-out="setDragOverColumn(null)"
@@ -426,6 +473,14 @@ onBeforeUnmount(() => {
       :create-label="addLabel"
       :rename-label="editLabel"
       :delete-label="removeLabel"
+      :run-agents="runAgents"
+      :runs="openIssueRuns"
+      :current-run="currentRun"
+      :events-for="eventsForRun"
+      :load-run-events="loadRunEvents"
+      :start-run="startRunForOpenIssue"
+      :cancel-run="cancelRun"
+      :open-settings="openSettingsPage"
       :request-close="requestClose"
     />
 

@@ -5,7 +5,15 @@ import { createPinia } from "pinia";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
 import BoardPage from "./BoardPage.vue";
-import type { Activity, Comment, Issue, Label, MetaResponse } from "../../api/schemas";
+import type {
+  Activity,
+  Agent,
+  Comment,
+  Issue,
+  Label,
+  MetaResponse,
+  Run,
+} from "../../api/schemas";
 import type { IssueFilters } from "../../api/issues";
 import { ApiError } from "../../api/errors";
 
@@ -81,6 +89,51 @@ function makeActivity(
   };
 }
 
+function makeAgent(overrides: Partial<Agent> = {}): Agent {
+  return {
+    id: "agent-1",
+    tenant_id: TENANT,
+    name: "Coder",
+    runtime: "claude-code",
+    model: null,
+    repo_path: "/repo",
+    permission_mode: "acceptEdits",
+    max_turns: null,
+    timeout_secs: 1800,
+    concurrency: 1,
+    max_budget_usd: null,
+    cli_path: "/usr/local/bin/claude",
+    enabled: true,
+    created_at: "2026-11-28T00:00:00Z",
+    updated_at: "2026-11-28T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeRun(overrides: Partial<Run> & Pick<Run, "id" | "issue_id">): Run {
+  return {
+    tenant_id: TENANT,
+    agent_id: "agent-1",
+    status: "running",
+    prompt: "prompt",
+    previous_status: "todo",
+    issue_revision: 1,
+    session_id: null,
+    worktree_path: "/tmp/worktree",
+    branch: "agent/TASK-1-run",
+    exit_code: null,
+    error_code: null,
+    error_message: null,
+    cost_usd: null,
+    cancel_requested_at: null,
+    started_at: "2026-11-29T00:00:00Z",
+    ended_at: null,
+    created_at: "2026-11-29T00:00:00Z",
+    updated_at: "2026-11-29T00:00:00Z",
+    ...overrides,
+  };
+}
+
 type ApiModule = typeof import("../../api/issues");
 
 const apiMock = vi.hoisted(() => ({
@@ -105,6 +158,12 @@ const apiMock = vi.hoisted(() => ({
   updateLabel: vi.fn(),
   deleteLabel: vi.fn(),
   searchIssues: vi.fn(),
+  listRuns: vi.fn(),
+  listRunEvents: vi.fn(),
+  triggerRun: vi.fn(),
+  cancelRun: vi.fn(),
+  listAgents: vi.fn(),
+  streamEvents: vi.fn(),
 }));
 
 vi.mock("../../api/issues", async (importOriginal) => {
@@ -168,6 +227,33 @@ vi.mock("../../api/search", async (importOriginal) => {
   };
 });
 
+vi.mock("../../api/runs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/runs")>();
+  return {
+    ...actual,
+    listRuns: apiMock.listRuns,
+    listRunEvents: apiMock.listRunEvents,
+    triggerRun: apiMock.triggerRun,
+    cancelRun: apiMock.cancelRun,
+  };
+});
+
+vi.mock("../../api/agents", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/agents")>();
+  return {
+    ...actual,
+    listAgents: apiMock.listAgents,
+  };
+});
+
+vi.mock("../../api/events", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/events")>();
+  return {
+    ...actual,
+    streamEvents: apiMock.streamEvents,
+  };
+});
+
 vi.mock("../../api/config", () => ({
   resolveApiConfig: apiMock.resolveApiConfig,
   resetApiConfig: apiMock.resetApiConfig,
@@ -183,6 +269,7 @@ function mountBoard() {
   const wrapper = mount(BoardPage, {
     global: {
       plugins: [createPinia(), [VueQueryPlugin, { queryClient }]],
+      stubs: { teleport: true },
     },
     attachTo: document.body,
   });
@@ -830,6 +917,15 @@ beforeEach(() => {
   apiMock.searchIssues.mockImplementation(async (q: string, options?: { limit?: number }) =>
     backend.search(q, options?.limit),
   );
+  apiMock.listRuns.mockResolvedValue({ items: [], total: 0 });
+  apiMock.listRunEvents.mockResolvedValue({ items: [], total: 0 });
+  apiMock.listAgents.mockResolvedValue({ items: [], total: 0 });
+  apiMock.streamEvents.mockImplementation(
+    (_onEvent: (event: unknown) => void, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      }),
+  );
 });
 
 afterEach(() => {
@@ -860,6 +956,12 @@ afterEach(() => {
   apiMock.updateComment.mockReset();
   apiMock.deleteComment.mockReset();
   apiMock.listIssueActivity.mockReset();
+  apiMock.listRuns.mockReset();
+  apiMock.listRunEvents.mockReset();
+  apiMock.triggerRun.mockReset();
+  apiMock.cancelRun.mockReset();
+  apiMock.listAgents.mockReset();
+  apiMock.streamEvents.mockReset();
   document.body.innerHTML = "";
 });
 
@@ -2889,5 +2991,47 @@ describe("BoardPage comments and activity", () => {
     expect(wrapper.find(".batch-notice").text()).toContain("已更新 1 项");
     // A successful row leaves the selection, so the batch bar closes.
     expect(wrapper.find(".batch-bar").exists()).toBe(false);
+  });
+
+  it("shows a run badge on a card while the agent is working", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "A" })]);
+    apiMock.listAgents.mockResolvedValue({ items: [makeAgent()], total: 1 });
+    apiMock.listRuns.mockResolvedValue({
+      items: [makeRun({ id: "run-1", issue_id: "a" })],
+      total: 1,
+    });
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("运行中");
+    expect(wrapper.find('[data-test="run-open"]').exists()).toBe(false);
+  });
+
+  it("starts a run from a card after confirming the agent", async () => {
+    seed([makeIssue({ id: "a", status: "todo", number: 1, title: "A" })]);
+    let active: Run[] = [];
+    const queued = makeRun({ id: "run-1", issue_id: "a", status: "queued" });
+    apiMock.listAgents.mockResolvedValue({ items: [makeAgent()], total: 1 });
+    apiMock.listRuns.mockImplementation(async () => ({
+      items: active,
+      total: active.length,
+    }));
+    apiMock.triggerRun.mockImplementation(async () => {
+      active = [queued];
+      return queued;
+    });
+
+    const wrapper = mountBoard();
+    await flushPromises();
+
+    await wrapper.get('[data-test="run-open"]').trigger("click");
+    expect(wrapper.find('[data-test="run-dialog"]').exists()).toBe(true);
+    await wrapper.get('[data-test="run-confirm"]').trigger("click");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.triggerRun).toHaveBeenCalledWith("a", "agent-1");
+    expect(wrapper.text()).toContain("排队中");
   });
 });

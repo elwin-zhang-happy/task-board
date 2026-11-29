@@ -6,12 +6,16 @@ import IssueCard from "./IssueCard.vue";
 import IssueCreator from "./IssueCreator.vue";
 import type { BoardColumn } from "./boardGroups";
 import type { BoardDrop } from "./boardDrops";
-import type { Issue } from "../../api/schemas";
+import type { Agent, Issue, Run } from "../../api/schemas";
 
 const props = defineProps<{
   column: BoardColumn;
   /** Accepted priority keys, passed through to the card editor. */
   priorities: readonly string[];
+  /** Enabled agents offered by a card's run dialog. */
+  agents: readonly Agent[];
+  /** Active run per issue, used for the card badge. */
+  activeRunByIssue: ReadonlyMap<string, Run>;
   /** Whether this column's inline creator is open. */
   creating: boolean;
   /** Issue id currently being edited inline, or `null`. */
@@ -52,6 +56,8 @@ const emit = defineEmits<{
   confirmArchive: [issue: Issue];
   cancelArchive: [];
   open: [issue: Issue];
+  run: [issue: Issue, agentId: string];
+  openSettings: [];
   drop: [drop: BoardDrop];
   dragOver: [columnKey: string];
   dragOut: [];
@@ -217,6 +223,8 @@ function errorsFor(issueId: string): Record<string, string> {
           :issue="issue"
           :data-issue-id="issue.id"
           :priorities="priorities"
+          :agents="agents"
+          :active-run="activeRunByIssue.get(issue.id)"
           :editing="editingId === issue.id"
           :busy="archiving && archivingId === issue.id"
           :saving="saving && editingId === issue.id"
@@ -224,6 +232,8 @@ function errorsFor(issueId: string): Record<string, string> {
           :class="{ active: openId === issue.id, selected: selectedId === issue.id }"
           @open="(target) => openCard(target)"
           @edit="(target) => emit('edit', target)"
+          @run="(target, agentId) => emit('run', target, agentId)"
+          @open-settings="emit('openSettings')"
           @cancel-edit="emit('cancelEdit')"
           @save="(target, patch) => emit('save', target, patch)"
           @archive="(target) => emit('archive', target)"

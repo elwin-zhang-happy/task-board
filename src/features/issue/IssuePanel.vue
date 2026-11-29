@@ -5,11 +5,15 @@ import { errorMessage } from "../../api/errors";
 import type { CreateLabelInput, UpdateLabelInput } from "../../api/labels";
 import type {
   Activity,
+  Agent,
   Comment,
   Issue,
   Label,
+  Run,
+  RunEvent,
   StatusDefinition,
 } from "../../api/schemas";
+import RunPanel from "../runs/RunPanel.vue";
 import CommentTimeline from "./CommentTimeline.vue";
 import IssueFields from "./IssueFields.vue";
 import SubtaskSection from "./SubtaskSection.vue";
@@ -66,6 +70,22 @@ const props = defineProps<{
   renameLabel: (id: string, input: UpdateLabelInput) => Promise<Label>;
   /** Deletes a label and its associations. */
   deleteLabel: (id: string) => Promise<void>;
+  /** Enabled agents that may run this issue. */
+  runAgents: readonly Agent[];
+  /** Run history for this issue, newest first. */
+  runs: readonly Run[];
+  /** The issue's active run, if any. */
+  currentRun?: Run;
+  /** Events already received for one run. */
+  eventsFor: (runId: string) => readonly RunEvent[];
+  /** Loads any missing replayed events for one run. */
+  loadRunEvents: (runId: string) => Promise<void>;
+  /** Starts a run with the chosen agent. */
+  startRun: (agentId: string) => void;
+  /** Cancels one active run. */
+  cancelRun: (runId: string) => Promise<void>;
+  /** Opens the settings page from the run dialog. */
+  openSettings?: () => void;
   /** Closes the panel after saving anything still pending. */
   requestClose: () => void;
 }>();
@@ -198,6 +218,19 @@ onBeforeUnmount(() => {
         :delete-label="deleteLabel"
         @update:draft="updateDraft"
         @change-status="changeStatus"
+      />
+
+      <RunPanel
+        :issue="issue"
+        :agents="runAgents"
+        :runs="runs"
+        :current-run="currentRun"
+        :events-for="eventsFor"
+        :load-events="loadRunEvents"
+        :start="startRun"
+        :cancel="cancelRun"
+        :read-only="readOnly"
+        :open-settings="openSettings"
       />
 
       <SubtaskSection

@@ -217,6 +217,51 @@ export const testResultSchema = z.object({
   error: z.string().nullable().default(null),
 });
 
+/** One agent run of an issue. */
+export const runSchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  issue_id: z.string(),
+  agent_id: z.string(),
+  status: z.string(),
+  prompt: z.string(),
+  previous_status: z.string().nullable(),
+  issue_revision: z.number(),
+  session_id: z.string().nullable(),
+  worktree_path: z.string().nullable(),
+  branch: z.string().nullable(),
+  exit_code: z.number().nullable(),
+  error_code: z.string().nullable(),
+  error_message: z.string().nullable(),
+  cost_usd: z.number().nullable(),
+  cancel_requested_at: z.string().nullable(),
+  started_at: z.string().nullable(),
+  ended_at: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+/** Run list response. */
+export const runListSchema = z.object({
+  items: z.array(runSchema),
+  total: z.number(),
+});
+
+/** One persisted run event used by the replay endpoint. */
+export const runEventSchema = z.object({
+  run_id: z.string(),
+  seq: z.number(),
+  kind: z.string(),
+  payload: z.unknown(),
+  created_at: z.string(),
+});
+
+/** Run event replay response. */
+export const runEventListSchema = z.object({
+  items: z.array(runEventSchema),
+  total: z.number(),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -243,3 +288,7 @@ export type Agent = z.infer<typeof agentSchema>;
 export type AgentList = z.infer<typeof agentListSchema>;
 export type ProbeResult = z.infer<typeof probeResultSchema>;
 export type TestResult = z.infer<typeof testResultSchema>;
+export type Run = z.infer<typeof runSchema>;
+export type RunList = z.infer<typeof runListSchema>;
+export type RunEvent = z.infer<typeof runEventSchema>;
+export type RunEventList = z.infer<typeof runEventListSchema>;

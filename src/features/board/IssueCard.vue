@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 
-import type { Issue } from "../../api/schemas";
+import type { Agent, Issue, Run } from "../../api/schemas";
+import RunBadge from "../runs/RunBadge.vue";
+import RunButton from "../runs/RunButton.vue";
 import { isOverdue } from "./boardGroups";
 import { priorityDisplay } from "./priority";
 
@@ -9,6 +11,10 @@ const props = defineProps<{
   issue: Issue;
   /** Accepted priority keys, used by the inline editor. */
   priorities: readonly string[];
+  /** Enabled agents offered by the run dialog. */
+  agents: readonly Agent[];
+  /** This issue's queued or running run, if any. */
+  activeRun?: Run;
   /** Whether this card is in inline edit mode. */
   editing: boolean;
   /** Disables actions while an archive request is in flight. */
@@ -23,6 +29,8 @@ const emit = defineEmits<{
   archive: [issue: Issue];
   edit: [issue: Issue];
   open: [issue: Issue];
+  run: [issue: Issue, agentId: string];
+  openSettings: [];
   cancelEdit: [];
   save: [issue: Issue, patch: { title: string; priority: string; due_date: string | null }];
 }>();
@@ -108,11 +116,23 @@ function errorFor(field: string): string | undefined {
     @keydown="openFromKeyboard"
   >
     <div class="card-head">
-      <span v-if="!isDraft" class="number">#{{ issue.number }}</span>
-      <span v-else class="number">创建中…</span>
+      <div class="head-left">
+        <span v-if="!isDraft" class="number">#{{ issue.number }}</span>
+        <span v-else class="number">创建中…</span>
+        <RunBadge v-if="activeRun" :run="activeRun" />
+      </div>
       <span v-if="!isDraft" class="card-actions">
         <!-- Since the whole card opens the panel, the actions must not bubble. -->
         <span class="drag-handle" aria-hidden="true" title="拖动排序">⠿</span>
+        <RunButton
+          v-if="!activeRun"
+          :issue="issue"
+          :agents="agents"
+          :disabled="busy"
+          compact
+          @start="(agentId) => emit('run', issue, agentId)"
+          @open-settings="emit('openSettings')"
+        />
         <button
           type="button"
           class="edit"
@@ -222,6 +242,13 @@ function errorFor(field: string): string | undefined {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.head-left {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
 }
 
 .number {
