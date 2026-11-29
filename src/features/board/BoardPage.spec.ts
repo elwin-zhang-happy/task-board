@@ -1504,14 +1504,14 @@ describe("BoardPage card interaction", () => {
     expect(wrapper.find("form.editor").exists()).toBe(true);
   });
 
-  it("starts drags from the grip and never from the card's controls", async () => {
+  it("drags from anywhere on the card except its controls", async () => {
     seed([makeIssue({ id: "a", status: "todo", number: 1 })]);
 
     const wrapper = mountBoard();
     await flushPromises();
 
     const sortable = sortableFor(wrapper, "待开始") as unknown as {
-      options: { filter: string; handle: string };
+      options: { filter: string; handle?: string };
     };
     const { filter, handle } = sortable.options;
 
@@ -1529,30 +1529,19 @@ describe("BoardPage card interaction", () => {
       });
     }
 
-    /** Mirrors SortableJS's handle check. */
-    function onHandle(target: Element | null, container: Element): boolean {
-      let node: Element | null = target;
-      while (node && node !== container) {
-        if (node.matches(handle)) {
-          return true;
-        }
-        node = node.parentElement;
-      }
-      return false;
-    }
-
     const section = wrapper.find('section[aria-label="待开始"]').element;
     const card = wrapper.find("article.card").element;
+    const title = wrapper.find("article.card .title").element;
     const grip = wrapper.find(".drag-handle").element;
     const editButton = wrapper.find('section[aria-label="待开始"] button.edit').element;
 
-    // A press on the grip starts a drag; the grip itself is not filtered.
-    expect(onHandle(grip, section)).toBe(true);
+    // No handle selector: the card itself, its text, and the grip all drag.
+    // SortableJS normalizes an absent handle to `null`.
+    expect(handle ?? "").toBe("");
+    expect(filtered(card, section)).toBe(false);
+    expect(filtered(title, section)).toBe(false);
     expect(filtered(grip, section)).toBe(false);
-    // The card body is not a drag handle, so it stays a click target.
-    expect(onHandle(card, section)).toBe(false);
-    // A press on 编辑 must not start a drag or become filtered into one.
-    expect(onHandle(editButton, section)).toBe(false);
+    // A press on 编辑 stays a click and never starts a drag.
     expect(filtered(editButton, section)).toBe(true);
   });
 });

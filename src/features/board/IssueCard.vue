@@ -126,7 +126,7 @@ function errorFor(field: string): string | undefined {
       </div>
       <span v-if="!isDraft" class="card-actions">
         <!-- Since the whole card opens the panel, the actions must not bubble. -->
-        <span class="drag-handle" aria-hidden="true" title="拖动排序">⠿</span>
+        <span class="drag-handle" aria-hidden="true" title="拖动改变状态或排序">⠿</span>
         <RunButton
           v-if="!activeRun"
           :issue="issue"
@@ -310,16 +310,11 @@ function errorFor(field: string): string | undefined {
   opacity: 0.55;
 }
 
-/* On pointer devices the grip appears on hover; touch devices always show it. */
-@media (hover: hover) {
-  .drag-handle {
-    visibility: hidden;
-  }
-
-  .card:hover .drag-handle,
-  .card:focus-within .drag-handle {
-    visibility: visible;
-  }
+/* The grip marks the whole card as draggable; emphasize it on hover. */
+.card:hover .drag-handle,
+.card:focus-within .drag-handle {
+  color: var(--accent);
+  opacity: 1;
 }
 
 .title {
