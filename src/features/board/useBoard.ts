@@ -90,6 +90,15 @@ export const TOP_CREATE_STATUS = "todo";
 /** How often the health probe re-runs so the banner appears without a reload. */
 const HEALTH_POLL_MS = 15_000;
 
+/**
+ * Fallback refresh for the board list.
+ *
+ * SSE is the primary path; this poll keeps the board honest when the stream is
+ * down, when an event is missed, or when another process (the standalone
+ * server) shares the database without being picked up by the watcher.
+ */
+const BOARD_POLL_MS = 60_000;
+
 /** Fallback priority list used when meta is unavailable. */
 const FALLBACK_PRIORITIES = ["urgent", "high", "medium", "low", "none"] as const;
 
@@ -183,6 +192,8 @@ export function useBoard() {
     enabled: configReady,
     retry: 1,
     retryDelay: 500,
+    refetchInterval: BOARD_POLL_MS,
+    refetchOnWindowFocus: true,
   });
 
   // Labels change rarely; the picker can be opened many times without a refetch.

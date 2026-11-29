@@ -65,6 +65,18 @@ fn missing_field(field: &str) -> AppError {
     ))
 }
 
+/// Publishes an issue snapshot to SSE subscribers.
+///
+/// Called after the write transaction commits, so a client that reacts by
+/// refetching cannot read a pre-commit state.
+fn publish_issue(state: &AppState, tenant: TenantId, issue: &Issue) {
+    state.events().publish(
+        tenant,
+        "issue.updated",
+        serde_json::json!({ "issue": issue }),
+    );
+}
+
 fn now_rfc3339() -> Result<String, AppError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -326,7 +338,7 @@ pub async fn create(
     let priority = priority.ok_or_else(|| missing_field("priority"))?;
     let label_ids = label_ids.ok_or_else(|| missing_field("label_ids"))?;
 
-    state
+    let issue = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -371,7 +383,9 @@ pub async fn create(
                 hydrate_one(conn, tenant, row).await
             })
         })
-        .await
+        .await?;
+    publish_issue(state, tenant, &issue);
+    Ok(issue)
 }
 
 /// Collapses duplicate filter values while preserving their order.
@@ -643,7 +657,7 @@ pub async fn update(
     errors.finish()?;
 
     let id = id.to_owned();
-    state
+    let issue = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -792,13 +806,15 @@ pub async fn update(
                 hydrate_one(conn, tenant, row).await
             })
         })
-        .await
+        .await?;
+    publish_issue(state, tenant, &issue);
+    Ok(issue)
 }
 
 /// Archives an issue. Re-archiving an archived issue returns it unchanged.
 pub async fn archive(state: &AppState, tenant: TenantId, id: &str) -> Result<Issue, AppError> {
     let id = id.to_owned();
-    state
+    let issue = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -829,7 +845,9 @@ pub async fn archive(state: &AppState, tenant: TenantId, id: &str) -> Result<Iss
                 }
             })
         })
-        .await
+        .await?;
+    publish_issue(state, tenant, &issue);
+    Ok(issue)
 }
 
 /// Moves an issue to `status` and to the slot described by its neighbours.
@@ -892,7 +910,7 @@ pub async fn move_issue(
     let status = status.ok_or_else(|| missing_field("status"))?;
     let id = id.to_owned();
 
-    state
+    let result = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -1052,7 +1070,9 @@ pub async fn move_issue(
                 })
             })
         })
-        .await
+        .await?;
+    publish_issue(state, tenant, &result.issue);
+    Ok(result)
 }
 
 /// Finds an anchor inside the target column listing.
@@ -1262,7 +1282,7 @@ pub async fn batch_update(
         archive,
     };
 
-    state
+    let batch = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -1321,7 +1341,15 @@ pub async fn batch_update(
                 })
             })
         })
-        .await
+        .await?;
+    for result in &batch.results {
+        if result.outcome == "updated"
+            && let Some(issue) = &result.issue
+        {
+            publish_issue(state, tenant, issue);
+        }
+    }
+    Ok(batch)
 }
 
 /// Applies the validated patch to one issue inside the batch savepoint.

@@ -245,6 +245,7 @@ export function useRuns(
           const runs = Array.isArray(data?.runs) ? (data.runs as Run[]) : [];
           setActiveRuns(runs);
           refreshOpenIssueRuns();
+          refreshOpenIssueViews();
           void queryClient.invalidateQueries({
             queryKey: ["issues", tenantId.value],
           });
@@ -273,6 +274,33 @@ export function useRuns(
               queryKey: keys.issueActivity(tenantId.value, issue.id),
             });
           }
+          break;
+        }
+        case "comment.updated": {
+          const issueId = asRecord(event.data)?.issue_id;
+          if (typeof issueId === "string") {
+            void queryClient.invalidateQueries({
+              queryKey: keys.issueComments(tenantId.value, issueId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: keys.issueActivity(tenantId.value, issueId),
+            });
+          }
+          break;
+        }
+        case "board.changed": {
+          // Another process committed to the shared database; refresh
+          // everything the board shows instead of trusting the missed events.
+          attempt = 0;
+          void queryClient.invalidateQueries({
+            queryKey: ["issues", tenantId.value],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: keys.labels(tenantId.value),
+          });
+          void activeRunsQuery.refetch();
+          refreshOpenIssueRuns();
+          refreshOpenIssueViews();
           break;
         }
         case "run.log": {
@@ -316,6 +344,27 @@ export function useRuns(
     void queryClient.invalidateQueries({
       queryKey: keys.issueRuns(tenantId.value, issueId),
     });
+  }
+
+  /**
+   * Refreshes the open issue's detail views after a missed-event signal.
+   *
+   * Runs have their own helper; comments, activity, subtasks, and the issue
+   * row itself are reloaded only while the panel is open.
+   */
+  function refreshOpenIssueViews(): void {
+    const issueId = openIssueId.value;
+    if (!issueId) {
+      return;
+    }
+    for (const key of [
+      keys.issue(tenantId.value, issueId),
+      keys.issueComments(tenantId.value, issueId),
+      keys.issueActivity(tenantId.value, issueId),
+      keys.issueChildren(tenantId.value, issueId),
+    ]) {
+      void queryClient.invalidateQueries({ queryKey: key });
+    }
   }
 
   function setActiveRuns(runs: readonly Run[]): void {

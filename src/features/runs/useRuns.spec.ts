@@ -5,6 +5,7 @@ import { createPinia } from "pinia";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
 import { isActiveRun, reconnectDelay, useRuns } from "./useRuns";
+import type { StreamEvent } from "../../api/events";
 import type { Run } from "../../api/schemas";
 
 const apiMock = vi.hoisted(() => ({
@@ -79,11 +80,13 @@ const Harness = defineComponent({
 });
 
 let wrapper: VueWrapper | undefined;
+let queryClientRef: QueryClient | undefined;
 
 function mountHarness(): VueWrapper {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
   });
+  queryClientRef = queryClient;
   wrapper = mount(Harness, {
     global: {
       plugins: [createPinia(), [VueQueryPlugin, { queryClient }]],
@@ -104,6 +107,7 @@ afterEach(() => {
   wrapper?.unmount();
   wrapper = undefined;
   api = undefined;
+  queryClientRef = undefined;
   vi.resetAllMocks();
 });
 
@@ -214,6 +218,57 @@ describe("run event history", () => {
 });
 
 describe("useRuns connection", () => {
+  it("refreshes the board when another process changes the database", async () => {
+    let onEvent: ((event: StreamEvent) => void) | undefined;
+    apiMock.streamEvents.mockImplementation(
+      (handler: (event: StreamEvent) => void) => {
+        onEvent = handler;
+        return new Promise(() => undefined);
+      },
+    );
+
+    mountHarness();
+    await flushPromises();
+    expect(onEvent).toBeDefined();
+
+    const invalidate = vi.spyOn(queryClientRef!, "invalidateQueries");
+    onEvent!({ event: "board.changed", data: { revision: 7 } });
+    await flushPromises();
+
+    const queryKeys = invalidate.mock.calls.map(
+      ([filters]) => (filters as { queryKey?: unknown } | undefined)?.queryKey,
+    );
+    expect(queryKeys).toContainEqual(["issues", "tenant-1"]);
+    expect(queryKeys).toContainEqual(["labels", "tenant-1"]);
+  });
+
+  it("refreshes an issue's timeline when a comment changes", async () => {
+    let onEvent: ((event: StreamEvent) => void) | undefined;
+    apiMock.streamEvents.mockImplementation(
+      (handler: (event: StreamEvent) => void) => {
+        onEvent = handler;
+        return new Promise(() => undefined);
+      },
+    );
+
+    mountHarness();
+    await flushPromises();
+    expect(onEvent).toBeDefined();
+
+    const invalidate = vi.spyOn(queryClientRef!, "invalidateQueries");
+    onEvent!({
+      event: "comment.updated",
+      data: { issue_id: "issue-1", comment: { id: "comment-1" } },
+    });
+    await flushPromises();
+
+    const queryKeys = invalidate.mock.calls.map(
+      ([filters]) => (filters as { queryKey?: unknown } | undefined)?.queryKey,
+    );
+    expect(queryKeys).toContainEqual(["issue-comments", "tenant-1", "issue-1"]);
+    expect(queryKeys).toContainEqual(["issue-activity", "tenant-1", "issue-1"]);
+  });
+
   it("reconnects the event stream after a failure", async () => {
     vi.useFakeTimers();
     apiMock.streamEvents

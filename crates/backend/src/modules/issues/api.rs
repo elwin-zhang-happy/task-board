@@ -257,6 +257,57 @@ mod tests {
             .to_owned()
     }
 
+    async fn next_event(
+        updates: &mut tokio::sync::broadcast::Receiver<crate::modules::runs::stream::ServerEvent>,
+        name: &str,
+    ) -> crate::modules::runs::stream::ServerEvent {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_millis(500), updates.recv())
+                .await
+                .expect("event should arrive")
+                .expect("bus should stay open");
+            if event.name == name {
+                return event;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn publishes_issue_events_for_api_writes() {
+        let (_temp_dir, state) = state().await;
+        let mut updates = state.events().subscribe();
+        let app = crate::router(state);
+
+        let (status, issue) = create(&app, LOCAL_TENANT_ID, json!({ "title": "Live" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created_id(&issue);
+        let event = next_event(&mut updates, "issue.updated").await;
+        assert_eq!(event.data["issue"]["id"], json!(id));
+        assert_eq!(event.data["issue"]["title"], "Live");
+
+        let (status, _) =
+            patch_issue(&app, LOCAL_TENANT_ID, &id, json!({ "title": "Live again" })).await;
+        assert_eq!(status, StatusCode::OK);
+        let event = next_event(&mut updates, "issue.updated").await;
+        assert_eq!(event.data["issue"]["title"], "Live again");
+
+        let (status, _) = move_issue(&app, LOCAL_TENANT_ID, &id, json!({ "status": "todo" })).await;
+        assert_eq!(status, StatusCode::OK);
+        let event = next_event(&mut updates, "issue.updated").await;
+        assert_eq!(event.data["issue"]["status"], "todo");
+
+        let (status, batch) = batch_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "issue_ids": [id], "patch": { "priority": "high" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(batch["updated"], json!(1));
+        let event = next_event(&mut updates, "issue.updated").await;
+        assert_eq!(event.data["issue"]["priority"], "high");
+    }
+
     fn assert_field_error(payload: &Value, field: &str, code: &str) {
         assert_eq!(payload["error"]["code"], "validation_failed");
         assert_eq!(payload["error"]["message"], "Validation failed");

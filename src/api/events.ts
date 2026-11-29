@@ -8,7 +8,8 @@ import { resolveApiConfig } from "./config";
 
 /** One parsed server event. */
 export interface StreamEvent {
-  /** SSE event name (`snapshot`, `run.log`, `run.updated`, `issue.updated`, `resync`). */
+  /** SSE event name (`snapshot`, `run.log`, `run.updated`, `issue.updated`,
+   * `comment.updated`, `board.changed`, `resync`). */
   event: string;
   /** Parsed JSON payload, or the raw string when it is not valid JSON. */
   data: unknown;

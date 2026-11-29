@@ -17,5 +17,5 @@ pub use claude::ClaudeRuntime;
 pub use event_store::RunEventStore;
 pub use events::{NullEventSink, RunEvent, RunEventSink};
 pub use service::RunService;
-pub use stream::EventBus;
+pub use stream::{EventBus, spawn_external_watch};
 pub use worktree::{CleanupPolicy, WorktreeManager};

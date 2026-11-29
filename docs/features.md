@@ -31,7 +31,7 @@ cargo run -p task-board-backend --bin server -- --port 17820
 
 - 可用 `--db` / `DATABASE_URL`、`--port` / `PORT`、`--token` / `API_TOKEN` 配置。
 - 未提供 token 时，会在数据库同目录生成 `api-token` 文件（Unix 权限 `0600`）并复用。
-- 数据库使用 WAL，可与桌面应用同时打开同一文件；但两个进程的事件流互不相通，桌面窗口需要刷新页面才能看到服务器侧产生的更新。
+- 数据库使用 WAL，可与桌面应用同时打开同一文件。两个进程的事件总线相互独立，但桌面进程每 2 秒读取一次共享数据库里的看板版本号，另一个进程的写入会在 2 秒内出现在桌面看板上，无需刷新页面。
 
 鉴权：
 
@@ -42,7 +42,8 @@ cargo run -p task-board-backend --bin server -- --port 17820
 实时更新：
 
 - `GET /api/events/stream` 提供服务端事件流（SSE），先发送一份 `snapshot`，随后推送任务与运行的变更。
-- 支持任务更新、运行状态、运行日志、以及消费过慢时的 `resync` 提示。
+- 支持任务创建/编辑/移动/归档（`issue.updated`）、评论变更（`comment.updated`）、运行状态、运行日志，以及消费过慢时的 `resync` 提示。
+- 另一个进程写入同一数据库时，桌面看板会收到 `board.changed` 并重新拉取，agent 的改动无需手动刷新。
 - 浏览器原生 `EventSource` 无法携带 Bearer 头，客户端应使用 `fetch` 读取事件流。
 
 ---
