@@ -23,6 +23,7 @@ use axum::{
     routing::get,
 };
 use serde::Serialize;
+use sqlx::query::query;
 use sqlx_sqlite::SqliteTransaction;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -32,6 +33,7 @@ use crate::{
     modules::runs::{
         ClaudeRuntime, CleanupPolicy, EventBus, RunEventStore, RunService, WorktreeManager,
         executor::{HoldExecutor, RunExecutor},
+        spawn_external_watch,
     },
     platform::{
         auth::{ApiToken, require_auth},
@@ -151,6 +153,9 @@ impl AppState {
             sink,
         ));
         let state = Self::with_executor_and_events(config, pool, token, runtime.clone(), events);
+        // Another process may share this database; poll its revision so the
+        // board also follows writes made by a standalone server.
+        spawn_external_watch(state.clone());
         // Runs left `running` by a previous process are reconciled before the
         // API starts serving; queued runs are picked up by the scheduler.
         state.runs.recover().await?;
@@ -204,7 +209,19 @@ impl AppState {
         F: for<'a> FnOnce(&'a mut SqliteTransaction<'static>) -> WriteTransactionFuture<'a, T>,
     {
         let _guard = self.write_lock.lock().await;
-        run_write_tx(&self.pool, operation).await
+        let value = run_write_tx(&self.pool, operation).await?;
+        // Signals the cross-process watcher that the board changed. It runs
+        // after the commit as an autocommit statement: a failure here only
+        // costs a missed live refresh, so the write must not report failure.
+        // Run log rows bypass this path on purpose, so the revision tracks
+        // board-visible writes only.
+        if let Err(error) = query("UPDATE board_revision SET revision = revision + 1 WHERE id = 1")
+            .execute(&self.pool)
+            .await
+        {
+            tracing::warn!(%error, "failed to bump the board revision");
+        }
+        Ok(value)
     }
 
     /// Returns the configuration used by this application instance.

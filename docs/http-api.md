@@ -33,8 +33,9 @@ cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 - token 未通过参数或环境变量提供时，服务器会在数据库同目录创建 `api-token`
   （Unix 权限 `0600`）并复用；token 不会写入日志。
 - 默认数据库是工作目录下的 `lighthouse-task-board.db`，token 文件即工作目录下的 `api-token`。
-- 数据库使用 WAL、`busy_timeout = 5s`，可与桌面应用同时打开同一文件；但两个进程的事件总线
-  相互独立，桌面窗口不会收到另一个进程产生的 SSE 更新，需要刷新页面。
+- 数据库使用 WAL、`busy_timeout = 5s`，可与桌面应用同时打开同一文件。两个进程的事件总线
+  相互独立，但桌面进程会轮询共享数据库的看板版本号，并在另一个进程写入时向看板推送
+  `board.changed`（约 2 秒内），不需要刷新页面。
 
 ### 1.3 鉴权
 
@@ -613,16 +614,26 @@ data: {"issues": [任务对象], "runs": [queued/running 运行对象]}
 event: issue.updated
 data: {"issue": 任务对象}
 
+event: comment.updated
+data: {"issue_id":"...","comment": 评论对象}
+
 event: run.updated
 data: {"run": 运行对象}
 
 event: run.log
 data: {"run_id":"...","seq":7,"kind":"assistant","payload":{},"created_at":"..."}
 
+event: board.changed
+data: {"revision":12}
+
 event: resync
 data: {"skipped":12}
 ```
 
+- `issue.updated` 在任务创建、编辑、移动、批量更新和归档后发送；`comment.updated` 在评论新建、
+  编辑、删除后发送。
+- `board.changed` 表示另一个进程写入了共享数据库（桌面应用与独立 `server` 同时运行），
+  `revision` 单调递增；客户端应重新拉取看板状态。
 - `resync` 表示客户端消费过慢、已有事件被丢弃，应重新拉取状态后继续读取。
 - 浏览器的 `EventSource` 无法附加 Bearer 头，前端通过 `fetch` 读取并自行解析 SSE 帧；
   其他本地 agent 同理，使用 `fetch`/curl 而不是 `EventSource`。

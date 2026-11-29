@@ -11,13 +11,14 @@ use std::{
 
 use anyhow::{Context, bail};
 use sqlx::{
+    connection::Connection,
     migrate::{Migrate, Migrator},
     query::query,
     query_scalar::query_scalar,
 };
 use sqlx_sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-    SqliteTransaction,
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions,
+    SqliteSynchronous, SqliteTransaction,
 };
 use time::OffsetDateTime;
 
@@ -173,6 +174,35 @@ where
             Err(error)
         }
     }
+}
+
+/// Opens a connection for the cross-process board watcher.
+///
+/// The watcher holds this connection for the lifetime of the process, so it is
+/// opened outside the pool and never borrows one of its slots. In-memory
+/// databases are not shared with other processes, so they return `None`.
+pub(crate) async fn open_monitor_connection(
+    database_url: &str,
+) -> anyhow::Result<Option<SqliteConnection>> {
+    let options = SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(false)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(5));
+    let database_path = options.get_filename().to_path_buf();
+    if is_in_memory_database(database_url, &database_path) {
+        return Ok(None);
+    }
+
+    let connection = SqliteConnection::connect_with(&options).await?;
+    Ok(Some(connection))
+}
+
+/// Reads the board revision bumped by [`crate::AppState::with_write_tx`].
+pub(crate) async fn board_revision(connection: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    query_scalar::<_, i64>("SELECT revision FROM board_revision WHERE id = 1")
+        .fetch_one(&mut *connection)
+        .await
 }
 
 async fn backup_database(pool: &DatabasePool, database_path: &Path) -> anyhow::Result<PathBuf> {

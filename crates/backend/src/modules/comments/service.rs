@@ -48,6 +48,18 @@ fn field_error(field: &str, code: &str) -> AppError {
     AppError::Validation { fields }
 }
 
+/// Publishes a comment change so open timelines reload.
+///
+/// The payload names the issue too, so a client can skip the event when that
+/// panel is closed.
+fn publish_comment(state: &AppState, tenant: TenantId, comment: &Comment) {
+    state.events().publish(
+        tenant,
+        "comment.updated",
+        serde_json::json!({ "issue_id": comment.issue_id, "comment": comment }),
+    );
+}
+
 fn now_rfc3339() -> Result<String, AppError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -129,7 +141,7 @@ pub async fn create(
     let body = body.ok_or_else(|| missing_field("body"))?;
     let issue_id = issue_id.to_owned();
 
-    state
+    let comment = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -170,7 +182,9 @@ pub async fn create(
                 Ok(repo::row_to_comment(row))
             })
         })
-        .await
+        .await?;
+    publish_comment(state, tenant, &comment);
+    Ok(comment)
 }
 
 /// Replaces a comment body. Re-submitting the same body is a no-op.
@@ -192,7 +206,7 @@ pub async fn update(
     errors.finish()?;
 
     let id = id.to_owned();
-    state
+    let comment = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -219,13 +233,15 @@ pub async fn update(
                 }
             })
         })
-        .await
+        .await?;
+    publish_comment(state, tenant, &comment);
+    Ok(comment)
 }
 
 /// Deletes a comment and its direct replies.
 pub async fn delete(state: &AppState, tenant: TenantId, id: &str) -> Result<Comment, AppError> {
     let id = id.to_owned();
-    state
+    let comment = state
         .with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -242,5 +258,7 @@ pub async fn delete(state: &AppState, tenant: TenantId, id: &str) -> Result<Comm
                 Ok(current)
             })
         })
-        .await
+        .await?;
+    publish_comment(state, tenant, &comment);
+    Ok(comment)
 }
