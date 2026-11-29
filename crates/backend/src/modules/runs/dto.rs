@@ -1,6 +1,7 @@
 //! Request and response shapes for the Run API.
 
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 /// Deserializer for a repeatable filter parameter.
 ///
@@ -40,6 +41,39 @@ pub struct ListRunsQuery {
     /// Restrict the history to one or more statuses.
     #[serde(default, deserialize_with = "deserialize_list")]
     pub status: Option<Vec<String>>,
+}
+
+/// Query string accepted by `GET /api/runs/{id}/events`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListRunEventsQuery {
+    /// Return only events with a sequence number greater than this value.
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+}
+
+/// One persisted run event.
+#[derive(Clone, Debug, Serialize)]
+pub struct RunEventRecord {
+    /// Run the event belongs to.
+    pub run_id: String,
+    /// Dense per-run sequence number, starting at 1.
+    pub seq: i64,
+    /// Event kind (`init`, `assistant`, `tool_result`, `delta`, `result`,
+    /// `stderr`, `raw`, `warning`).
+    pub kind: String,
+    /// Redacted JSON payload.
+    pub payload: Value,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+}
+
+/// Event replay response.
+#[derive(Debug, Serialize)]
+pub struct RunEventList {
+    /// Matching events, oldest first.
+    pub items: Vec<RunEventRecord>,
+    /// Number of events in `items`.
+    pub total: i64,
 }
 
 /// Full run representation returned by the API.

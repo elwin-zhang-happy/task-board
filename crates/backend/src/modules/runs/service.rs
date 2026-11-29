@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use serde_json::json;
 use sqlx_sqlite::SqliteTransaction;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
@@ -21,12 +22,15 @@ use uuid::Uuid;
 use crate::{
     modules::{
         agents::{cli, repo as agent_repo, repo::AgentRow},
+        issues::{repo as issue_repo, service as issue_service},
         runs::{
-            dto::{ListRunsQuery, Run, RunList, is_run_status},
+            dto::{ListRunsQuery, Run, RunEventList, RunEventRecord, RunList, is_run_status},
+            event_repo,
             executor::{
                 HoldExecutor, RunContext, RunExecutor, RunFuture, RunOutcome, RunOutcomeKind,
             },
             repo::{self, FinishRun, NewRun, RunIssue, RunRow},
+            stream::EventBus,
         },
     },
     platform::{
@@ -72,6 +76,7 @@ pub struct RunService {
     pool: DatabasePool,
     write_lock: Arc<Mutex<()>>,
     executor: Arc<dyn RunExecutor>,
+    events: EventBus,
     wake: Notify,
     started: AtomicBool,
     stopping: AtomicBool,
@@ -98,11 +103,13 @@ impl RunService {
         pool: DatabasePool,
         write_lock: Arc<Mutex<()>>,
         executor: Arc<dyn RunExecutor>,
+        events: EventBus,
     ) -> Arc<Self> {
         Arc::new(Self {
             pool,
             write_lock,
             executor,
+            events,
             wake: Notify::new(),
             started: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -114,7 +121,12 @@ impl RunService {
 
     /// Creates the scheduler with the placeholder executor used until V1.1-03.
     pub fn with_hold_executor(pool: DatabasePool, write_lock: Arc<Mutex<()>>) -> Arc<Self> {
-        Self::new(pool, write_lock, Arc::new(HoldExecutor))
+        Self::new(
+            pool,
+            write_lock,
+            Arc::new(HoldExecutor),
+            EventBus::default(),
+        )
     }
 
     /// Starts the worker loop once per process.
@@ -231,6 +243,9 @@ impl RunService {
             })
             .await?;
 
+        // Publish before waking the worker so a queued snapshot cannot arrive
+        // after the running one.
+        self.publish_run(tenant, &run);
         self.start();
         self.wake.notify_one();
         Ok(run)
@@ -259,6 +274,35 @@ impl RunService {
             .await?
             .map(repo::row_to_run)
             .ok_or(AppError::NotFound { resource: "run" })
+    }
+
+    /// Replays persisted events after `after_seq`, scoped to the tenant.
+    pub async fn events(
+        &self,
+        tenant: TenantId,
+        run_id: &str,
+        after_seq: i64,
+    ) -> Result<RunEventList, AppError> {
+        if repo::get(&self.pool, tenant, run_id).await?.is_none() {
+            return Err(AppError::NotFound { resource: "run" });
+        }
+
+        let rows = event_repo::list_after(&self.pool, tenant, run_id, after_seq).await?;
+        let items = rows
+            .into_iter()
+            .map(|row| RunEventRecord {
+                run_id: row.run_id,
+                seq: row.seq,
+                kind: row.kind,
+                payload: serde_json::from_str::<serde_json::Value>(&row.payload)
+                    .unwrap_or_else(|_| serde_json::Value::String(row.payload.clone())),
+                created_at: row.created_at,
+            })
+            .collect::<Vec<_>>();
+        let total = i64::try_from(items.len())
+            .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))?;
+
+        Ok(RunEventList { items, total })
     }
 
     /// Cancels a run. Terminal runs are returned unchanged (idempotent).
@@ -301,6 +345,10 @@ impl RunService {
                 })
             })
             .await?;
+
+        // Publish the cancellation request before the executor can publish the
+        // terminal state, so SSE clients never see updates out of order.
+        self.publish_run(tenant, &run);
 
         if running {
             self.start();
@@ -465,8 +513,15 @@ impl RunService {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), AppError> {
         let Some(started) = self.promote(&row, tenant, &agent).await? else {
+            // The run may have failed while still queued; publish its terminal
+            // row so SSE clients do not keep a stale queued badge.
+            self.publish_run_by_id(tenant, &row.id).await;
             return Ok(());
         };
+
+        let published = repo::row_to_run(started.run.clone());
+        self.publish_run(tenant, &published);
+        self.publish_issue(tenant, &started.run.issue_id).await;
 
         let outcome = self.execute(&started, tenant, &agent, cancel_rx).await;
         self.finalize(tenant, &started.run.id, outcome).await?;
@@ -697,120 +752,147 @@ impl RunService {
         outcome: RunOutcome,
     ) -> Result<Option<Run>, AppError> {
         let run_id = run_id.to_owned();
-        self.with_write_tx(|tx| {
-            Box::pin(async move {
-                let conn = &mut **tx;
-                let Some(run) = repo::get_in(conn, tenant, &run_id).await? else {
-                    return Ok(None);
-                };
-                if run.status != "running" {
-                    return Ok(None);
-                }
+        let finished = self
+            .with_write_tx(|tx| {
+                Box::pin(async move {
+                    let conn = &mut **tx;
+                    let Some(run) = repo::get_in(conn, tenant, &run_id).await? else {
+                        return Ok(None);
+                    };
+                    if run.status != "running" {
+                        return Ok(None);
+                    }
 
-                let now = now_rfc3339()?;
-                let cancelled =
-                    run.cancel_requested_at.is_some() || outcome.kind == RunOutcomeKind::Cancelled;
-                let (status, error_code, error_message, restore_status) = if cancelled {
-                    (
-                        "cancelled",
-                        Some(
-                            outcome
-                                .error_code
-                                .clone()
-                                .unwrap_or_else(|| "cancelled".to_owned()),
-                        ),
-                        Some(
-                            outcome
-                                .error_message
-                                .clone()
-                                .unwrap_or_else(|| "run was cancelled".to_owned()),
-                        ),
-                        true,
-                    )
-                } else {
-                    match outcome.kind {
-                        RunOutcomeKind::Succeeded => ("succeeded", None, None, false),
-                        RunOutcomeKind::TimedOut => (
-                            "failed",
-                            Some("timeout".to_owned()),
-                            Some("run exceeded the configured timeout".to_owned()),
-                            true,
-                        ),
-                        RunOutcomeKind::Failed | RunOutcomeKind::Cancelled => (
-                            "failed",
+                    let now = now_rfc3339()?;
+                    let cancelled = run.cancel_requested_at.is_some()
+                        || outcome.kind == RunOutcomeKind::Cancelled;
+                    let (status, error_code, error_message, restore_status) = if cancelled {
+                        (
+                            "cancelled",
                             Some(
                                 outcome
                                     .error_code
                                     .clone()
-                                    .unwrap_or_else(|| "exit_nonzero".to_owned()),
+                                    .unwrap_or_else(|| "cancelled".to_owned()),
                             ),
-                            outcome.error_message.clone(),
-                            false,
-                        ),
-                    }
-                };
-
-                let finished = repo::finish(
-                    conn,
-                    tenant,
-                    &run_id,
-                    &FinishRun {
-                        status,
-                        exit_code: outcome.exit_code,
-                        error_code: error_code.as_deref(),
-                        error_message: error_message.as_deref(),
-                        cost_usd: outcome.cost_usd,
-                        session_id: outcome.session_id.as_deref(),
-                        worktree_path: outcome.worktree_path.as_deref(),
-                        branch: outcome.branch.as_deref(),
-                        now: &now,
-                    },
-                )
-                .await?;
-                let Some(finished) = finished else {
-                    return Ok(None);
-                };
-
-                let transitioned = if restore_status {
-                    match finished.previous_status.as_deref() {
-                        Some(previous) if previous != "in_progress" => {
-                            repo::leave_in_progress(
-                                conn,
-                                tenant,
-                                &finished.issue_id,
-                                previous,
-                                &now,
-                            )
-                            .await?
-                        }
-                        // The issue was already in progress before the run;
-                        // there is no earlier state to restore.
-                        Some(_) | None => true,
-                    }
-                } else {
-                    let target = if outcome.kind == RunOutcomeKind::Succeeded {
-                        "in_review"
+                            Some(
+                                outcome
+                                    .error_message
+                                    .clone()
+                                    .unwrap_or_else(|| "run was cancelled".to_owned()),
+                            ),
+                            true,
+                        )
                     } else {
-                        "blocked"
+                        match outcome.kind {
+                            RunOutcomeKind::Succeeded => ("succeeded", None, None, false),
+                            RunOutcomeKind::TimedOut => (
+                                "failed",
+                                Some("timeout".to_owned()),
+                                Some("run exceeded the configured timeout".to_owned()),
+                                true,
+                            ),
+                            RunOutcomeKind::Failed | RunOutcomeKind::Cancelled => (
+                                "failed",
+                                Some(
+                                    outcome
+                                        .error_code
+                                        .clone()
+                                        .unwrap_or_else(|| "exit_nonzero".to_owned()),
+                                ),
+                                outcome.error_message.clone(),
+                                false,
+                            ),
+                        }
                     };
-                    repo::leave_in_progress(conn, tenant, &finished.issue_id, target, &now).await?
-                };
 
-                if !transitioned {
-                    insert_comment(
+                    let finished = repo::finish(
                         conn,
                         tenant,
+                        &run_id,
+                        &FinishRun {
+                            status,
+                            exit_code: outcome.exit_code,
+                            error_code: error_code.as_deref(),
+                            error_message: error_message.as_deref(),
+                            cost_usd: outcome.cost_usd,
+                            session_id: outcome.session_id.as_deref(),
+                            worktree_path: outcome.worktree_path.as_deref(),
+                            branch: outcome.branch.as_deref(),
+                            now: &now,
+                        },
+                    )
+                    .await?;
+                    let Some(finished) = finished else {
+                        return Ok(None);
+                    };
+
+                    let transitioned = if restore_status {
+                        match finished.previous_status.as_deref() {
+                            Some(previous) if previous != "in_progress" => {
+                                repo::leave_in_progress(
+                                    conn,
+                                    tenant,
+                                    &finished.issue_id,
+                                    previous,
+                                    &now,
+                                )
+                                .await?
+                            }
+                            // The issue was already in progress before the run;
+                            // there is no earlier state to restore.
+                            Some(_) | None => true,
+                        }
+                    } else {
+                        let target = if outcome.kind == RunOutcomeKind::Succeeded {
+                            "in_review"
+                        } else {
+                            "blocked"
+                        };
+                        repo::leave_in_progress(conn, tenant, &finished.issue_id, target, &now)
+                            .await?
+                    };
+
+                    if !transitioned {
+                        insert_comment(
+                            conn,
+                            tenant,
+                            &finished.issue_id,
+                            "运行已结束，但任务状态已被修改或归档，未覆盖当前状态。",
+                            &now,
+                        )
+                        .await?;
+                    }
+
+                    let agent_name = agent_repo::get_in(conn, tenant, &finished.agent_id)
+                        .await?
+                        .map(|agent| agent.name)
+                        .unwrap_or_else(|| "智能体".to_owned());
+                    let body = build_run_comment(&finished, &outcome, transitioned);
+                    let metadata = run_comment_metadata(&finished, &outcome).to_string();
+                    repo::insert_agent_comment(
+                        conn,
+                        tenant,
+                        &Uuid::now_v7().to_string(),
                         &finished.issue_id,
-                        "运行已结束，但任务状态已被修改或归档，未覆盖当前状态。",
+                        &agent_name,
+                        &body,
+                        Some(&metadata),
                         &now,
                     )
                     .await?;
-                }
 
-                Ok(Some(repo::row_to_run(finished)))
+                    Ok(Some(repo::row_to_run(finished)))
+                })
             })
-        })
-        .await
+            .await?;
+
+        if let Some(run) = &finished {
+            self.publish_run(tenant, run);
+            self.publish_issue(tenant, &run.issue_id).await;
+        }
+
+        Ok(finished)
     }
 
     /// Fails a queued run that cannot start at all.
@@ -823,6 +905,7 @@ impl RunService {
     ) -> Result<(), AppError> {
         let run_id = row.id.clone();
         let issue_id = row.issue_id.clone();
+        let published_run_id = run_id.clone();
         self.with_write_tx(|tx| {
             Box::pin(async move {
                 let conn = &mut **tx;
@@ -836,7 +919,10 @@ impl RunService {
                 Ok(())
             })
         })
-        .await
+        .await?;
+
+        self.publish_run_by_id(tenant, &published_run_id).await;
+        Ok(())
     }
 
     /// Cancels a running row whose task is gone (for example, a row written by
@@ -913,6 +999,40 @@ impl RunService {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Publishes a run snapshot to SSE subscribers.
+    fn publish_run(&self, tenant: TenantId, run: &Run) {
+        self.events
+            .publish(tenant, "run.updated", json!({ "run": run }));
+    }
+
+    /// Loads and publishes one run by id, when it still exists.
+    async fn publish_run_by_id(&self, tenant: TenantId, run_id: &str) {
+        if let Ok(Some(row)) = repo::get(&self.pool, tenant, run_id).await {
+            self.publish_run(tenant, &repo::row_to_run(row));
+        }
+    }
+
+    /// Publishes the current full issue state to SSE subscribers.
+    async fn publish_issue(&self, tenant: TenantId, issue_id: &str) {
+        let Ok(Some(row)) = issue_repo::get(&self.pool, tenant, issue_id).await else {
+            return;
+        };
+        let Ok(mut conn) = self.pool.acquire().await else {
+            return;
+        };
+        match issue_service::hydrate_issues(&mut conn, tenant, vec![row]).await {
+            Ok(mut issues) => {
+                if let Some(issue) = issues.pop() {
+                    self.events
+                        .publish(tenant, "issue.updated", json!({ "issue": issue }));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, issue_id, "failed to load issue for SSE");
+            }
         }
     }
 
@@ -1089,4 +1209,116 @@ async fn insert_comment(
     )
     .await?;
     Ok(())
+}
+
+/// Builds the agent comment written when a run reaches a terminal status.
+fn build_run_comment(run: &RunRow, outcome: &RunOutcome, transitioned: bool) -> String {
+    let mut lines = Vec::new();
+
+    match outcome.kind {
+        RunOutcomeKind::Succeeded => {
+            lines.push("运行成功。".to_owned());
+            if let Some(branch) = run.branch.as_deref() {
+                lines.push(format!("- 分支：{branch}"));
+            }
+            if let Some(artifacts) = outcome.artifacts.as_ref() {
+                match (artifacts.commit.as_deref(), artifacts.patch_path.as_deref()) {
+                    (Some(commit), _) => lines.push(format!("- 改动：已提交 `{commit}`")),
+                    (None, Some(patch)) => {
+                        lines.push(format!("- 改动：补丁已保存到 `{patch}`"));
+                    }
+                    (None, None) => lines.push("- 改动：无".to_owned()),
+                }
+                if !artifacts.changed_files.is_empty() {
+                    lines.push(format!(
+                        "- 变更文件：{}",
+                        summarize_files(&artifacts.changed_files)
+                    ));
+                }
+            }
+            if let Some(cost) = run.cost_usd {
+                lines.push(format!("- 费用：${cost:.4}"));
+            }
+        }
+        RunOutcomeKind::Failed | RunOutcomeKind::TimedOut => {
+            lines.push(format!(
+                "运行失败（{}）。",
+                run.error_code.as_deref().unwrap_or("exit_nonzero")
+            ));
+            if let Some(message) = run
+                .error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+            {
+                lines.push(message.to_owned());
+            }
+            if let Some(branch) = run.branch.as_deref() {
+                lines.push(format!("- 分支：{branch}"));
+            }
+            if let Some(worktree) = run.worktree_path.as_deref() {
+                lines.push(format!("- worktree：{worktree}"));
+            }
+        }
+        RunOutcomeKind::Cancelled => {
+            lines.push("运行已取消。".to_owned());
+            if let Some(branch) = run.branch.as_deref() {
+                lines.push(format!("- 分支：{branch}"));
+            }
+        }
+    }
+
+    if !transitioned {
+        lines.push("任务状态已被修改或归档，未覆盖当前状态。".to_owned());
+    }
+
+    truncate_comment(&lines.join("\n"))
+}
+
+fn run_comment_metadata(run: &RunRow, outcome: &RunOutcome) -> serde_json::Value {
+    let artifacts = outcome.artifacts.as_ref();
+    json!({
+        "run_id": run.id.clone(),
+        "status": run.status.clone(),
+        "error_code": run.error_code.clone(),
+        "branch": run.branch.clone(),
+        "worktree_path": run.worktree_path.clone(),
+        "cost_usd": run.cost_usd,
+        "commit": artifacts.and_then(|artifacts| artifacts.commit.clone()),
+        "patch_path": artifacts.and_then(|artifacts| artifacts.patch_path.clone()),
+        "changed_files": artifacts
+            .map(|artifacts| {
+                artifacts
+                    .changed_files
+                    .iter()
+                    .take(200)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+fn summarize_files(files: &[String]) -> String {
+    const MAX_FILES: usize = 20;
+    let mut summary = files
+        .iter()
+        .take(MAX_FILES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > MAX_FILES {
+        summary.push_str(&format!(" 等 {} 个", files.len()));
+    }
+    summary
+}
+
+fn truncate_comment(body: &str) -> String {
+    const MAX_CHARS: usize = 20_000;
+    if body.chars().count() <= MAX_CHARS {
+        return body.to_owned();
+    }
+    let mut truncated: String = body.chars().take(MAX_CHARS - 1).collect();
+    truncated.push('…');
+    truncated
 }

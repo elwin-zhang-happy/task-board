@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// One run row as selected by the queries below.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RunRow {
     /// Run identifier.
     pub id: String,
@@ -552,6 +552,38 @@ pub async fn insert_comment(
     .bind(issue_id)
     .bind(author_name)
     .bind(body)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+
+    Ok(())
+}
+
+/// Appends an agent comment with run metadata inside a write transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_agent_comment(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    id: &str,
+    issue_id: &str,
+    author_name: &str,
+    body: &str,
+    metadata: Option<&str>,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    query(
+        "INSERT INTO issue_comment \
+         (id, tenant_id, issue_id, parent_id, author_type, author_name, body, metadata, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, NULL, 'agent', ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(tenant.to_string())
+    .bind(issue_id)
+    .bind(author_name)
+    .bind(body)
+    .bind(metadata)
     .bind(now)
     .bind(now)
     .execute(&mut *conn)

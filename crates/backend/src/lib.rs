@@ -30,7 +30,7 @@ use tower_http::{catch_panic::CatchPanicLayer, cors::CorsLayer};
 
 use crate::{
     modules::runs::{
-        ClaudeRuntime, CleanupPolicy, NullEventSink, RunService, WorktreeManager,
+        ClaudeRuntime, CleanupPolicy, EventBus, RunEventStore, RunService, WorktreeManager,
         executor::{HoldExecutor, RunExecutor},
     },
     platform::{
@@ -66,6 +66,8 @@ pub struct AppState {
     pub write_lock: Arc<Mutex<()>>,
     /// Persistent run queue and its in-memory scheduler.
     pub runs: Arc<RunService>,
+    /// Broadcast bus behind the SSE stream.
+    events: EventBus,
     config: AppConfig,
 }
 
@@ -89,14 +91,31 @@ impl AppState {
         api_token: ApiToken,
         executor: Arc<dyn RunExecutor>,
     ) -> Self {
+        Self::with_executor_and_events(config, pool, api_token, executor, EventBus::default())
+    }
+
+    /// Creates application state with a caller-supplied executor and event bus.
+    pub fn with_executor_and_events(
+        config: AppConfig,
+        pool: DatabasePool,
+        api_token: ApiToken,
+        executor: Arc<dyn RunExecutor>,
+        events: EventBus,
+    ) -> Self {
         let write_lock = Arc::new(Mutex::new(()));
-        let runs = RunService::new(pool.clone(), Arc::clone(&write_lock), executor);
+        let runs = RunService::new(
+            pool.clone(),
+            Arc::clone(&write_lock),
+            executor,
+            events.clone(),
+        );
         Self {
             pool,
             api_token,
             local_tenant: LOCAL_TENANT_ID,
             write_lock,
             runs,
+            events,
             config,
         }
     }
@@ -123,13 +142,15 @@ impl AppState {
         let data_dir = config.data_dir();
         let pool = initialize_database(config.database_url()).await?;
 
+        let events = EventBus::default();
+        let sink = RunEventStore::new(pool.clone(), events.clone());
         let worktrees = WorktreeManager::new(data_dir);
         let runtime = Arc::new(ClaudeRuntime::new(
             worktrees,
             worktree_cleanup_policy(),
-            Arc::new(NullEventSink),
+            sink,
         ));
-        let state = Self::with_executor(config, pool, token, runtime.clone());
+        let state = Self::with_executor_and_events(config, pool, token, runtime.clone(), events);
         // Runs left `running` by a previous process are reconciled before the
         // API starts serving; queued runs are picked up by the scheduler.
         state.runs.recover().await?;
@@ -181,6 +202,11 @@ impl AppState {
     pub fn config(&self) -> &AppConfig {
         &self.config
     }
+
+    /// Returns the SSE event bus.
+    pub fn events(&self) -> &EventBus {
+        &self.events
+    }
 }
 
 impl fmt::Debug for AppState {
@@ -192,6 +218,7 @@ impl fmt::Debug for AppState {
             .field("local_tenant", &self.local_tenant)
             .field("write_lock", &self.write_lock)
             .field("runs", &self.runs)
+            .field("events", &"EventBus")
             .field("config", &self.config)
             .finish()
     }

@@ -8,6 +8,7 @@
 
 use std::{future::Future, pin::Pin};
 
+use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::platform::tenant::TenantId;
@@ -64,6 +65,19 @@ pub enum RunOutcomeKind {
     TimedOut,
 }
 
+/// Where a successful run's changes were made durable.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RunArtifacts {
+    /// Commit created by the runtime.
+    pub commit: Option<String>,
+    /// Patch exported when committing failed.
+    pub patch_path: Option<String>,
+    /// Files changed relative to the worktree's base HEAD.
+    pub changed_files: Vec<String>,
+    /// Human-readable persistence detail.
+    pub detail: String,
+}
+
 /// Details reported by an executor when its run ends.
 #[derive(Debug)]
 pub struct RunOutcome {
@@ -83,6 +97,8 @@ pub struct RunOutcome {
     pub worktree_path: Option<String>,
     /// Git branch created by the runtime.
     pub branch: Option<String>,
+    /// Persisted change summary, for the finalize comment.
+    pub artifacts: Option<RunArtifacts>,
 }
 
 impl RunOutcome {
@@ -97,6 +113,7 @@ impl RunOutcome {
             session_id: None,
             worktree_path: None,
             branch: None,
+            artifacts: None,
         }
     }
 
@@ -111,6 +128,7 @@ impl RunOutcome {
             session_id: None,
             worktree_path: None,
             branch: None,
+            artifacts: None,
         }
     }
 
@@ -125,6 +143,7 @@ impl RunOutcome {
             session_id: None,
             worktree_path: None,
             branch: None,
+            artifacts: None,
         }
     }
 
@@ -139,6 +158,7 @@ impl RunOutcome {
             session_id: None,
             worktree_path: None,
             branch: None,
+            artifacts: None,
         }
     }
 }

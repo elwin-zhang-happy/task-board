@@ -9,7 +9,10 @@ use axum::{
 
 use crate::{
     AppState,
-    modules::runs::dto::{ListRunsQuery, Run, RunList, TriggerRun},
+    modules::runs::{
+        dto::{ListRunEventsQuery, ListRunsQuery, Run, RunEventList, RunList, TriggerRun},
+        stream,
+    },
     platform::{
         error::AppError,
         extract::{ApiJson, ApiQuery},
@@ -24,6 +27,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/runs", get(list))
         .route("/api/runs/{id}", get(get_one))
         .route("/api/runs/{id}/cancel", post(cancel))
+        .route("/api/runs/{id}/events", get(list_events))
+        .route("/api/events/stream", get(stream::events_stream))
 }
 
 async fn trigger(
@@ -60,6 +65,22 @@ async fn cancel(
     Ok(Json(state.runs.cancel(tenant, &id).await?))
 }
 
+async fn list_events(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    ApiQuery(query): ApiQuery<ListRunEventsQuery>,
+) -> Result<Json<RunEventList>, AppError> {
+    let after_seq = query.after_seq.unwrap_or(0);
+    if after_seq < 0 {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("after_seq".to_owned(), "invalid".to_owned());
+        return Err(AppError::Validation { fields });
+    }
+
+    Ok(Json(state.runs.events(tenant, &id, after_seq).await?))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
@@ -78,7 +99,9 @@ mod tests {
     use super::*;
     use crate::{
         AppState,
-        modules::runs::executor::{RunContext, RunExecutor, RunFuture, RunOutcome, RunOutcomeKind},
+        modules::runs::executor::{
+            RunArtifacts, RunContext, RunExecutor, RunFuture, RunOutcome, RunOutcomeKind,
+        },
         platform::{
             auth::ApiToken,
             config::AppConfig,
@@ -174,6 +197,32 @@ mod tests {
         }
     }
 
+    /// Reports a branch, commit, and changed files for the finalize comment.
+    struct SucceedingArtifactsExecutor;
+
+    impl RunExecutor for SucceedingArtifactsExecutor {
+        fn execute(&self, _context: RunContext) -> RunFuture {
+            Box::pin(async {
+                RunOutcome {
+                    kind: RunOutcomeKind::Succeeded,
+                    exit_code: Some(0),
+                    error_code: None,
+                    error_message: None,
+                    cost_usd: Some(0.01),
+                    session_id: Some("sess-comment".to_owned()),
+                    worktree_path: Some("/tmp/run-worktree".to_owned()),
+                    branch: Some("agent/TASK-42-test".to_owned()),
+                    artifacts: Some(RunArtifacts {
+                        commit: Some("abc123".to_owned()),
+                        patch_path: None,
+                        changed_files: vec!["src/lib.rs".to_owned(), "README.md".to_owned()],
+                        detail: "committed changes".to_owned(),
+                    }),
+                }
+            })
+        }
+    }
+
     /// Reports details a real runtime would have collected before timing out.
     struct WorktreeOutcomeExecutor;
 
@@ -197,6 +246,7 @@ mod tests {
                     session_id: None,
                     worktree_path: Some("/tmp/run-worktree".to_owned()),
                     branch: Some("agent/TASK-1-test".to_owned()),
+                    artifacts: None,
                 }
             })
         }
@@ -667,6 +717,18 @@ mod tests {
             "todo",
             "cancelling restores the status captured at trigger time"
         );
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue).await;
+        assert!(
+            comments["items"]
+                .as_array()
+                .expect("comments should be an array")
+                .iter()
+                .any(|comment| comment["author_type"] == "agent"
+                    && comment["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains("运行已取消"))),
+            "cancel must leave an agent note: {comments}"
+        );
     }
 
     #[tokio::test]
@@ -763,6 +825,61 @@ mod tests {
             issue_status(&app, LOCAL_TENANT_ID, &issue).await,
             "in_review"
         );
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue).await;
+        assert!(
+            comments["items"]
+                .as_array()
+                .expect("comments should be an array")
+                .iter()
+                .any(|comment| comment["author_type"] == "agent"
+                    && comment["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains("运行成功"))),
+            "success must leave an agent summary: {comments}"
+        );
+    }
+
+    #[tokio::test]
+    async fn success_comment_reports_branch_commit_and_changed_files() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) =
+            test_support::state_with_executor(Arc::new(SucceedingArtifactsExecutor)).await;
+        let mut updates = state.events().subscribe();
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Ship it", Some("todo")).await;
+
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["succeeded"]).await;
+
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue).await;
+        let summary = comments["items"]
+            .as_array()
+            .expect("comments should be an array")
+            .iter()
+            .filter(|comment| comment["author_type"] == "agent")
+            .filter_map(|comment| comment["body"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(summary.contains("运行成功"), "{summary}");
+        assert!(summary.contains("agent/TASK-42-test"), "{summary}");
+        assert!(summary.contains("abc123"), "{summary}");
+        assert!(summary.contains("src/lib.rs"), "{summary}");
+        assert!(summary.contains("$0.0100"), "{summary}");
+        assert_ne!(issue_status(&app, LOCAL_TENANT_ID, &issue).await, "done");
+
+        let mut names = Vec::new();
+        while let Ok(Ok(event)) =
+            tokio::time::timeout(Duration::from_millis(100), updates.recv()).await
+        {
+            names.push(event.name);
+            if names.len() >= 20 {
+                break;
+            }
+        }
+        assert!(names.contains(&"run.updated".to_owned()), "{names:?}");
+        assert!(names.contains(&"issue.updated".to_owned()), "{names:?}");
     }
 
     #[tokio::test]
@@ -779,6 +896,18 @@ mod tests {
         let failed = wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["failed"]).await;
         assert_eq!(failed["error_code"], "exit_nonzero");
         assert_eq!(issue_status(&app, LOCAL_TENANT_ID, &issue).await, "blocked");
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue).await;
+        let summary = comments["items"]
+            .as_array()
+            .expect("comments should be an array")
+            .iter()
+            .filter(|comment| comment["author_type"] == "agent")
+            .filter_map(|comment| comment["body"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(summary.contains("运行失败（exit_nonzero）"), "{summary}");
+        assert!(summary.contains("the agent failed"), "{summary}");
+        assert_ne!(issue_status(&app, LOCAL_TENANT_ID, &issue).await, "done");
     }
 
     #[tokio::test]
@@ -1018,10 +1147,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replays_run_events_after_a_cursor() {
+        let fixture = Fixture::new();
+        let (temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state.clone());
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Replay").await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let id = run_id(&run);
+
+        for (seq, kind, payload) in [
+            (1_i64, "init", json!({ "session_id": "sess" })),
+            (2, "assistant", json!({ "text": "hello" })),
+            (3, "result", json!({ "is_error": false })),
+        ] {
+            query(
+                "INSERT INTO run_event \
+                 (tenant_id, run_id, seq, kind, payload, created_at) \
+                 VALUES (?, ?, ?, ?, ?, '2026-11-29T00:00:00Z')",
+            )
+            .bind(LOCAL_TENANT_ID.to_string())
+            .bind(&id)
+            .bind(seq)
+            .bind(kind)
+            .bind(payload.to_string())
+            .execute(&state.pool)
+            .await
+            .expect("event should be inserted");
+        }
+
+        let (code, replay) = send(
+            app.clone(),
+            request(
+                Method::GET,
+                &format!("/api/runs/{id}/events?after_seq=1"),
+                LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "replay failed: {replay}");
+        assert_eq!(replay["total"], 2);
+        assert_eq!(replay["items"][0]["seq"], 2);
+        assert_eq!(replay["items"][0]["kind"], "assistant");
+        assert_eq!(replay["items"][0]["payload"]["text"], "hello");
+        assert_eq!(replay["items"][1]["seq"], 3);
+
+        let (code, error) = send(
+            app.clone(),
+            request(
+                Method::GET,
+                &format!("/api/runs/{id}/events?after_seq=-1"),
+                LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+
+        let (code, cross_tenant) = send(
+            app,
+            request(
+                Method::GET,
+                &format!("/api/runs/{id}/events"),
+                TENANT2,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{cross_tenant}");
+        drop(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn sse_streams_a_snapshot_and_filters_other_tenants() {
+        use axum::http::header;
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt;
+
+        let (_temp_dir, state) = state().await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state.clone());
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/events/stream",
+                LOCAL_TENANT_ID,
+                None,
+            ))
+            .await
+            .expect("SSE should respond");
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content_type.starts_with("text/event-stream"),
+            "{content_type}"
+        );
+
+        let mut body = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .expect("snapshot should arrive")
+            .expect("body should yield")
+            .expect("chunk should be readable");
+        let first = String::from_utf8_lossy(&first);
+        assert!(first.contains("event: snapshot"), "{first}");
+        assert!(first.contains("\"issues\""), "{first}");
+        assert!(first.contains("\"runs\""), "{first}");
+
+        state.events().publish(
+            LOCAL_TENANT_ID,
+            "run.updated",
+            json!({ "run": { "id": "run-live" } }),
+        );
+        let live = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .expect("live event should arrive")
+            .expect("body should yield")
+            .expect("chunk should be readable");
+        let live = String::from_utf8_lossy(&live);
+        assert!(live.contains("event: run.updated"), "{live}");
+        assert!(live.contains("run-live"), "{live}");
+
+        let other = app
+            .oneshot(request(Method::GET, "/api/events/stream", TENANT2, None))
+            .await
+            .expect("second SSE should respond");
+        assert_eq!(other.status(), StatusCode::OK);
+        let mut other_body = other.into_body().into_data_stream();
+        let other_snapshot = tokio::time::timeout(Duration::from_secs(1), other_body.next())
+            .await
+            .expect("second snapshot should arrive")
+            .expect("body should yield")
+            .expect("chunk should be readable");
+        assert!(
+            String::from_utf8_lossy(&other_snapshot).contains("event: snapshot"),
+            "second connection should start with a snapshot"
+        );
+
+        state.events().publish(
+            LOCAL_TENANT_ID,
+            "run.updated",
+            json!({ "run": { "id": "run-private" } }),
+        );
+        let leaked = tokio::time::timeout(Duration::from_millis(200), other_body.next()).await;
+        assert!(leaked.is_err(), "another tenant's event leaked: {leaked:?}");
+    }
+
+    #[tokio::test]
     async fn real_runtime_completes_a_run_through_the_queue() {
         use std::os::unix::fs::PermissionsExt;
 
-        use crate::modules::runs::{ClaudeRuntime, CleanupPolicy, NullEventSink, WorktreeManager};
+        use crate::modules::runs::{
+            ClaudeRuntime, CleanupPolicy, EventBus, RunEventStore, WorktreeManager,
+        };
 
         fn git(repo: &std::path::Path, args: &[&str]) {
             let output = std::process::Command::new("git")
@@ -1052,6 +1339,7 @@ mod tests {
             &cli,
             "#!/bin/sh\n\
              printf 'agent output\\n' > agent-output.txt\n\
+             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n\
              printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0.02}'\n",
         )
         .expect("fake CLI should be written");
@@ -1059,12 +1347,24 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&cli, permissions).expect("fake CLI should be executable");
 
+        let db_temp = tempfile::tempdir().expect("database directory should be created");
+        let pool = crate::platform::db::initialize_database(&test_support::database_url(&db_temp))
+            .await
+            .expect("database should initialize");
+        let events = EventBus::default();
+        let sink = RunEventStore::new(pool.clone(), events.clone());
         let runtime = Arc::new(ClaudeRuntime::new(
             WorktreeManager::new(temp.path().join("data")),
             CleanupPolicy::Never,
-            Arc::new(NullEventSink),
+            sink,
         ));
-        let (_db_temp, state) = test_support::state_with_executor(runtime).await;
+        let state = AppState::with_executor_and_events(
+            AppConfig::default(),
+            pool,
+            ApiToken::from_secret(TOKEN),
+            runtime,
+            events,
+        );
         let app = crate::router(state);
 
         let (code, agent) = send(
@@ -1112,5 +1412,51 @@ mod tests {
             .output()
             .expect("git status should run");
         assert!(status.stdout.is_empty(), "main repo must stay untouched");
+
+        let mut event_items = Vec::new();
+        for _ in 0..100 {
+            let (code, list) = send(
+                app.clone(),
+                request(
+                    Method::GET,
+                    &format!("/api/runs/{id}/events?after_seq=0"),
+                    LOCAL_TENANT_ID,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "event replay failed: {list}");
+            event_items = list["items"]
+                .as_array()
+                .cloned()
+                .expect("events should be an array");
+            if event_items.iter().any(|event| event["kind"] == "result") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(event_items[0]["seq"], 1, "{event_items:?}");
+        assert!(
+            event_items.iter().any(|event| event["kind"] == "assistant"),
+            "stdout events should be persisted: {event_items:?}"
+        );
+        assert!(
+            event_items.iter().any(|event| event["kind"] == "result"),
+            "the result event should be persisted: {event_items:?}"
+        );
+
+        let comments = list_comments(&app, LOCAL_TENANT_ID, &issue).await;
+        assert!(
+            comments["items"]
+                .as_array()
+                .expect("comments should be an array")
+                .iter()
+                .any(|comment| comment["author_type"] == "agent"
+                    && comment["body"].as_str().is_some_and(|body| {
+                        body.contains("运行成功") && body.contains(&branch)
+                    })),
+            "the success comment should mention the run branch: {comments}"
+        );
+        drop(db_temp);
     }
 }

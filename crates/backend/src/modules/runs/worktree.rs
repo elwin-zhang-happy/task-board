@@ -107,11 +107,13 @@ pub struct PersistedChanges {
 pub struct GcReport {
     /// Worktrees removed.
     pub removed: usize,
+    /// Run log directories removed.
+    pub logs_removed: usize,
     /// Worktrees kept because they still had uncommitted changes.
     pub skipped_dirty: usize,
     /// Directories skipped because they are not readable git worktrees.
     pub skipped_invalid: usize,
-    /// Worktrees that could not be removed.
+    /// Worktrees or logs that could not be removed.
     pub failed: usize,
 }
 
@@ -490,46 +492,66 @@ impl WorktreeManager {
             }
 
             let worktrees = tenant_entry.path().join("worktrees");
-            let Ok(mut entries) = tokio::fs::read_dir(&worktrees).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                let Ok(metadata) = entry.metadata().await else {
-                    continue;
-                };
-                if !metadata.is_dir() {
-                    continue;
+            if let Ok(mut entries) = tokio::fs::read_dir(&worktrees).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let path = entry.path();
+                    let Ok(metadata) = entry.metadata().await else {
+                        continue;
+                    };
+                    if !metadata.is_dir() {
+                        continue;
+                    }
+                    if metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH) > cutoff {
+                        continue;
+                    }
+
+                    let Some(clean) = worktree_is_clean(&path).await else {
+                        report.skipped_invalid += 1;
+                        continue;
+                    };
+                    if !clean {
+                        report.skipped_dirty += 1;
+                        continue;
+                    }
+
+                    let Some(repo) = worktree_repo(&path).await else {
+                        report.skipped_invalid += 1;
+                        continue;
+                    };
+
+                    let path_string = path.to_string_lossy().into_owned();
+                    let removed = run_git(&repo, &["worktree", "remove", "--force", &path_string])
+                        .await
+                        .map(|output| output.status.success())
+                        .unwrap_or(false);
+
+                    if removed || tokio::fs::remove_dir_all(&path).await.is_ok() {
+                        report.removed += 1;
+                        repos.insert(repo);
+                    } else {
+                        report.failed += 1;
+                    }
                 }
-                if metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH) > cutoff {
-                    continue;
-                }
+            }
 
-                let Some(clean) = worktree_is_clean(&path).await else {
-                    report.skipped_invalid += 1;
-                    continue;
-                };
-                if !clean {
-                    report.skipped_dirty += 1;
-                    continue;
-                }
-
-                let Some(repo) = worktree_repo(&path).await else {
-                    report.skipped_invalid += 1;
-                    continue;
-                };
-
-                let path_string = path.to_string_lossy().into_owned();
-                let removed = run_git(&repo, &["worktree", "remove", "--force", &path_string])
-                    .await
-                    .map(|output| output.status.success())
-                    .unwrap_or(false);
-
-                if removed || tokio::fs::remove_dir_all(&path).await.is_ok() {
-                    report.removed += 1;
-                    repos.insert(repo);
-                } else {
-                    report.failed += 1;
+            // Raw logs follow the same retention window. They contain no
+            // worktree state, so an expired directory is simply removed.
+            let logs = tenant_entry.path().join("runs");
+            if let Ok(mut entries) = tokio::fs::read_dir(&logs).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let Ok(metadata) = entry.metadata().await else {
+                        continue;
+                    };
+                    if !metadata.is_dir()
+                        || metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH) > cutoff
+                    {
+                        continue;
+                    }
+                    if tokio::fs::remove_dir_all(entry.path()).await.is_ok() {
+                        report.logs_removed += 1;
+                    } else {
+                        report.failed += 1;
+                    }
                 }
             }
         }
@@ -540,6 +562,7 @@ impl WorktreeManager {
 
         tracing::info!(
             removed = report.removed,
+            logs_removed = report.logs_removed,
             skipped_dirty = report.skipped_dirty,
             skipped_invalid = report.skipped_invalid,
             failed = report.failed,
@@ -978,12 +1001,17 @@ mod tests {
             .expect("dirty worktree should be created");
         fs::write(dirty.path.join("uncommitted.txt"), "keep me\n")
             .expect("dirty file should be written");
+        let logs = manager.runs_dir(LOCAL_TENANT_ID, "run-clean");
+        create_private_dir(&logs).expect("run directory should be created");
+        fs::write(logs.join("stderr.log"), "old log\n").expect("log should be written");
 
         let report = manager.gc(Duration::ZERO).await;
 
         assert!(!clean.path.exists(), "clean worktree should be collected");
         assert!(dirty.path.exists(), "dirty worktree must be kept");
+        assert!(!logs.exists(), "expired run logs should be collected");
         assert_eq!(report.removed, 1);
+        assert_eq!(report.logs_removed, 1);
         assert_eq!(report.skipped_dirty, 1);
         git_ok(
             &fixture.repo,

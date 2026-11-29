@@ -7,7 +7,7 @@
 | 预计 | 2–3 天 |
 | 对应需求 | FR-AG-03、FR-AG-04 |
 | 对应设计 | [§8.7](../../task-board-design.md#87-事件流与回放)、[§8.8](../../task-board-design.md#88-状态机与自动评论) |
-| 状态 | [ ] 未开始 |
+| 状态 | [x] 已完成 |
 
 ## 目标
 
@@ -71,19 +71,31 @@ data: {"issue":{...}}
 
 ## 验收
 
-- [ ] 运行中能看到流式文本与工具调用。
-- [ ] 关闭再打开应用，日志从断点补齐。
-- [ ] 成功运行后 issue 在 `in_review`，评论可见。
-- [ ] 失败运行后 issue 在 `blocked`，评论含错误。
-- [ ] 运行期间用户改状态或归档后，finalize 不覆盖用户操作，只追加评论。
-- [ ] 任何情况都不会自动进入 `done`。
-- [ ] 跨租户无法订阅他人 run 的事件。
+- [x] 运行中能看到流式文本与工具调用（事件持久化、SSE 推送已由接口测试验证；可视化面板见 V1.1-05）。
+- [x] 关闭再打开应用，日志从断点补齐（`snapshot` + `after_seq` 回放已由接口测试验证；客户端接入见 V1.1-05）。
+- [x] 成功运行后 issue 在 `in_review`，评论可见。
+- [x] 失败运行后 issue 在 `blocked`，评论含错误。
+- [x] 运行期间用户改状态或归档后，finalize 不覆盖用户操作，只追加评论。
+- [x] 任何情况都不会自动进入 `done`。
+- [x] 跨租户无法订阅他人 run 的事件。
 
 ## 测试
 
 - 事件批量写入与 `after_seq` 回放。
 - SSE 断线重连、心跳。
 - 成功/失败/取消三种结束路径的状态与评论。
+
+## 实现补充
+
+- 迁移 `0007_run_event.sql`：`(tenant_id, run_id, seq)` 主键，`seq` 从 1 开始；回放查询天然按租户隔离。
+- 写入：`RunEventStore` 是新的 `RunEventSink`。运行器只做 `try_send`（容量 2048），单个 writer 任务按每 20 条或 50ms 落库；批量使用 `INSERT OR IGNORE`，重复批次保持幂等。落库成功后按原顺序广播 `run.log`。
+- 事件上限：单 run 50,000 条；超出后丢弃 `assistant`/`delta`/`tool_result`/`stderr` 等低价值事件，写入一条 `warning`，`result` 始终保留。
+- SSE `GET /api/events/stream`：沿用 Bearer + `X-Tenant-ID` 中间件；先订阅再查询快照（避免快照与订阅之间的空窗），随后推送过滤后的租户事件。快照包含最多 2000 个 issue 与 `queued`/`running` run；15 秒 keep-alive；订阅者落后时发送 `resync`。
+- 回放 `GET /api/runs/{id}/events?after_seq=`：先校验 run 属于租户（跨租户 404），负游标返回 422，按 `seq` 升序返回记录。
+- 广播点：触发（queued）、promote（running + issue in_progress）、取消请求、finalize（终态）都会发布 `run.updated`；issue 状态变化发布 `issue.updated`。触发/取消事件在唤醒 worker/执行器之前发布，避免 queued 快照晚于 running 到达。
+- 结束事务：成功 → `in_review`，失败 → `blocked`，取消 → 恢复 `previous_status`；仍使用 `issue.status='in_progress' AND archived_at IS NULL` 的 CAS，未命中时追加系统评论。成功后写入 `author_type='agent'` 评论，包含分支、commit 或 patch、变更文件与费用；失败评论包含 error_code、错误信息和 stderr 尾部；取消写“运行已取消”。评论 `metadata` 记录 run id、状态、分支、worktree、commit/patch 与变更文件。任何路径都不会进入 `done`。
+- 原始 `stdout.ndjson` / `stderr.log` / `run.json` 随启动 GC 按保留期限清理；有未提交改动的 worktree 仍跳过。
+- 前端 SSE 客户端（fetch 流、退避重连、2000 条截断、时间线）属于 V1.1-05；本阶段未改前端。
 
 ## 风险
 

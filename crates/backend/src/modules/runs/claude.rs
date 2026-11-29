@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     modules::runs::{
         events::{RunEvent, RunEventSink},
-        executor::{RunContext, RunExecutor, RunFuture, RunOutcome, RunOutcomeKind},
+        executor::{RunArtifacts, RunContext, RunExecutor, RunFuture, RunOutcome, RunOutcomeKind},
         redact,
         worktree::{
             CleanupPolicy, GcReport, PersistedChanges, Worktree, WorktreeManager, commit_message,
@@ -301,6 +301,7 @@ impl ClaudeRuntime {
                 session_id: Some(session_id),
                 worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
                 branch: Some(worktree.branch.clone()),
+                artifacts: None,
             };
         }
 
@@ -335,6 +336,7 @@ impl ClaudeRuntime {
                 session_id: Some(session_id),
                 worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
                 branch: Some(worktree.branch.clone()),
+                artifacts: Some(artifacts_from(&changes)),
             };
         }
 
@@ -357,6 +359,7 @@ impl ClaudeRuntime {
             session_id: Some(session_id),
             worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
             branch: Some(worktree.branch.clone()),
+            artifacts: Some(artifacts_from(&changes)),
         }
     }
 
@@ -553,6 +556,16 @@ fn cancelled_with(
         session_id,
         worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
         branch: Some(worktree.branch.clone()),
+        artifacts: None,
+    }
+}
+
+fn artifacts_from(changes: &PersistedChanges) -> RunArtifacts {
+    RunArtifacts {
+        commit: changes.commit.clone(),
+        patch_path: changes.patch_path.clone(),
+        changed_files: changes.changed_files.clone(),
+        detail: changes.detail.clone(),
     }
 }
 
