@@ -28,6 +28,10 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 tracing = "0.1"
 
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# jemalloc for desktop and standalone server builds; mobile keeps the system allocator.
+tikv-jemallocator = "0.7"
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"

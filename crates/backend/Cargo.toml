@@ -34,6 +34,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# jemalloc for desktop and standalone server builds; mobile keeps the system allocator.
+tikv-jemallocator = "0.7"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
