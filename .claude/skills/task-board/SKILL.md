@@ -13,6 +13,11 @@ All commands below use `scripts/tb`, a thin curl wrapper that resolves the
 address and credentials once. Drop to plain `curl` only when you need
 something `tb` hides.
 
+For card-workflow requests — file a feature card, read a card's requirements,
+move it to 进行中 / 待验收 / 已完成 — prefer the `task-board-cards` skill. It
+enforces complete acceptance criteria and deliberately offers no archive
+command: a human archives cards.
+
 ## Connect
 
 `tb` resolves each value in this order:

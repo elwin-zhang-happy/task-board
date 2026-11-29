@@ -9,7 +9,21 @@ Task Board is a Tauri 2 desktop application with a Vue 3 and TypeScript frontend
 - `public/`, `docs/`, `refs/`: static assets, project documentation, and read-only references.
 - `dist/`: generated frontend bundle; do not edit manually.
 
-The Axum/SQLite backend described in `docs/` is not yet present. As it is added, keep business rules out of Vue. Do not hand-edit `dist/`, `src-tauri/gen/`, or `src-tauri/target/`.
+The Axum/SQLite backend lives in `crates/backend`; the desktop app and the standalone server share one Router. Keep business rules out of Vue. Do not hand-edit `dist/`, `src-tauri/gen/`, or `src-tauri/target/`.
+
+## Agent Card Workflow
+
+Agents (Claude Code, Codex, other CLIs) drive cards through the local HTTP API.
+The workflow lives in `.claude/skills/task-board-cards/`:
+
+- `SKILL.md` — when to create/read/move a card, and the hard rules.
+- `reference.md` — the card endpoints, fields, and move semantics.
+- `scripts/tbcard` — Python 3 stdlib client (`doctor`, `add`, `show`, `move`,
+  `start`/`test`/`done`, `comment`).
+- `templates/card.md` — description template with acceptance criteria.
+
+Read that `SKILL.md` before creating or moving a card. Cards must carry complete
+acceptance criteria. Never archive or delete cards — a human archives manually.
 
 ## Build, Test, and Development Commands
 

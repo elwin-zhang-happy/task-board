@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""tbcard — Task Board card workflow client for agents.
+
+Read and write cards through the local Task Board HTTP API. Standard library
+only, so it runs wherever Python 3 does.
+
+Card references accept a UUID, "#12", or "12" (the issue number).
+
+Environment:
+  TASK_BOARD_API_URL     e.g. http://127.0.0.1:17820 (skips discovery)
+  TASK_BOARD_PORT        port on 127.0.0.1 (used when API_URL is unset)
+  TASK_BOARD_API_TOKEN   bearer token (else read from an api-token file)
+  TASK_BOARD_TOKEN_FILE  path to a file containing only the token
+  TASK_BOARD_TENANT_ID   tenant uuid (default: the local tenant)
+
+Exit codes: 0 ok, 1 HTTP error, 2 usage/config, 3 unreachable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+DEFAULT_TENANT = "00000000-0000-0000-0000-000000000001"
+DEFAULT_PORTS = range(17820, 17840)
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+STATUS_ALIASES = {
+    "backlog": "backlog",
+    "待办池": "backlog",
+    "待办": "backlog",
+    "todo": "todo",
+    "待开始": "todo",
+    "待做": "todo",
+    "in_progress": "in_progress",
+    "in-progress": "in_progress",
+    "进行中": "in_progress",
+    "执行中": "in_progress",
+    "开始": "in_progress",
+    "in_review": "in_review",
+    "in-review": "in_review",
+    "待验收": "in_review",
+    "测试中": "in_review",
+    "测试": "in_review",
+    "验收": "in_review",
+    "done": "done",
+    "已完成": "done",
+    "完成": "done",
+    "blocked": "blocked",
+    "阻塞": "blocked",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "已取消": "cancelled",
+}
+
+STATUS_NAMES = {
+    "backlog": "待办池",
+    "todo": "待开始",
+    "in_progress": "进行中",
+    "in_review": "待验收",
+    "done": "已完成",
+    "blocked": "阻塞",
+    "cancelled": "已取消",
+}
+
+TEMPLATE = """## 背景
+（为什么要做；现状和问题）
+
+## 目标
+（这个功能完成后，用户/系统能做什么；范围与不做什么）
+
+## 验收标准
+- [ ] （可观察的行为 1：给定…当…则…）
+- [ ] （可观察的行为 2：正常路径）
+- [ ] （失败/边界路径）
+- [ ] （数据或权限约束）
+
+## 验证方式
+（具体命令、测试文件或手动步骤；期望结果）
+"""
+
+CHECKBOX_RE = re.compile(r"^\s{0,3}[-*+]\s+\[[ xX]\]\s+\S", re.M)
+ACCEPTANCE_HEADING_RE = re.compile(
+    r"^\s{0,3}#{1,6}\s.*(验收|acceptance|definition of done|done when)",
+    re.I | re.M,
+)
+
+
+class Config:
+    def __init__(self, base, tenant, token):
+        self.base = base
+        self.tenant = tenant
+        self.token = token
+
+
+CFG = None
+
+
+def die(message, code=1):
+    print(f"tbcard: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- connection
+
+
+def resolve_token():
+    value = os.environ.get("TASK_BOARD_API_TOKEN", "").strip()
+    if value:
+        return value
+
+    candidates = []
+    configured = os.environ.get("TASK_BOARD_TOKEN_FILE", "").strip()
+    if configured:
+        candidates.append(Path(configured))
+
+    # Walk up from the current directory, stopping at the work tree root.
+    current = Path.cwd()
+    for directory in [current, *current.parents]:
+        candidates.append(directory / "api-token")
+        if (directory / ".git").exists():
+            break
+
+    for candidate in candidates:
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            return value
+    return None
+
+
+def _url_ok(url, headers=None, timeout=0.5):
+    try:
+        request = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return 200 <= response.status < 300
+    except Exception:
+        return False
+
+
+def resolve_base(token, tenant):
+    configured = os.environ.get("TASK_BOARD_API_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+
+    port = os.environ.get("TASK_BOARD_PORT", "").strip()
+    if port:
+        return f"http://127.0.0.1:{port}"
+
+    first = None
+    auth_headers = None
+    if token:
+        auth_headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Tenant-ID": tenant,
+            "Accept": "application/json",
+        }
+
+    for candidate_port in DEFAULT_PORTS:
+        base = f"http://127.0.0.1:{candidate_port}"
+        if not _url_ok(f"{base}/api/health"):
+            continue
+        if first is None:
+            first = base
+        if auth_headers and _url_ok(f"{base}/api/meta", auth_headers):
+            return base
+    return first or "http://127.0.0.1:17820"
+
+
+def load_config():
+    tenant = os.environ.get("TASK_BOARD_TENANT_ID", "").strip() or DEFAULT_TENANT
+    token = resolve_token()
+    return Config(resolve_base(token, tenant), tenant, token)
+
+
+def require_token():
+    if not CFG.token:
+        die(
+            "没有找到 API token。\n"
+            "  - 独立服务器会把 token 写到数据库同目录的 api-token（默认仓库根目录）。\n"
+            "  - 或设置 TASK_BOARD_API_TOKEN / TASK_BOARD_TOKEN_FILE。\n"
+            "  - 桌面应用的 token 只在进程内生成，外部 agent 读不到；请用独立服务器。",
+            2,
+        )
+
+
+# ---------------------------------------------------------------------- HTTP
+
+
+def normalize_path(path):
+    if path.startswith("/api/") or path == "/api":
+        return path
+    if path.startswith("/"):
+        return "/api" + path
+    return "/api/" + path
+
+
+def _print_http_error(error):
+    raw = error.read()
+    envelope = {}
+    try:
+        envelope = json.loads(raw).get("error", {})
+    except Exception:
+        pass
+    code = envelope.get("code", "")
+    message = envelope.get("message") or raw.decode("utf-8", "replace")[:500]
+    print(f"tbcard: HTTP {error.code} {code} — {message}".rstrip(), file=sys.stderr)
+    fields = envelope.get("fields")
+    if fields:
+        print(
+            "  字段: " + ", ".join(f"{key}={value}" for key, value in fields.items()),
+            file=sys.stderr,
+        )
+    request_id = envelope.get("request_id")
+    if request_id:
+        print(f"  request_id: {request_id}", file=sys.stderr)
+    if error.code == 401:
+        print("  检查 TASK_BOARD_API_TOKEN 或 api-token 文件。", file=sys.stderr)
+    if error.code == 409:
+        print("  重新 show 一次卡片拿到最新 revision 后重试。", file=sys.stderr)
+    sys.exit(1)
+
+
+def api(method, path, body=None, timeout=20):
+    headers = {
+        "Authorization": f"Bearer {CFG.token}",
+        "X-Tenant-ID": CFG.tenant,
+        "Accept": "application/json",
+        "X-Request-Id": str(uuid.uuid4()),
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(
+        CFG.base + normalize_path(path),
+        data=data,
+        headers=headers,
+        method=method.upper(),
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as error:
+        _print_http_error(error)
+    except urllib.error.URLError as error:
+        die(f"无法连接 {CFG.base}：{error.reason}。服务器启动了吗？", 3)
+
+
+def public_get(path, timeout=5):
+    request = urllib.request.Request(CFG.base + path, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read() or b"{}")
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def dump(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def status_label(key):
+    name = STATUS_NAMES.get(key)
+    return f"{name}({key})" if name else key
+
+
+def resolve_status(value):
+    cleaned = str(value).strip()
+    key = STATUS_ALIASES.get(cleaned) or STATUS_ALIASES.get(cleaned.lower())
+    if not key:
+        allowed = ", ".join(sorted(STATUS_ALIASES))
+        die(f"未知状态 {value!r}。可用：{allowed}", 2)
+    return key
+
+
+def resolve_card(reference):
+    cleaned = str(reference).strip()
+    if cleaned.startswith("#"):
+        cleaned = cleaned[1:]
+    if UUID_RE.match(cleaned):
+        return cleaned
+    if not cleaned.isdigit():
+        die(f"卡片引用无效：{reference!r}（用 UUID、#编号 或 编号）", 2)
+
+    number = int(cleaned)
+    page = api("GET", "/api/issues?limit=2000&include_archived=true&sort=number")
+    matches = [item for item in page.get("items", []) if item.get("number") == number]
+    if not matches:
+        die(f"找不到编号 #{number} 的卡片", 1)
+    active = [item for item in matches if not item.get("archived_at")]
+    return (active or matches)[0]["id"]
+
+
+def resolve_label(value):
+    cleaned = str(value).strip()
+    if UUID_RE.match(cleaned):
+        return cleaned
+    page = api("GET", "/api/labels")
+    for label in page.get("items", []):
+        if label["name"].lower() == cleaned.lower():
+            return label["id"]
+    names = ", ".join(label["name"] for label in page.get("items", [])) or "(无)"
+    die(f"找不到标签 {cleaned!r}。现有标签：{names}", 2)
+
+
+def read_text(spec):
+    if spec is None or spec == "-":
+        if sys.stdin.isatty():
+            die("需要内容：用 --desc-file <文件>，或通过 stdin 传入（-）。", 2)
+        return sys.stdin.read()
+    try:
+        return Path(spec).read_text(encoding="utf-8")
+    except OSError as error:
+        die(f"读不到文件 {spec}: {error}", 2)
+
+
+def acceptance_problems(description):
+    problems = []
+    if not ACCEPTANCE_HEADING_RE.search(description):
+        problems.append("缺少「## 验收标准」小节标题")
+    if not CHECKBOX_RE.search(description):
+        problems.append("验收标准下没有可勾选条目（- [ ] ...）")
+    return problems
+
+
+def enforce_acceptance(description, allow_missing):
+    problems = acceptance_problems(description)
+    if not problems or allow_missing:
+        return
+    print("tbcard: 卡片描述没有包含完整验收，已拒绝创建/修改：", file=sys.stderr)
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+    print("\n请按下面的模板补齐（验收标准要覆盖正常路径、失败路径和边界）：\n", file=sys.stderr)
+    print(TEMPLATE, file=sys.stderr)
+    sys.exit(2)
+
+
+def card_line(issue):
+    return (
+        f"#{issue['number']:<4} {status_label(issue['status']):<18} "
+        f"{issue.get('priority', 'none'):<7} {issue['title']}"
+    )
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_doctor(_args):
+    print(f"base_url:  {CFG.base}")
+    print(f"tenant_id: {CFG.tenant}")
+    print(f"token:     {CFG.token[:4] + '…' if CFG.token else '(缺失)'}")
+    health = public_get("/api/health")
+    print(f"health:    {health.get('status') if health else 'unreachable'}")
+    if not CFG.token:
+        print("\n没有 token：启动独立服务器后会生成 api-token，或设置 TASK_BOARD_API_TOKEN。")
+        return
+    try:
+        meta = api("GET", "/api/meta")
+    except SystemExit:
+        return
+    print("状态列:")
+    for status in meta.get("statuses", []):
+        print(f"  {status['key']:<12} {status['name']}")
+    print("优先级: " + ", ".join(meta.get("priorities", [])))
+
+
+def cmd_ls(args):
+    params = {"limit": str(args.limit), "sort": "board"}
+    if args.all:
+        params["include_archived"] = "true"
+    if args.status and args.status not in ("all", "*"):
+        params["status"] = resolve_status(args.status)
+    page = api("GET", "/api/issues?" + urllib.parse.urlencode(params))
+    if args.json:
+        dump(page)
+        return
+    items = page.get("items", [])
+    if not items:
+        print("（没有匹配的卡片）")
+        return
+    for issue in items:
+        print(card_line(issue))
+    print(f"\n共 {page.get('total', len(items))} 张")
+
+
+def cmd_show(args):
+    issue_id = resolve_card(args.card)
+    issue = api("GET", f"/api/issues/{issue_id}")
+    comments = None
+    if args.comments:
+        comments = api("GET", f"/api/issues/{issue_id}/comments")
+
+    if args.json:
+        payload = {"issue": issue}
+        if comments is not None:
+            payload["comments"] = comments
+        dump(payload)
+        return
+
+    print(f"#{issue['number']}  {issue['title']}")
+    print(
+        f"状态: {status_label(issue['status'])}    优先级: {issue.get('priority', 'none')}"
+        f"    到期: {issue.get('due_date') or '-'}"
+    )
+    print(f"ID: {issue['id']}    revision: {issue.get('revision', 0)}")
+    labels = ", ".join(label["name"] for label in issue.get("labels", [])) or "-"
+    print(f"标签: {labels}")
+    parent = issue.get("parent")
+    if parent:
+        print(f"父任务: #{parent['number']} {parent['title']}")
+    progress = issue.get("subtask_progress") or {}
+    if progress.get("total"):
+        print(f"子任务: {progress.get('completed', 0)}/{progress['total']} 完成")
+    if issue.get("archived_at"):
+        print(f"⚠ 已归档: {issue['archived_at']}（归档卡片无法移动）")
+    print("\n--- 描述 ---")
+    print((issue.get("description") or "(空)").rstrip())
+    if comments is not None:
+        print(f"\n--- 评论（{comments.get('total', 0)}）---")
+        for comment in comments.get("items", []):
+            print(f"[{comment['author_type']}] {comment['created_at']}")
+            print(comment["body"].rstrip())
+            print()
+
+
+def cmd_add(args):
+    description = read_text(args.desc_file)
+    if not description.strip():
+        die("卡片描述不能为空：验收标准写在这里。", 2)
+    enforce_acceptance(description, args.allow_missing_acceptance)
+
+    body = {
+        "title": args.title.strip(),
+        "description": description,
+        "status": resolve_status(args.status),
+        "priority": args.priority,
+    }
+    if args.due_date:
+        body["due_date"] = args.due_date
+    if args.label:
+        body["label_ids"] = [resolve_label(value) for value in args.label]
+    if args.parent:
+        body["parent_id"] = resolve_card(args.parent)
+
+    issue = api("POST", "/api/issues", body)
+    if args.json:
+        dump(issue)
+        return
+    print(f"已创建 #{issue['number']}  {status_label(issue['status'])}")
+    print(f"id: {issue['id']}")
+    print(issue["title"])
+
+
+def cmd_move(args, status=None):
+    key = resolve_status(status or args.status)
+    issue_id = resolve_card(args.card)
+    result = api(
+        "POST",
+        "/api/issues/batch",
+        {"issue_ids": [issue_id], "patch": {"status": key}},
+    )
+    results = result.get("results") or [{}]
+    item = results[0]
+    if item.get("outcome") == "skipped":
+        die(f"移动失败：{item.get('code', 'unknown')}", 1)
+
+    issue = item.get("issue")
+    if not issue:
+        issue = api("GET", f"/api/issues/{issue_id}")
+    suffix = "（本来就在这一列）" if item.get("outcome") == "unchanged" else "（移到列首）"
+    print(f"#{issue['number']} → {status_label(issue['status'])} {suffix}")
+    print(issue["title"])
+
+
+def cmd_start(args):
+    cmd_move(args, "in_progress")
+
+
+def cmd_test(args):
+    cmd_move(args, "in_review")
+
+
+def cmd_done(args):
+    cmd_move(args, "done")
+
+
+def cmd_block(args):
+    cmd_move(args, "blocked")
+
+
+def cmd_comment(args):
+    body = read_text(args.file) if args.file else args.body
+    if not body or not body.strip():
+        die("评论内容不能为空。", 2)
+    issue_id = resolve_card(args.card)
+    comment = api("POST", f"/api/issues/{issue_id}/comments", {"body": body})
+    print(f"已评论 {comment['id']}")
+    print(comment["body"].rstrip())
+
+
+def cmd_edit(args):
+    patch = {}
+    if args.title:
+        patch["title"] = args.title.strip()
+    if args.desc_file is not None:
+        description = read_text(args.desc_file)
+        enforce_acceptance(description, args.allow_missing_acceptance)
+        patch["description"] = description
+    if args.priority:
+        patch["priority"] = args.priority
+    if not patch:
+        die("没有要修改的字段（--title / --desc-file / --priority）。", 2)
+
+    issue_id = resolve_card(args.card)
+    issue = api("PATCH", f"/api/issues/{issue_id}", patch)
+    if args.json:
+        dump(issue)
+        return
+    print(f"已更新 #{issue['number']}  revision {issue.get('revision')}")
+    print(issue["title"])
+
+
+def cmd_find(args):
+    if args.fts:
+        # FTS5's default tokenizer treats a run of CJK characters as one
+        # token, so Chinese keywords often miss. Use --fts for English terms
+        # and for ranked <mark> snippets.
+        query = urllib.parse.urlencode({"q": args.query, "limit": str(args.limit)})
+        page = api("GET", "/api/search?" + query)
+        if args.json:
+            dump(page)
+            return
+        items = page.get("items", [])
+        if not items:
+            print("（没有匹配的卡片）")
+            return
+        for item in items:
+            print(card_line(item["issue"]))
+            snippet = re.sub(r"</?mark>", "", item.get("snippet", ""))
+            print(f"     {snippet}")
+        return
+
+    # Substring search over title + description; reliable for Chinese.
+    query = urllib.parse.urlencode(
+        {"q": args.query, "limit": str(args.limit), "sort": "board"}
+    )
+    page = api("GET", "/api/issues?" + query)
+    if args.json:
+        dump(page)
+        return
+    items = page.get("items", [])
+    if not items:
+        print("（没有匹配的卡片；英文关键词可加 --fts 试全文检索）")
+        return
+    for issue in items:
+        print(card_line(issue))
+    print(f"\n共 {page.get('total', len(items))} 张")
+
+
+def cmd_template(_args):
+    print(TEMPLATE, end="")
+
+
+def cmd_raw(args):
+    method = args.method.upper()
+    path = args.path
+    if method == "DELETE" and "/issues" in path:
+        die("禁止归档：归档由人手动完成。tbcard 不提供归档/删除命令。", 2)
+    if method == "GET":
+        result = api(method, path)
+    else:
+        body = json.loads(args.body) if args.body else None
+        if (
+            method in ("POST", "PATCH")
+            and isinstance(body, dict)
+            and path.rstrip("/").endswith("/issues/batch")
+            and (body.get("patch") or {}).get("archive")
+        ):
+            die("禁止归档：归档由人手动完成。tbcard 不提供归档/删除命令。", 2)
+        result = api(method, path, body)
+    dump(result)
+
+
+# ---------------------------------------------------------------------- main
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="tbcard",
+        description="Task Board 卡片工作流客户端（建卡必须带完整验收；不提供归档）。",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    doctor = subparsers.add_parser("doctor", help="检查连接、token 和状态列")
+    doctor.set_defaults(func=cmd_doctor)
+
+    template = subparsers.add_parser("template", help="打印卡片描述模板")
+    template.set_defaults(func=cmd_template)
+
+    ls = subparsers.add_parser("ls", help="列出卡片")
+    ls.add_argument("status", nargs="?", help="状态 key 或中文名（默认全部未归档）")
+    ls.add_argument("--all", action="store_true", help="包含已归档")
+    ls.add_argument("--limit", type=int, default=2000)
+    ls.add_argument("--json", action="store_true")
+    ls.set_defaults(func=cmd_ls)
+
+    show = subparsers.add_parser("show", help="读取一张卡片的完整内容")
+    show.add_argument("card", help="UUID、#编号 或 编号")
+    show.add_argument("--comments", action="store_true", help="同时读取评论")
+    show.add_argument("--json", action="store_true")
+    show.set_defaults(func=cmd_show)
+
+    add = subparsers.add_parser("add", help="创建卡片（强制完整验收）")
+    add.add_argument("--title", "-t", required=True)
+    add.add_argument(
+        "--desc-file",
+        "-f",
+        default=None,
+        help="描述文件；- 表示 stdin；省略且非交互时读 stdin",
+    )
+    add.add_argument("--status", default="todo", help="默认 todo（待开始）")
+    add.add_argument(
+        "--priority", default="none", choices=["urgent", "high", "medium", "low", "none"]
+    )
+    add.add_argument("--due-date", dest="due_date")
+    add.add_argument("--label", action="append", help="标签名或 UUID，可重复")
+    add.add_argument("--parent", help="父卡片引用")
+    add.add_argument(
+        "--allow-missing-acceptance",
+        action="store_true",
+        help="跳过完整验收检查（不推荐）",
+    )
+    add.add_argument("--json", action="store_true")
+    add.set_defaults(func=cmd_add)
+
+    move = subparsers.add_parser("move", help="移动到某个状态列（列首）")
+    move.add_argument("card")
+    move.add_argument("status", help="状态 key 或中文名，如 执行中/测试中/已完成")
+    move.set_defaults(func=cmd_move)
+
+    for name, func, text in (
+        ("start", cmd_start, "移入 in_progress（进行中/执行中）"),
+        ("test", cmd_test, "移入 in_review（待验收/测试中）"),
+        ("done", cmd_done, "移入 done（已完成）"),
+        ("block", cmd_block, "移入 blocked（阻塞）"),
+    ):
+        item = subparsers.add_parser(name, help=text)
+        item.add_argument("card")
+        item.set_defaults(func=func)
+
+    comment = subparsers.add_parser("comment", help="给卡片添加评论")
+    comment.add_argument("card")
+    comment.add_argument("body", nargs="?", help="评论正文；省略时用 --file")
+    comment.add_argument("--file", "-f", help="从文件读取；- 表示 stdin")
+    comment.set_defaults(func=cmd_comment)
+
+    edit = subparsers.add_parser("edit", help="修改标题/描述/优先级（不能改状态）")
+    edit.add_argument("card")
+    edit.add_argument("--title", "-t")
+    edit.add_argument("--desc-file", "-f")
+    edit.add_argument("--priority", choices=["urgent", "high", "medium", "low", "none"])
+    edit.add_argument("--allow-missing-acceptance", action="store_true")
+    edit.add_argument("--json", action="store_true")
+    edit.set_defaults(func=cmd_edit)
+
+    find = subparsers.add_parser("find", help="搜索卡片（默认标题+描述子串，支持中文）")
+    find.add_argument("query")
+    find.add_argument("--limit", type=int, default=20)
+    find.add_argument(
+        "--fts",
+        action="store_true",
+        help="改用 /api/search 的 FTS5 全文检索（英文更好；CJK 分词有限）",
+    )
+    find.add_argument("--json", action="store_true")
+    find.set_defaults(func=cmd_find)
+
+    raw = subparsers.add_parser("raw", help="调试用：直接调用任意接口（禁止 DELETE 归档）")
+    raw.add_argument("method", choices=["GET", "POST", "PATCH", "DELETE", "get", "post", "patch", "delete"])
+    raw.add_argument("path")
+    raw.add_argument("body", nargs="?")
+    raw.set_defaults(func=cmd_raw)
+
+    return parser
+
+
+def main(argv=None):
+    global CFG
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    CFG = load_config()
+
+    if args.func not in (cmd_doctor, cmd_template):
+        require_token()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
