@@ -156,14 +156,26 @@ http() {
 }
 
 stream() {
-    if ! curl -sS -N --noproxy 127.0.0.1 \
+    local exit_code=0
+    # --fail-with-body keeps a rejected request (for example a 401 JSON body)
+    # from looking like a successful stream that simply ended.
+    curl -sS -N --noproxy 127.0.0.1 --fail-with-body \
         -H "Authorization: Bearer ${TOKEN}" \
         -H "X-Tenant-ID: ${TENANT_ID}" \
         -H "Accept: text/event-stream" \
-        "${BASE_URL}/api/events/stream"; then
-        echo "tb: event stream ended unexpectedly" >&2
-        exit 3
-    fi
+        "${BASE_URL}/api/events/stream" || exit_code=$?
+
+    case "$exit_code" in
+        0) ;;
+        22)
+            echo "tb: event stream rejected — check the token (error body above)" >&2
+            exit 1
+            ;;
+        *)
+            echo "tb: event stream ended unexpectedly (curl exit ${exit_code})" >&2
+            exit 3
+            ;;
+    esac
 }
 
 missing_token() {
