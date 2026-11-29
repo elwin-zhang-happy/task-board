@@ -37,3 +37,4 @@ lighthouse-task-board.db-*
 task-board.db
 task-board.db-*
 backups/
+skills/lighthouse-task-board/scripts/__pycache__/

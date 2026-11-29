@@ -1,19 +1,20 @@
 ---
 name: lighthouse-task-board
-description: 读改本地 Lighthouse Task Board 上的任务：通用 HTTP API 调用（列表、搜索、建卡、改字段、换列、标签、子任务、评论、活动、agent 运行、SSE），以及受约束的卡片工作流（建卡描述必须包含背景、目标、实现步骤、基线和验收清单；开工移入进行中 in_progress，只做测试/验收移入待验收 in_review，验收全部通过移入已完成 done；用评论记录证据；禁止归档）。Use when the user asks about their board, backlog or tasks, wants an issue filed/updated/moved, wants a run triggered or inspected, or asks an agent to work a lighthouse-task-board card. Do not archive or delete cards on your own initiative.
+description: 读改本地 Lighthouse Task Board 上的任务：通过 `scripts/tb` 客户端调用本地 HTTP API（列表、搜索、建卡、改字段、换列、标签、子任务、评论、活动、agent 运行、SSE），以及受约束的卡片工作流（建卡描述必须包含背景、目标、实现步骤、基线和验收清单；开工移入进行中 in_progress，只做测试/验收移入待验收 in_review，验收全部通过移入已完成 done；用评论记录证据；禁止归档）。Use when the user asks about their board, backlog or tasks, wants an issue filed/updated/moved, wants a run triggered or inspected, or asks an agent to work a lighthouse-task-board card. Do not archive or delete cards on your own initiative.
 ---
 
 # Lighthouse Task Board
 
-Lighthouse Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + SQLite）。所有业务操作
-都是发往回环 HTTP 服务端的 JSON 调用，任何本地 agent 都能在不碰 GUI 的情况下驱动它。
+Lighthouse Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + SQLite）。看板的
+业务能力由本机回环 HTTP 服务提供；agent 统一通过本 skill 的 `scripts/tb` 客户端调用，
+不碰 GUI，也不直接发 HTTP。
 
 本 skill 提供两层能力，共用一个客户端 `scripts/tb`（单文件 Python 3，只用标准库）：
 
 | 层 | 用途 | 命令 |
 | --- | --- | --- |
-| 通用 API | 任意接口调用，字段级控制 | `tb GET/POST/PATCH/DELETE <path>`、`tb stream` |
-| 卡片工作流 | 建卡、读卡、换列、评论；带验收与归档约束 | `tb add/show/ls/find/move/start/test/done/comment` |
+| 通用 API | 任意接口调用，字段级控制 | `python3 scripts/tb GET/POST/PATCH/DELETE <path>`、`python3 scripts/tb stream` |
+| 卡片工作流 | 建卡、读卡、换列、评论；带验收与归档约束 | `python3 scripts/tb add/show/ls/find/move/start/test/done/comment` |
 
 卡片引用 `<card>` 支持三种写法：UUID、`#12`、`12`（卡片编号）。
 
@@ -21,9 +22,20 @@ Lighthouse Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + 
 `skills/lighthouse-task-board/scripts/tb`；`.claude/skills` 和 `.agents/skills` 都是指向
 `skills/` 的符号链接，几种路径等价。装到全局 skill 目录时用其绝对路径。
 
+## 调用方式（强制）
+
+所有看板操作**只通过 `scripts/tb` 脚本执行**。不要用 `curl`、`fetch`、`requests`、
+`urllib` 或任何其他 HTTP 客户端直接请求 API，也不要自己拼接 URL 和请求头。脚本统一
+处理地址探测、token、租户头、超时、输出上限，以及归档和建卡验收约束；绕过脚本会同时
+绕过这些约束。
+
+下文命令统一写成 `python3 scripts/tb ...`（`scripts/tb` 的路径按上一段替换）。如果本机
+没有可用的 `python3`，换成能运行 Python 3 的解释器，但入口始终是同一个脚本；不要改成
+裸命令 `tb`，PATH 上通常没有它。
+
 ## 连接与配置
 
-`tb` 按顺序解析连接信息：
+`scripts/tb` 按顺序解析连接信息：
 
 | 项 | 环境变量 | 默认 |
 | --- | --- | --- |
@@ -46,12 +58,12 @@ X-Tenant-ID: <tenant-uuid>
 ```
 
 只接受回环地址（`127.0.0.1` / `localhost` / `::1`），并拒绝 HTTP 重定向，
-避免 token 离开本机。读 token 时不要把它打印出来；`tb config` 只显示前 4 位。
+避免 token 离开本机。读 token 时不要把它打印出来；`config` 子命令只显示前 4 位。
 
 ### 启动可被 agent 访问的服务
 
 桌面应用的 token 在进程内生成、只交给 WebView，外部 agent 读不到。要用**独立服务器**：
-它把 token 写到数据库同目录的 `api-token`（默认仓库根目录），`tb` 会自动读到。
+它把 token 写到数据库同目录的 `api-token`（默认仓库根目录），`scripts/tb` 会自动读到。
 
 ```sh
 # 仓库根目录执行；默认端口 17820，默认数据库 ./lighthouse-task-board.db
@@ -77,11 +89,11 @@ python3 scripts/tb health     # {"status":"ok"}，免凭据
 ## 通用 API 调用
 
 ```sh
-tb GET    <path> [body]
-tb POST   <path> [body]
-tb PATCH  <path> [body]
-tb DELETE <path> [body]
-tb stream
+python3 scripts/tb GET    <path> [body]
+python3 scripts/tb POST   <path> [body]
+python3 scripts/tb PATCH  <path> [body]
+python3 scripts/tb DELETE <path> [body]
+python3 scripts/tb stream
 ```
 
 - `<path>` 可写 `/api/issues` 或简写 `issues`。
@@ -90,24 +102,24 @@ tb stream
 - 响应原文打印到 stdout；HTTP >= 400 打印错误信封并按退出码 `1` 退出。
 - `DELETE /api/issues/{id}` 是归档，默认拒绝；只有人明确要求时设
   `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1`。删除标签/评论/agent 不受此限制。
-- `tb stream` 跟随 `/api/events/stream`（SSE），不设硬超时、不受输出上限约束。
+- `python3 scripts/tb stream` 跟随 `/api/events/stream`（SSE），不设硬超时、不受输出上限约束。
 
 ```sh
-tb GET  "issues?status=todo&priority=urgent"
-tb GET  "issues?status=backlog,todo&sort=priority&order=desc"
-tb GET  "search?q=redirect&limit=10"
-tb POST issues '{"title":"Fix login redirect","priority":"high"}'
-tb PATCH "issues/$ID" '{"priority":"high","due_date":"2026-12-05"}'
-tb POST "issues/$ID/comments" '{"body":"Done in commit abc123"}'
-tb GET  "issues/$ID/children"
-tb GET  "issues/$ID/activity"
+python3 scripts/tb GET  "issues?status=todo&priority=urgent"
+python3 scripts/tb GET  "issues?status=backlog,todo&sort=priority&order=desc"
+python3 scripts/tb GET  "search?q=redirect&limit=10"
+python3 scripts/tb POST issues '{"title":"Fix login redirect","priority":"high"}'
+python3 scripts/tb PATCH "issues/$ID" '{"priority":"high","due_date":"2026-12-05"}'
+python3 scripts/tb POST "issues/$ID/comments" '{"body":"Done in commit abc123"}'
+python3 scripts/tb GET  "issues/$ID/children"
+python3 scripts/tb GET  "issues/$ID/activity"
 ```
 
 ### 容易踩的规则
 
 1. **状态只能通过 move 改。** `PATCH /api/issues/{id}` 出现 `status` 字段就拒绝
-   （`422 {"status":"not_allowed"}`）。用 `POST /api/issues/{id}/move`，或简单的
-   `POST /api/issues/batch`（单卡换列，落到目标列列首）。
+   （`422 {"status":"not_allowed"}`）。用 `python3 scripts/tb move <card> <status>`；
+   需要控制锚点时用 `python3 scripts/tb POST "issues/{id}/move" '...'`。
 2. **`/move` 的锚点是相邻卡片，不是被移动的卡片。** `before_id` 是移动后紧邻
    **上方**的卡片，`after_id` 是紧邻**下方**的卡片；两者必须在目标列中相邻。
    空列两个都 `null`；列首 `before_id: null` + 原第一张卡；列尾原最后一张卡 +
@@ -155,27 +167,27 @@ tb GET  "issues/$ID/activity"
 已配置的 agent。
 
 ```sh
-tb GET  agents
-tb POST "issues/$ID/run" '{"agent_id":"<agent-id>"}'   # 202
-tb GET  "runs?issue_id=$ID"
-tb GET  "runs/$RUN_ID/events?after_seq=0"
-tb POST "runs/$RUN_ID/cancel"
+python3 scripts/tb GET  agents
+python3 scripts/tb POST "issues/$ID/run" '{"agent_id":"<agent-id>"}'   # 202
+python3 scripts/tb GET  "runs?issue_id=$ID"
+python3 scripts/tb GET  "runs/$RUN_ID/events?after_seq=0"
+python3 scripts/tb POST "runs/$RUN_ID/cancel"
 ```
 
-实时更新用 `tb stream`（事件：`snapshot`、`run.log`、`run.updated`、
-`issue.updated`、`resync`）。浏览器 `EventSource` 不能带 bearer token，所以要
-用 `tb stream` 或自己用 `fetch`/curl。
+实时更新用 `python3 scripts/tb stream`（事件：`snapshot`、`run.log`、`run.updated`、
+`issue.updated`、`resync`）。浏览器 `EventSource` 不能带 bearer token，所以 agent
+只能用 `python3 scripts/tb stream`；不要自己用 `fetch`/curl 直连 API。
 
 ## 卡片工作流
 
 ### 建卡规范（强制）
 
 一个卡片 = 一个可独立验收的功能。描述必须固定包含五个小节：
-**背景、目标、实现步骤、基线、验收标准**，而不是一句话标题。`tb add` / `tb edit`
+**背景、目标、实现步骤、基线、验收标准**，而不是一句话标题。`add` / `edit` 子命令
 会检查这五个小节标题和至少一个 `- [ ]` 验收条目，缺失就拒绝创建或修改
 （`--allow-missing-acceptance` 只在用户明确要求时使用）。
 
-模板（`tb template` 可直接打印）：
+模板（`template` 子命令可直接打印）：
 
 ```markdown
 ## 背景
@@ -264,7 +276,7 @@ python3 scripts/tb find login --fts        # FTS5 全文检索（英文更好）
 ```
 
 **动卡之前先 `show`。** 不要凭标题猜需求；验收标准和评论里常有实现约束。
-需要历史时读活动：`tb GET issues/12/activity`。
+需要历史时读活动：`python3 scripts/tb GET issues/12/activity`。
 
 ### 状态流转
 
@@ -273,11 +285,11 @@ python3 scripts/tb find login --fts        # FTS5 全文检索（英文更好）
 | 列 key | 列名 | agent 何时用 |
 | --- | --- | --- |
 | `backlog` | 待办池 | 还没排期 |
-| `todo` | 待开始 | 已排期，等待开工（`tb add` 默认） |
-| `in_progress` | 进行中 | 开始实现（`tb start`） |
-| `in_review` | 待验收 | 只跑测试/等待验收（`tb test`） |
-| `done` | 已完成 | 验收全部通过（`tb done`） |
-| `blocked` | 阻塞 | 被外部问题卡住（`tb block`） |
+| `todo` | 待开始 | 已排期，等待开工（`add` 默认） |
+| `in_progress` | 进行中 | 开始实现（`start`） |
+| `in_review` | 待验收 | 只跑测试/等待验收（`test`） |
+| `done` | 已完成 | 验收全部通过（`done`） |
+| `blocked` | 阻塞 | 被外部问题卡住（`block`） |
 | `cancelled` | 已取消 | 取消 |
 
 ```sh
@@ -287,9 +299,9 @@ python3 scripts/tb done 12
 python3 scripts/tb move 12 blocked
 ```
 
-状态只能通过这些移动命令改；`tb edit` 不接受状态。`tb move` 内部用
-`POST /api/issues/batch` 单卡改状态，卡片会落到**目标列列首**，不需要计算锚点。
-只有需要精确排序时才直接调用 `POST /api/issues/{id}/move`。
+状态只能通过这些移动命令改；`edit` 不接受状态。`move` 内部用 `POST /api/issues/batch`
+单卡改状态，卡片会落到**目标列列首**，不需要计算锚点。只有需要精确排序时才用
+`python3 scripts/tb POST "issues/{id}/move" '...'`（仍然通过脚本）。
 
 ### 评论与收尾
 
@@ -304,21 +316,23 @@ python3 scripts/tb comment 12 --file notes.md
 
 1. 逐条核对验收标准，全部满足；
 2. 评论里写清验证证据（命令、测试结果、commit、截图路径）；
-3. 再 `tb done <card>`。
+3. 再执行 `python3 scripts/tb done <card>`。
 
 只跑了测试、没有完成实现时，移到 `in_review` 并评论测试结果，不要移到 `done`。
 
 ## 硬规则
 
-1. **禁止归档。** 不要调用 `DELETE /api/issues/{id}`，不要在 batch 里传
+1. **只通过脚本调用。** 所有读写都必须执行 `python3 scripts/tb`；不要用 curl、fetch、
+   `requests`、`urllib` 或其他 HTTP 客户端直接请求 API，也不要自己拼 URL 和请求头。
+2. **禁止归档。** 不要调用 `DELETE /api/issues/{id}`，不要在 batch 里传
    `archive: true`；脚本会默认拒绝这些操作。归档由人手动完成。
-2. **建卡必须带完整描述。** 描述里必须有背景、目标、实现步骤、基线和验收清单，
+3. **建卡必须带完整描述。** 描述里必须有背景、目标、实现步骤、基线和验收清单，
    缺任何一节都不要创建；缺内容就先问清楚。
-3. **先读后动。** 修改或移动前先 `show`；不要覆盖别人的描述、评论和标签。
-4. **状态只走移动接口。** 不要用 PATCH 改状态，服务端会拒绝。
-5. **一卡一功能。** 多个不相关的功能拆成多张卡；需要拆分时用 `--parent` 建子任务。
-6. **不删除任何东西。** 不要删评论、标签或卡片；需要撤销就评论说明。
-7. **只在被要求时改优先级/标题。** 不要把卡片改成与需求无关的内容。
+4. **先读后动。** 修改或移动前先 `show`；不要覆盖别人的描述、评论和标签。
+5. **状态只走移动接口。** 不要用 PATCH 改状态，服务端会拒绝。
+6. **一卡一功能。** 多个不相关的功能拆成多张卡；需要拆分时用 `--parent` 建子任务。
+7. **不删除任何东西。** 不要删评论、标签或卡片；需要撤销就评论说明。
+8. **只在被要求时改优先级/标题。** 不要把卡片改成与需求无关的内容。
 
 ## 调用契约与安全边界
 

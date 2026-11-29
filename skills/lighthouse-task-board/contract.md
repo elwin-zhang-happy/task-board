@@ -4,17 +4,23 @@
 “输入输出、失败语义、资源与权限边界”。脚本是这份契约的一个实现，以后换成
 别的骨架或加 MCP 适配层时，agent 侧的调用方式不变。
 
+agent 侧只有一个入口：`python3 scripts/tb`（或等价的 `scripts/tb`）。不要用 curl、
+fetch 或任何 HTTP 客户端直接请求 API；`reference.md` 和 `docs/http-api.md` 里的 HTTP
+字段与示例用于阅读和排障，不是 agent 的调用方式。
+
 ## 分层
 
 | 层 | 职责 | 本实现 |
 | --- | --- | --- |
 | 技能 | 能力描述、参数与返回、错误语义 | `SKILL.md`、本文件、`reference.md` |
-| 脚本 | 一次性执行，执行完退出 | `scripts/tb`（Python 3 stdlib） |
+| 脚本 | 一次性执行，执行完退出；agent 的唯一调用入口 | `scripts/tb`（Python 3 stdlib） |
 | HTTP 服务 | 常驻、共享状态、并发与持久化 | `crates/backend`（Axum + SQLite） |
 
 `tb` 不驻留、不派生子进程、不写临时文件、不缓存业务状态。
 
 ## 命令契约
+
+以下命令都指 `python3 scripts/tb <子命令>`。
 
 ### 通用调用
 

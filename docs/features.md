@@ -1,7 +1,8 @@
 # Lighthouse Task Board 功能说明
 
-Lighthouse Task Board 是一个本地优先的任务看板应用：打开即用，数据保存在本机，不依赖账号、网络或第三方服务。
-桌面应用与独立服务器共用同一套 HTTP API，因此本机脚本、CLI 和 AI 智能体也能以相同方式读写看板。
+Lighthouse Task Board 是给本地 AI agent 用的任务看板：核心是仓库内的 `lighthouse-task-board` skill，
+agent 用它把需求拆成可独立验收的卡片、建子任务、查询并推进任务；数据保存在本机，不依赖账号、网络或第三方服务。
+桌面应用与独立服务器共用同一套 HTTP API，人通过桌面看板查看进度并完成验收。
 
 - 业务数据全部走本地 HTTP 接口，接口的完整定义见 [http-api.md](http-api.md)。
 - 单机只有一个本地租户；所有数据按租户隔离，为将来拆分服务器与多租户预留结构。
