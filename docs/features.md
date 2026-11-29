@@ -346,7 +346,7 @@ cargo run -p task-board-backend --bin server -- --port 17820
 | 运行 | 触发、历史、详情、取消、事件回放 |
 | 事件流 | SSE 实时推送任务、运行与日志更新 |
 
-完整路径、请求体、校验规则、错误码与调用示例见 [http-api.md](http-api.md)；面向 agent 的卡片工作流见 `skills/task-board-cards/`。
+完整路径、请求体、校验规则、错误码与调用示例见 [http-api.md](http-api.md)；面向 agent 的卡片工作流见 `skills/task-board/`。
 
 ---
 

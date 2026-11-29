@@ -1,20 +1,37 @@
-# tbcard 调用契约
+# tb 调用契约
 
-本文件是 agent 与 `tbcard` 之间的契约：`SKILL.md` 说“做什么”，本文件说
+本文件是 agent 与 `scripts/tb` 之间的契约：`SKILL.md` 说“做什么”，本文件说
 “输入输出、失败语义、资源与权限边界”。脚本是这份契约的一个实现，以后换成
-HTTP 调用或 MCP 适配层时，agent 侧的调用方式不变。
+别的骨架或加 MCP 适配层时，agent 侧的调用方式不变。
 
 ## 分层
 
 | 层 | 职责 | 本实现 |
 | --- | --- | --- |
 | 技能 | 能力描述、参数与返回、错误语义 | `SKILL.md`、本文件、`reference.md` |
-| 脚本 | 一次性执行，执行完退出 | `scripts/tbcard` |
+| 脚本 | 一次性执行，执行完退出 | `scripts/tb`（Python 3 stdlib） |
 | HTTP 服务 | 常驻、共享状态、并发与持久化 | `crates/backend`（Axum + SQLite） |
 
-`tbcard` 不驻留、不派生子进程、不写临时文件、不缓存业务状态。
+`tb` 不驻留、不派生子进程、不写临时文件、不缓存业务状态。
 
 ## 命令契约
+
+### 通用调用
+
+| 命令 | 输入 | 成功输出 | 副作用 | 幂等 |
+| --- | --- | --- | --- | --- |
+| `health` | 环境变量 | `/api/health` 的 JSON | 无 | 是 |
+| `config` | 环境变量 | 地址、租户、打码 token | 无 | 是 |
+| `stream` | 环境变量 | SSE 文本流 | 长连接，不设硬超时 | — |
+| `GET <path>` | 路径 | 服务端响应原文 | 无 | 是 |
+| `POST <path> [body]` | 路径、JSON | 服务端响应原文 | 取决于接口 | 取决于接口 |
+| `PATCH <path> [body]` | 路径、JSON | 服务端响应原文 | 取决于接口 | 取决于接口 |
+| `DELETE <path>` | 路径 | 服务端响应原文 | 删除/归档；归档 issue 需显式放行 | 取决于接口 |
+
+`<path>` 可写 `/api/issues` 或简写 `issues`。`[body]` 是 JSON 字符串、`@文件`
+或 `-`（stdin），原样转发，不做重新序列化。
+
+### 卡片工作流
 
 | 命令 | 输入 | 成功输出 | 副作用 | 幂等 |
 | --- | --- | --- | --- | --- |
@@ -28,7 +45,6 @@ HTTP 调用或 MCP 适配层时，agent 侧的调用方式不变。
 | `comment <card>` | 卡片引用、正文或文件 | 评论 id、正文 | 追加评论 | **否**，每次调用新增一条 |
 | `edit <card>` | 标题/描述/优先级 | revision | 改字段 | 同值不递增 revision |
 | `find <query>` | 关键词、`--fts`、`--limit` | 卡片行/片段 | 无 | 是 |
-| `raw GET <path>` | 只读路径（health/meta/issues/labels/search） | 原始 JSON | 无 | 是 |
 
 `<card>` 接受 UUID、`#12`、`12`。
 
@@ -54,9 +70,8 @@ HTTP 调用或 MCP 适配层时，agent 侧的调用方式不变。
 | 读文件越界 | 退出 2，除非 `TASK_BOARD_ALLOW_ANY_PATH=1` |
 | 描述缺验收标题或 `- [ ]` 条目 | 退出 2，打印模板，除非 `--allow-missing-acceptance` |
 | 同标题未归档卡片已存在 | 退出 1，提示已有编号，除非 `--allow-duplicate` |
-| `DELETE` / batch `archive:true` | 退出 2，永远拒绝 |
-| `raw` 非 GET | 退出 2；写操作只能走 add/move/comment/edit |
-| `raw` 访问 agents/runs/events | 退出 2 |
+| `DELETE /api/issues/{id}` | 退出 2，除非 `TASK_BOARD_ALLOW_ARCHIVE=1`（人类归档用） |
+| body 含 `archive: true` 或非空 `archived_at` | 退出 2，除非 `TASK_BOARD_ALLOW_ARCHIVE=1` |
 | 输出超过上限 | 退出 0，末尾打印截断提示 |
 | 执行超过硬超时 | 退出 4 |
 
@@ -69,28 +84,28 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 - 端口探测：每个候选 `0.5s`，端口范围 `17820–17839`。
 - 整体硬超时：`60s`，由守护线程 watchdog + `os._exit(4)` 实现，可用
   `TASK_BOARD_TIMEOUT` 调到 `1–600s`。阻塞在 stdin/FIFO 或网络读上也能终止。
-  超时直接退出 4。
+  `stream` 是长连接，不安装硬超时。
 - 输出上限：默认 `1 MiB`，可用 `TASK_BOARD_MAX_OUTPUT_BYTES`
-  调到 `1 KiB–64 MiB`；超出部分截断并提示。
+  调到 `1 KiB–64 MiB`；超出部分截断并提示。`stream` 不受此上限约束。
 - 没有子进程，所以不需要进程组 kill / `PR_SET_PDEATHSIG` / cgroup。
   如果纳入平台执行器，执行器层应另外补进程组清理、CPU/内存配额、并发配额
   和临时目录配额。
-- 脚本不写临时文件，不建立长连接；每次调用一个进程，结束即退出。
+- 脚本不写临时文件；除 `stream` 外不建立长连接，每次调用一个进程，结束即退出。
 
 ## 网络与权限
 
 - **只允许回环地址**：`127.0.0.1`、`localhost`、`::1`。token 不应该发给远端。
   确需远程时显式设 `TASK_BOARD_ALLOW_REMOTE=1`。
 - **拒绝重定向**：HTTP 3xx 不会跟随，避免 token 被转发到别的主机。
-- **读路径限制**：`--desc-file` / `--file` 只能读当前目录、skill 目录、
+- **读路径限制**：`@file`、`--desc-file`、`--file` 只能读当前目录、skill 目录、
   `TMPDIR` 或 `/tmp` 下的文件；符号链接按解析后的真实路径判断。确需其他路径
   时显式设 `TASK_BOARD_ALLOW_ANY_PATH=1`。
-- **`raw` 只读**：只允许 GET `health`、`meta`、`issues`、`labels`、`search`。
-  写操作只能走 `add`/`move`/`comment`/`edit`；禁止 `agents`、`runs`、`events`；
-  归档/删除永远禁止。
+- **归档由人手动完成**：`DELETE /api/issues/{id}`、batch 的 `archive: true`、写
+  非空 `archived_at` 默认都拒绝；只有人明确要求并使用
+  `TASK_BOARD_ALLOW_ARCHIVE=1` 时才放行。删除标签/评论/agent 不受此限制。
 - **不调用 shell**：脚本没有 `subprocess`、`os.system`、`eval`、`exec`，
   不存在命令拼接面。
-- token 只在请求头里出现；`doctor` 只显示前 4 位。
+- token 只在请求头里出现；`doctor` / `config` 只显示前 4 位。
 
 ## 幂等与并发
 
@@ -103,6 +118,8 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
   `show --comments` 检查。
 - `edit` 自动带 `expected_revision`：先读当前 revision 再 PATCH；期间被其他
   agent 改过则返回 `409 revision_conflict`，不会静默覆盖。
+- 通用 `POST` / `PATCH` 是最底层调用，不做自动重试；需要乐观并发时自己传
+  `expected_revision`。
 - 并发由 HTTP 服务处理（SQLite WAL、`busy_timeout`）；脚本不做跨进程锁。
 
 ## 审计
@@ -115,6 +132,6 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 ## 不在本 skill 范围
 
 - **MCP 兼容层**：HTTP API 已经是共享底座；如果某个客户端只认 MCP，应另做
-  一个薄 MCP server 转发到同一组 HTTP 接口，而不是把 `tbcard` 改成 MCP。
+  一个薄 MCP server 转发到同一组 HTTP 接口，而不是把 `tb` 改成 MCP。
 - **通用脚本执行器**：本 skill 不执行任意命令，只调用固定的 HTTP 接口。
 - **长驻与缓存**：脚本不驻留；需要缓存或连接复用时放到 HTTP 服务层。
