@@ -1,0 +1,669 @@
+# Task Board HTTP 接口文档
+
+本文件描述 Task Board 暴露的全部 HTTP 接口。后端位于 `crates/backend`（Axum + SQLite），
+桌面应用与独立服务器共用同一套 Router，因此下面的接口在两种运行形态下完全一致。
+
+- 所有业务接口都是本地回环上的 JSON-over-HTTP 调用，没有 GraphQL、RPC 或 IPC 入口。
+- 前端（`src/api/`）只通过本文件描述的接口访问业务数据；`invoke` 仅用于取得 API 配置。
+- 数据按 `tenant_id` 隔离。本地安装只有一个租户，结构上预留了多租户。
+
+## 1. 运行形态与连接信息
+
+### 1.1 桌面应用（Tauri）
+
+- 监听地址：`http://127.0.0.1:<port>`，端口从 `17820` 开始，在 `17820–17839` 内取第一个可用端口。
+- 数据库：`app_data_dir/task-board.db`。macOS 为
+  `~/Library/Application Support/com.taskboard.app/task-board.db`。
+- Bearer token：进程启动时随机生成（256 位，十六进制），只通过 `api_config` IPC 命令交给
+  WebView。**外部进程读不到这个 token**，因此除 `/api/health` 外无法直接调用。
+- 租户：`00000000-0000-0000-0000-000000000001`。
+
+### 1.2 独立服务器（供本地 agent / 浏览器调试）
+
+```sh
+cargo run -p task-board-backend --bin server -- --port 17820
+```
+
+| 参数 | 环境变量 | 默认值 |
+| --- | --- | --- |
+| `--db` | `DATABASE_URL` | `sqlite://task-board.db?mode=rwc` |
+| `--port` | `PORT` | `17820` |
+| `--token` | `API_TOKEN` | 未提供时生成并写入 token 文件 |
+
+- token 未通过参数或环境变量提供时，服务器会在数据库同目录创建 `api-token`
+  （Unix 权限 `0600`）并复用；token 不会写入日志。
+- 默认数据库是工作目录下的 `task-board.db`，token 文件即工作目录下的 `api-token`。
+- 数据库使用 WAL、`busy_timeout = 5s`，可与桌面应用同时打开同一文件；但两个进程的事件总线
+  相互独立，桌面窗口不会收到另一个进程产生的 SSE 更新，需要刷新页面。
+
+### 1.3 鉴权
+
+除 `/api/health` 外，每个请求都必须同时携带：
+
+```http
+Authorization: Bearer <api-token>
+X-Tenant-ID: 00000000-0000-0000-0000-000000000001
+```
+
+- 缺少或错误的 token → `401 unauthorized`。
+- 缺少租户头 → `400 tenant_required`。
+- 租户头不是合法 UUID → `400 bad_request`。
+- 租户不存在 → `404 tenant_not_found`。
+
+## 2. 通用约定
+
+### 2.1 请求
+
+- JSON 请求体使用 `Content-Type: application/json`，上限 **1 MiB**。
+- 请求体语法错误、类型不符、缺少 `Content-Type` 或超过上限，统一返回
+  `400 bad_request`（不会返回 413）。
+- `X-Request-Id` 可选，必须是 UUID；合法时原样使用，否则生成 UUID v7。该值会出现在响应头
+  `X-Request-Id` 和错误体的 `request_id` 中。
+- `Accept: application/json`（SSE 接口除外）。
+
+### 2.2 响应
+
+成功响应直接返回 JSON 对象，没有外层信封。分页列表统一为：
+
+```json
+{ "items": [], "total": 0 }
+```
+
+`total` 是忽略分页后的匹配总数。
+
+所有 id 都是 UUID 字符串，所有时间戳都是 RFC 3339 UTC（例如
+`2026-11-29T01:26:03.845623Z`）。
+
+### 2.3 错误信封
+
+任何非 2xx 响应都是：
+
+```json
+{
+  "error": {
+    "code": "validation_failed",
+    "message": "Validation failed",
+    "fields": { "title": "required" },
+    "request_id": "01a224e8-..."
+  }
+}
+```
+
+`fields` 只在字段校验失败时出现，值为机器可读的字段错误码（`required`、`too_long`、
+`invalid`、`unknown`、`not_nullable`、`not_allowed`、`duplicate`、`nested`、`self` 等）。
+`request_id` 与服务端日志中的 `request_id` 一致，报障时请附上。
+
+### 2.4 枚举
+
+| 类别 | 取值 |
+| --- | --- |
+| 状态 key | `backlog`、`todo`、`in_progress`、`in_review`、`done`、`blocked`、`cancelled` |
+| 状态类别 | `unstarted`、`started`、`done`、`closed`（`done`/`closed` 视为已完成） |
+| 优先级 | `urgent`、`high`、`medium`、`low`、`none` |
+| 运行状态 | `queued`、`running`、`succeeded`、`failed`、`cancelled` |
+| 评论作者 | `user`、`agent`、`system` |
+| 活动类型 | `created`、`updated`、`moved`、`archived` |
+
+状态定义属于系统数据，可由 `GET /api/meta` 读取（key、名称、颜色、类别、顺序），
+客户端不应硬编码颜色和名称。
+
+## 3. 端点总览
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查（免鉴权） |
+| GET | `/api/meta` | 租户、状态列、优先级 |
+| GET | `/api/issues` | 任务列表与筛选 |
+| POST | `/api/issues` | 创建任务 |
+| GET | `/api/issues/{id}` | 任务详情（含已归档） |
+| PATCH | `/api/issues/{id}` | 修改字段 |
+| DELETE | `/api/issues/{id}` | 归档任务 |
+| POST | `/api/issues/{id}/move` | 移动 / 改状态 |
+| GET | `/api/issues/{id}/children` | 直接子任务 |
+| POST | `/api/issues/batch` | 批量修改 / 归档 |
+| GET | `/api/labels` | 标签列表 |
+| POST | `/api/labels` | 创建标签 |
+| PATCH | `/api/labels/{id}` | 修改标签 |
+| DELETE | `/api/labels/{id}` | 删除标签 |
+| GET | `/api/issues/{id}/comments` | 评论列表 |
+| POST | `/api/issues/{id}/comments` | 发表评论 / 回复 |
+| PATCH | `/api/comments/{id}` | 修改评论 |
+| DELETE | `/api/comments/{id}` | 删除评论 |
+| GET | `/api/issues/{id}/activity` | 活动时间线 |
+| GET | `/api/search` | 全文搜索 |
+| GET | `/api/agents` | 智能体列表 |
+| POST | `/api/agents` | 创建智能体 |
+| PATCH | `/api/agents/{id}` | 修改智能体 |
+| DELETE | `/api/agents/{id}` | 删除智能体 |
+| POST | `/api/agents/{id}/probe` | 探测 CLI |
+| POST | `/api/agents/{id}/test` | 最小连通性测试（产生费用） |
+| POST | `/api/issues/{id}/run` | 触发运行（202） |
+| GET | `/api/runs` | 运行历史 |
+| GET | `/api/runs/{id}` | 运行详情 |
+| POST | `/api/runs/{id}/cancel` | 取消运行 |
+| GET | `/api/runs/{id}/events` | 事件回放 |
+| GET | `/api/events/stream` | SSE 实时事件流 |
+
+## 4. 健康检查与元数据
+
+### `GET /api/health`
+
+免鉴权、免租户头。
+
+```json
+{ "status": "ok" }
+```
+
+### `GET /api/meta`
+
+```json
+{
+  "tenant": { "id": "00000000-0000-0000-0000-000000000001", "name": "Local" },
+  "statuses": [
+    {
+      "key": "backlog",
+      "name": "待办池",
+      "color": "#94a3b8",
+      "category": "unstarted",
+      "position": 1,
+      "is_system": true
+    }
+  ],
+  "priorities": ["urgent", "high", "medium", "low", "none"]
+}
+```
+
+## 5. 任务（Issue）
+
+### 5.1 任务对象
+
+```json
+{
+  "id": "01a224e8-c345-71d6-92cf-01f15157713a",
+  "tenant_id": "00000000-0000-0000-0000-000000000001",
+  "number": 1,
+  "title": "修复登录跳转",
+  "description": "",
+  "status": "todo",
+  "priority": "high",
+  "due_date": "2026-12-05",
+  "position": 1024.0,
+  "parent_id": null,
+  "parent": null,
+  "subtask_progress": { "total": 0, "completed": 0 },
+  "revision": 3,
+  "labels": [{ "id": "...", "name": "bug", "color": "#ef4444" }],
+  "archived_at": null,
+  "created_at": "2026-11-29T01:26:03Z",
+  "updated_at": "2026-11-29T01:26:04Z"
+}
+```
+
+- `number`：租户内自增编号。
+- `position`：列内排序值，由服务端维护。
+- `parent`：嵌套时返回 `{id, number, title, archived_at}`。
+- `subtask_progress`：只统计直接、未归档子任务。
+- `revision`：每次写入递增，用于乐观并发。
+
+### 5.2 列表 `GET /api/issues`
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `include_archived` | bool | 默认 `false` |
+| `status` | 逗号分隔 | 命中任一状态即可 |
+| `priority` | 逗号分隔 | 命中任一优先级即可 |
+| `label_id` | 逗号分隔 UUID | 带任一标签即可 |
+| `q` | string | 标题 + 描述的大小写不敏感子串，≤200 字符 |
+| `sort` | enum | `board`（默认）、`number`、`title`、`status`、`priority`、`due_date`、`created_at`、`updated_at` |
+| `order` | enum | `asc`（默认）、`desc` |
+| `limit` | int | 默认 2000，上限 2000 |
+| `offset` | int | 默认 0 |
+
+不同参数之间是 AND，同一参数内多个值是 OR。未知状态返回
+`422 {"fields":{"status":"unknown"}}`。
+
+### 5.3 创建 `POST /api/issues`
+
+```json
+{
+  "title": "必填，去空格后 1–200 字符",
+  "description": "可选，≤20000 字符",
+  "status": "可选，默认 backlog",
+  "priority": "可选，默认 none",
+  "due_date": "可选，YYYY-MM-DD 或 null",
+  "label_ids": ["可选，标签 UUID"],
+  "parent_id": "可选，父任务 UUID 或 null"
+}
+```
+
+成功返回 `201` 和任务对象。新任务追加到目标列末尾。`label_ids` 中的未知标签、
+`parent_id` 的未知/成环引用返回 `422`。
+
+### 5.4 详情 `GET /api/issues/{id}`
+
+返回任务对象，**包含已归档任务**。不存在或跨租户 → `404 not_found`。
+
+### 5.5 修改 `PATCH /api/issues/{id}`
+
+只修改出现的字段，省略表示不变。
+
+| 字段 | 可空 | 说明 |
+| --- | --- | --- |
+| `title` | 否 | 1–200 字符 |
+| `description` | 否 | ≤20000 字符 |
+| `priority` | 否 | 枚举值 |
+| `due_date` | 是 | `YYYY-MM-DD`；`null` 清空 |
+| `label_ids` | 是 | 全量替换；`null` 或 `[]` 清空 |
+| `parent_id` | 是 | `null` 变为顶层任务 |
+| `status` | — | **不接受**，出现即 `422 {"status":"not_allowed"}`，改状态请用 `/move` |
+| `expected_revision` | — | 与当前值不符 → `409 revision_conflict` |
+
+对非可空字段显式传 `null` → `422 ... not_nullable`。已归档任务不可修改（`404`）。
+内容没有实际变化时不会递增 `revision`。
+
+### 5.6 归档 `DELETE /api/issues/{id}`
+
+归档并记录 `archived` 活动，返回归档后的任务对象。重复归档返回原对象（幂等）。
+归档任务默认不出现在列表中，不能移动、修改或触发运行。
+
+### 5.7 移动 / 改状态 `POST /api/issues/{id}/move`
+
+请求体：
+
+```json
+{
+  "status": "in_progress",
+  "before_id": "<落点上方的卡片 id，或 null>",
+  "after_id": "<落点下方的卡片 id，或 null>",
+  "expected_revision": 3,
+  "expected_status": "todo"
+}
+```
+
+服务端根据相邻卡片计算 `position`，客户端不传位置。
+
+- `before_id` 是移动后**紧邻上方**的卡片，`after_id` 是**紧邻下方**的卡片；两者必须在目标列中相邻。
+- 目标列已排除被移动的卡片本身。
+- 空列：两者都为 `null`。
+- 移到列首：`before_id: null`，`after_id` 为原第一张卡。
+- 移到列尾：`before_id` 为原最后一张卡，`after_id: null`。
+- 锚点只存在于其他列、或两锚点不相邻 → `409 position_conflict`。
+- 锚点 id 不存在 → `404 not_found`。
+- 把自己作为锚点 → `422 {"before_id":"self"}`；两个锚点相同 → `422 duplicate`。
+- 结果已经成立（重复提交）时是幂等的，不会递增 revision，也不会报冲突。
+
+响应：
+
+```json
+{
+  "issue": { "...": "移动后的任务", "status": "in_progress", "position": 1536.0 },
+  "sibling_updates": [{ "id": "...", "position": 1024.0 }]
+}
+```
+
+`sibling_updates` 只在列内位置需要重排时非空，客户端应同步这些卡片的位置。
+
+### 5.8 子任务 `GET /api/issues/{id}/children`
+
+返回直接、未归档的子任务，按看板顺序排列：`{items, total}`。
+父任务本身可以是已归档状态。
+
+### 5.9 批量 `POST /api/issues/batch`
+
+```json
+{
+  "issue_ids": ["..."],
+  "patch": {
+    "status": "done",
+    "priority": "low",
+    "label_ids": ["..."],
+    "archive": false
+  }
+}
+```
+
+- `issue_ids` 去重后最多 200 个。
+- `archive: true` 不能与其他字段同时出现。
+- 每个任务使用独立 savepoint，单项失败不影响其余项；整体仍返回 `200`。
+
+```json
+{
+  "updated": 1,
+  "unchanged": 0,
+  "skipped": 1,
+  "results": [
+    { "issue_id": "...", "outcome": "updated", "issue": {} },
+    { "issue_id": "...", "outcome": "skipped", "code": "not_found" }
+  ]
+}
+```
+
+`outcome` 为 `updated` / `unchanged` / `skipped`。`skipped` 的 `code` 可能是
+`not_found`、`revision_conflict`、`position_conflict`、`<字段错误>_<字段名>`（如
+`unknown_status`）、`internal` 或 `failed`。
+
+## 6. 标签（Label）
+
+标签对象：
+
+```json
+{ "id": "...", "tenant_id": "...", "name": "bug", "color": "#ef4444", "created_at": "..." }
+```
+
+| 方法 | 路径 | 请求体 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/labels` | — | `{items, total}`，按名称排序 |
+| POST | `/api/labels` | `{name, color}` | `201`；名称租户内唯一，重复 → `422 {"name":"duplicate"}` |
+| PATCH | `/api/labels/{id}` | `{name?, color?}` | 只改出现的字段；`null` → `not_nullable` |
+| DELETE | `/api/labels/{id}` | — | 返回被删除的标签，任务上的关联级联移除 |
+
+约束：名称去空格后 1–40 字符；颜色必须是 `#RRGGBB`。
+
+## 7. 评论（Comment）
+
+评论对象：
+
+```json
+{
+  "id": "...",
+  "tenant_id": "...",
+  "issue_id": "...",
+  "parent_id": null,
+  "author_type": "user",
+  "author_name": null,
+  "body": "已完成",
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+| 方法 | 路径 | 请求体 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/issues/{id}/comments` | — | `{items, total}`，按创建时间升序 |
+| POST | `/api/issues/{id}/comments` | `{body, parent_id?}` | `201`；正文 1–20000 字符 |
+| PATCH | `/api/comments/{id}` | `{body}` | 替换正文；`null` → `not_nullable` |
+| DELETE | `/api/comments/{id}` | — | 返回被删除的评论，其直接回复一并删除 |
+
+通过 API 创建的评论记为 `author_type: "user"`、`author_name: null`。
+`parent_id` 必须是同一任务下的一级评论：未知或属于其他任务 → `422 {"parent_id":"unknown"}`；
+回复再回复 → `422 {"parent_id":"nested"}`（只允许一层）。
+
+## 8. 活动（Activity）
+
+### `GET /api/issues/{id}/activity`
+
+```json
+{
+  "items": [
+    {
+      "id": "...",
+      "tenant_id": "...",
+      "issue_id": "...",
+      "kind": "updated",
+      "payload": {
+        "changes": [{ "field": "priority", "from": "low", "to": "high" }]
+      },
+      "created_at": "..."
+    }
+  ],
+  "total": 1
+}
+```
+
+`payload` 随 `kind` 变化：
+
+- `created`：`{"status": "...", "priority": "..."}`
+- `updated`：`{"changes":[{"field":"title","from":"...","to":"..."}]}`；描述、标签等噪杂字段省略 `from`/`to`
+- `moved`：`{"from":"todo","to":"in_progress"}`
+- `archived`：`{}`
+
+## 9. 搜索
+
+### `GET /api/search?q=<关键词>&limit=<1-100>`
+
+- `q` 必填，缺失 → `422 {"q":"required"}`。
+- 使用 SQLite FTS5，检索未归档任务的标题与描述，按相关度排序。
+- `limit` 默认 20，最大 100。
+
+```json
+{
+  "items": [
+    {
+      "issue": { "...": "完整任务对象" },
+      "snippet": "修复 <mark>登录</mark> 跳转"
+    }
+  ]
+}
+```
+
+`snippet` 已做 HTML 转义，仅用 `<mark>` 标记命中词；渲染时按 HTML 输出，不要再转义一次。
+
+## 10. 智能体（Agent）
+
+智能体对象：
+
+```json
+{
+  "id": "...",
+  "tenant_id": "...",
+  "name": "Claude",
+  "runtime": "claude-code",
+  "model": null,
+  "repo_path": "/absolute/git/worktree",
+  "permission_mode": "acceptEdits",
+  "max_turns": null,
+  "timeout_secs": 1800,
+  "concurrency": 1,
+  "max_budget_usd": null,
+  "cli_path": "/usr/local/bin/claude",
+  "enabled": true,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+| 方法 | 路径 | 请求体 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/agents` | — | `{items, total}`，按名称排序 |
+| POST | `/api/agents` | 见下 | `201` |
+| PATCH | `/api/agents/{id}` | 同创建字段 | 省略不变；`null` 仅可用于 `model`、`max_turns`、`max_budget_usd`、`cli_path` |
+| DELETE | `/api/agents/{id}` | — | 有活动运行 → `409 agent_has_active_runs`；有历史 → `409 agent_has_runs` |
+| POST | `/api/agents/{id}/probe` | 无 | 解析并调用 CLI `--version`，写回 `cli_path` |
+| POST | `/api/agents/{id}/test` | 无 | 发起一次最小模型调用，**会产生费用** |
+
+创建字段：
+
+```json
+{
+  "name": "必填，≤80 字符",
+  "runtime": "claude-code（唯一取值）",
+  "model": "可选，≤100 字符",
+  "repo_path": "必填，必须是存在的 git 工作树",
+  "permission_mode": "plan | acceptEdits（默认）| dontAsk",
+  "max_turns": "可选，1–1000；null 表示不限制",
+  "timeout_secs": "可选，1–86400，默认 1800",
+  "concurrency": "可选，1–4，默认 1",
+  "max_budget_usd": "可选，>0 且 ≤10000；null 表示不限制",
+  "cli_path": "可选，不填则从 PATH 与常见安装位置解析",
+  "enabled": "可选，默认 true"
+}
+```
+
+探测结果：
+
+```json
+{ "installed": true, "path": "/usr/local/bin/claude", "version": "2.x", "error": null }
+```
+
+`installed` 只表示二进制在超时内回答了 `--version`，**不推断登录状态**。
+`error` 可能为 `not_found`、`spawn_failed`、`exit_status`、`timeout`。
+
+测试结果：
+
+```json
+{ "ok": true, "output": "...", "cost_usd": 0.004, "duration_ms": 2100, "error": null }
+```
+
+`error` 可能为 `cli_not_found`、`repo_unavailable`、`spawn_failed`、`timeout`、
+`exit_status`、`invalid_output`。
+
+## 11. 运行（Run）
+
+运行对象：
+
+```json
+{
+  "id": "...",
+  "tenant_id": "...",
+  "issue_id": "...",
+  "agent_id": "...",
+  "status": "queued",
+  "prompt": "触发时固化的任务快照",
+  "previous_status": "todo",
+  "issue_revision": 3,
+  "session_id": null,
+  "worktree_path": null,
+  "branch": null,
+  "exit_code": null,
+  "error_code": null,
+  "error_message": null,
+  "cost_usd": null,
+  "cancel_requested_at": null,
+  "started_at": null,
+  "ended_at": null,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+| 方法 | 路径 | 请求体 / 查询 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/issues/{id}/run` | `{"agent_id":"..."}` | `202`，返回排队中的运行 |
+| GET | `/api/runs` | `?issue_id=&status=queued,running` | `{items, total}`，最新在前 |
+| GET | `/api/runs/{id}` | — | 单个运行 |
+| POST | `/api/runs/{id}/cancel` | — | 终态运行原样返回；排队中立即取消，运行中请求取消 |
+| GET | `/api/runs/{id}/events` | `?after_seq=<n>` | `{items, total}`，按序号回放 |
+
+触发前置条件（`409`）：
+
+| `code` | 含义 |
+| --- | --- |
+| `issue_archived` | 任务已归档 |
+| `agent_disabled` | 智能体被禁用 |
+| `agent_cli_unavailable` | 智能体 CLI 不可用，需先在设置中探测 |
+| `run_already_active` | 该任务已有排队/运行中的运行 |
+
+同一任务同一时间最多一个活动运行。运行对任务状态的影响：
+
+- 排队中的运行真正开始时，任务进入 `in_progress`。
+- 成功 → 任务进入 `in_review`；失败 → 进入 `blocked`；取消 → 恢复 `previous_status`
+  （若原本就是 `in_progress` 则保持不变）。
+- 上述状态迁移只在任务仍处于 `in_progress` 且未归档时生效；否则保留当前状态，并写入一条说明评论。
+
+运行事件记录：
+
+```json
+{
+  "run_id": "...",
+  "seq": 1,
+  "kind": "assistant",
+  "payload": {},
+  "created_at": "..."
+}
+```
+
+`kind` 取值：`init`、`assistant`、`tool_result`、`delta`、`result`、`stderr`、`raw`、`warning`。
+`payload` 已脱敏。事件数量达到上限后，低价值事件会被丢弃并产生 `warning` 事件；
+`result` 与 `warning` 不会被丢弃。
+
+## 12. 服务端事件流（SSE）
+
+### `GET /api/events/stream`
+
+请求头：
+
+```http
+Authorization: Bearer <api-token>
+X-Tenant-ID: <tenant-uuid>
+Accept: text/event-stream
+```
+
+连接后先发送一个 `snapshot`，随后推送本租户的实时事件；空闲时每 15 秒发送一次心跳注释。
+
+```text
+event: snapshot
+data: {"issues": [任务对象], "runs": [queued/running 运行对象]}
+
+event: issue.updated
+data: {"issue": 任务对象}
+
+event: run.updated
+data: {"run": 运行对象}
+
+event: run.log
+data: {"run_id":"...","seq":7,"kind":"assistant","payload":{},"created_at":"..."}
+
+event: resync
+data: {"skipped":12}
+```
+
+- `resync` 表示客户端消费过慢、已有事件被丢弃，应重新拉取状态后继续读取。
+- 浏览器的 `EventSource` 无法附加 Bearer 头，前端通过 `fetch` 读取并自行解析 SSE 帧；
+  其他本地 agent 同理，使用 `fetch`/curl 而不是 `EventSource`。
+
+## 13. 错误码汇总
+
+| HTTP | `code` | 含义 |
+| --- | --- | --- |
+| 400 | `bad_request` | JSON/查询参数格式错误，或租户头不是 UUID |
+| 400 | `tenant_required` | 缺少 `X-Tenant-ID` |
+| 401 | `unauthorized` | 缺少或错误的 Bearer token |
+| 404 | `not_found` | 资源不存在（含跨租户，无法区分） |
+| 404 | `tenant_not_found` | 租户不存在 |
+| 409 | `revision_conflict` | 乐观并发校验失败 |
+| 409 | `position_conflict` | 移动锚点过期或不相邻 |
+| 409 | `issue_archived`、`agent_disabled`、`agent_cli_unavailable`、`run_already_active` | 运行前置条件不满足 |
+| 409 | `agent_has_active_runs`、`agent_has_runs` | 智能体仍被运行引用 |
+| 422 | `validation_failed` | 字段校验失败，见 `fields` |
+| 500 | `internal` | 未预期错误，请附 `request_id` |
+
+## 14. 调用示例
+
+```sh
+BASE=http://127.0.0.1:17820
+TOKEN=$(cat api-token)
+TENANT=00000000-0000-0000-0000-000000000001
+
+curl -s "$BASE/api/health"
+
+curl -s -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
+  "$BASE/api/issues?status=todo&priority=urgent&sort=due_date"
+
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
+  -H 'Content-Type: application/json' \
+  "$BASE/api/issues" \
+  -d '{"title":"修复登录跳转","description":"复现步骤……","status":"todo","priority":"high"}'
+
+# 把任务移到 in_progress 列首：after_id 取该列当前第一张卡；空列时两者都为 null
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
+  -H 'Content-Type: application/json' \
+  "$BASE/api/issues/$ID/move" \
+  -d '{"status":"in_progress","before_id":null,"after_id":"<该列第一张卡的 id>"}'
+
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
+  "$BASE/api/issues/$ID"
+```
+
+## 15. 与本地 agent 集成
+
+- 桌面应用的 token 无法被外部进程读取，agent 集成请使用独立服务器（或在浏览器调试模式下
+  使用 `VITE_API_TOKEN`）。
+- 独立服务器会在数据库旁写 `api-token`；agent 读取该文件即可。
+- 项目内提供了配套 skill：`.claude/skills/task-board/`（`SKILL.md` 为操作规则，
+  `reference.md` 为字段级参考，`scripts/tb` 是自动解析地址与凭据的 curl 封装）。
+  用法示例：
+
+  ```sh
+  bash .claude/skills/task-board/scripts/tb GET "issues?status=todo"
+  bash .claude/skills/task-board/scripts/tb POST issues '{"title":"..."}'
+  ```
