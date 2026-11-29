@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# tb — minimal HTTP client for the local Task Board API.
+#
+# Resolves the base URL, bearer token, and tenant once, then forwards one
+# request. Depends only on bash and curl.
+
+set -euo pipefail
+
+BASE_URL=""
+TENANT_ID=""
+TOKEN=""
+
+usage() {
+    cat <<'EOF'
+tb — call the local Task Board HTTP API
+
+Usage:
+  tb health                  probe /api/health (no credentials needed)
+  tb config                  show resolved address and tenant (token redacted)
+  tb GET <path> [body]       read
+  tb POST <path> [body]      create or act
+  tb PATCH <path> [body]     partial update
+  tb DELETE <path>           archive / delete
+  tb stream                  follow /api/events/stream (SSE)
+
+  <path> may be "/api/issues" or the shorthand "issues".
+  [body] is a JSON string, @file, or "-" to read stdin.
+
+Environment:
+  TASK_BOARD_API_URL     e.g. http://127.0.0.1:17820 (skips discovery)
+  TASK_BOARD_PORT        port on 127.0.0.1 (used when API_URL is unset)
+  TASK_BOARD_API_TOKEN   bearer token (else read from a token file)
+  TASK_BOARD_TOKEN_FILE  path to a file containing only the token
+  TASK_BOARD_TENANT_ID   tenant uuid (default: the local tenant)
+
+Exit codes: 0 ok, 1 HTTP error, 2 missing configuration, 3 unreachable.
+EOF
+}
+
+# Prints a base URL. With a token, discovery prefers a port that accepts it,
+# which picks the standalone server over the desktop app's loopback port.
+resolve_base_url() {
+    local token="${1-}" port fallback=""
+
+    if [[ -n "${TASK_BOARD_API_URL:-}" ]]; then
+        printf '%s' "${TASK_BOARD_API_URL%/}"
+        return 0
+    fi
+    if [[ -n "${TASK_BOARD_PORT:-}" ]]; then
+        printf 'http://127.0.0.1:%s' "$TASK_BOARD_PORT"
+        return 0
+    fi
+
+    for port in $(seq 17820 17839); do
+        curl -fsS --noproxy 127.0.0.1 -m 0.5 \
+            "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1 || continue
+
+        if [[ -z "$fallback" ]]; then
+            fallback="http://127.0.0.1:${port}"
+        fi
+        if [[ -z "$token" ]]; then
+            break
+        fi
+        if curl -fsS --noproxy 127.0.0.1 -m 0.5 \
+            -H "Authorization: Bearer ${token}" \
+            -H "X-Tenant-ID: ${TENANT_ID}" \
+            "http://127.0.0.1:${port}/api/meta" >/dev/null 2>&1; then
+            printf 'http://127.0.0.1:%s' "$port"
+            return 0
+        fi
+    done
+
+    printf '%s' "${fallback:-http://127.0.0.1:17820}"
+}
+
+# Prints the token, or returns 1 when none is configured.
+resolve_token() {
+    if [[ -n "${TASK_BOARD_API_TOKEN:-}" ]]; then
+        printf '%s' "$TASK_BOARD_API_TOKEN"
+        return 0
+    fi
+
+    local candidates=() root candidate value
+    if [[ -n "${TASK_BOARD_TOKEN_FILE:-}" ]]; then
+        candidates+=("$TASK_BOARD_TOKEN_FILE")
+    fi
+    candidates+=("./api-token")
+    root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    if [[ -n "$root" ]]; then
+        candidates+=("$root/api-token")
+    fi
+
+    for candidate in "${candidates[@]}"; do
+        [[ -f "$candidate" ]] || continue
+        value=$(tr -d '[:space:]' <"$candidate")
+        if [[ -n "$value" ]]; then
+            printf '%s' "$value"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+read_body() {
+    case "$1" in
+        @*) cat -- "${1#@}" ;;
+        -) cat ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+normalize_path() {
+    case "$1" in
+        /api | /api/*) printf '%s' "$1" ;;
+        /*) printf '/api%s' "$1" ;;
+        *) printf '/api/%s' "$1" ;;
+    esac
+}
+
+http() {
+    local method="$1" path body="${3-}"
+    path=$(normalize_path "$2")
+
+    local request_id
+    request_id=$(uuidgen 2>/dev/null || printf '%s-%s' "$$" "$RANDOM")
+
+    local args=(
+        -sS --noproxy 127.0.0.1 -X "$method"
+        -H "Authorization: Bearer ${TOKEN}"
+        -H "X-Tenant-ID: ${TENANT_ID}"
+        -H "Accept: application/json"
+        -H "X-Request-Id: ${request_id}"
+        -w $'\n%{http_code}'
+    )
+    if [[ -n "$body" ]]; then
+        args+=(-H "Content-Type: application/json" --data-binary "$(read_body "$body")")
+    fi
+
+    local response status payload
+    if ! response=$(curl "${args[@]}" "${BASE_URL}${path}"); then
+        echo "tb: cannot reach ${BASE_URL} — is the Task Board server running?" >&2
+        exit 3
+    fi
+
+    status="${response##*$'\n'}"
+    payload="${response%$'\n'*}"
+
+    if [[ -n "$payload" ]]; then
+        printf '%s\n' "$payload"
+    fi
+    if [[ "$status" -ge 400 ]]; then
+        echo "tb: HTTP ${status}" >&2
+        exit 1
+    fi
+}
+
+stream() {
+    if ! curl -sS -N --noproxy 127.0.0.1 \
+        -H "Authorization: Bearer ${TOKEN}" \
+        -H "X-Tenant-ID: ${TENANT_ID}" \
+        -H "Accept: text/event-stream" \
+        "${BASE_URL}/api/events/stream"; then
+        echo "tb: event stream ended unexpectedly" >&2
+        exit 3
+    fi
+}
+
+missing_token() {
+    cat >&2 <<'EOF'
+tb: no API token found.
+   Set TASK_BOARD_API_TOKEN or TASK_BOARD_TOKEN_FILE, or start the standalone
+   server (cargo run -p task-board-backend --bin server), which writes an
+   api-token file next to its database.
+   The desktop app generates its token in-process, so external programs cannot
+   read it; use the standalone server for agent access.
+EOF
+    exit 2
+}
+
+main() {
+    local command="${1-}"
+    TENANT_ID="${TASK_BOARD_TENANT_ID:-00000000-0000-0000-0000-000000000001}"
+
+    case "$command" in
+        "" | -h | --help | help)
+            usage
+            exit 0
+            ;;
+        health)
+            BASE_URL=$(resolve_base_url "")
+            if ! curl -sS --noproxy 127.0.0.1 -m 5 "${BASE_URL}/api/health"; then
+                echo "tb: cannot reach ${BASE_URL} — is the Task Board server running?" >&2
+                exit 3
+            fi
+            printf '\n'
+            exit 0
+            ;;
+        config)
+            local shown="(missing)"
+            if TOKEN=$(resolve_token); then
+                shown="${TOKEN:0:4}..."
+            fi
+            BASE_URL=$(resolve_base_url "$TOKEN")
+            printf 'base_url=%s\ntenant_id=%s\ntoken=%s\n' "$BASE_URL" "$TENANT_ID" "$shown"
+            exit 0
+            ;;
+        stream | GET | POST | PATCH | DELETE)
+            ;;
+        *)
+            echo "tb: unknown command '${command}'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+
+    TOKEN=$(resolve_token) || missing_token
+    BASE_URL=$(resolve_base_url "$TOKEN")
+
+    case "$command" in
+        stream)
+            stream
+            ;;
+        GET | POST | PATCH | DELETE)
+            if [[ -z "${2-}" ]]; then
+                echo "tb: ${command} needs a path" >&2
+                usage >&2
+                exit 2
+            fi
+            http "$command" "$2" "${3-}"
+            ;;
+    esac
+}
+
+main "$@"
