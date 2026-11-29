@@ -23,6 +23,11 @@ description: 在本地 Task Board 上创建、读取和流转卡片：建卡必�
 | 地址 | `TASK_BOARD_API_URL`，其次 `TASK_BOARD_PORT` | 探测 `127.0.0.1:17820–17839` |
 | token | `TASK_BOARD_API_TOKEN`，其次 `TASK_BOARD_TOKEN_FILE`，其次向上查找 `api-token` | — |
 | 租户 | `TASK_BOARD_TENANT_ID` | `00000000-0000-0000-0000-000000000001` |
+| 硬超时 | `TASK_BOARD_TIMEOUT` | `60s`（1–600） |
+| 输出上限 | `TASK_BOARD_MAX_OUTPUT_BYTES` | `1 MiB` |
+| 审计日志 | `TASK_BOARD_AUDIT_LOG` | 关闭 |
+| 远程地址 | `TASK_BOARD_ALLOW_REMOTE` | 禁止；只允许回环 |
+| 任意读路径 | `TASK_BOARD_ALLOW_ANY_PATH` | 禁止；只读 cwd/skill/TMPDIR |
 
 鉴权是每个请求两个头：
 
@@ -30,6 +35,9 @@ description: 在本地 Task Board 上创建、读取和流转卡片：建卡必�
 Authorization: Bearer <api-token>
 X-Tenant-ID: <tenant-uuid>
 ```
+
+只接受回环地址（`127.0.0.1` / `localhost` / `::1`），并拒绝 HTTP 重定向，
+避免 token 离开本机。完整的输入输出、退出码和幂等语义见 [contract.md](contract.md)。
 
 ### 启动可被 agent 访问的服务
 
@@ -114,6 +122,9 @@ EOF
 `--status` 默认 `todo`（待开始）。需要先放待办池用 `--status backlog`。
 `--label` 可重复，接受标签名或 UUID。`--parent` 建子任务。
 
+已有同标题的未归档卡片时，`add` 默认拒绝创建并提示已有编号（best-effort 去重）；
+确需重复时加 `--allow-duplicate`。
+
 ## 读取卡片
 
 ```sh
@@ -161,6 +172,9 @@ python3 scripts/tbcard comment 12 "已实现，commit abc123；npm run test 全�
 python3 scripts/tbcard comment 12 --file notes.md
 ```
 
+评论不是幂等操作：每次调用都会新增一条。重试前先 `show 12 --comments` 检查，
+避免重复刷评论。
+
 移到 `done` 之前：
 
 1. 逐条核对验收标准，全部满足；
@@ -197,7 +211,20 @@ python3 scripts/tbcard comment 12 --file notes.md
 | 422 | `validation_failed` | 看 `fields`，按字段修正后重试 |
 | 500 | `internal` | 把 `request_id` 一并报告 |
 
+## 调用契约与安全边界
+
+- 单请求 20s、整体硬超时 60s（`TASK_BOARD_TIMEOUT`）；输出上限 1 MiB。
+- 只连回环地址，拒绝 HTTP 重定向，token 不会发给远端或跟随跳转。
+- `--desc-file` / `--file` 只允许读当前目录、skill 目录、`TMPDIR`、`/tmp`。
+- `raw` 只读：只允许 GET health/meta/issues/labels/search；写操作只能走
+  add/move/comment/edit，禁止 agents/runs/events，归档/删除永远禁止。
+- 不调用 shell，不派生子进程，不写临时文件，不驻留；执行完即退出。
+- 归档永远由人手动完成。
+
+完整命令输入/输出、退出码和幂等语义见 [contract.md](contract.md)。
+
 ## 接口速查
 
+- 本 skill 的 `contract.md`：命令契约、退出码、超时、权限与幂等。
 - 本 skill 的 `reference.md`：卡片相关的重要接口、字段、锚点语义。
 - 仓库 `docs/http-api.md`：全部接口的完整定义。
