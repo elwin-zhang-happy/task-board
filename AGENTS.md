@@ -14,20 +14,22 @@ Task Board is a Tauri 2 desktop application with a Vue 3 and TypeScript frontend
 
 The Axum/SQLite backend lives in `crates/backend`; the desktop app and the standalone server share one Router. Keep business rules out of Vue. Do not hand-edit `dist/`, `src-tauri/gen/`, or `src-tauri/target/`.
 
-## Agent Card Workflow
+## Agent Workflow (Task Board skill)
 
-Agents (Claude Code, Codex, other CLIs) drive cards through the local HTTP API.
-The workflow lives in `skills/task-board-cards/`:
+Agents (Claude Code, Codex, other CLIs) drive the board through the local HTTP API.
+The skill lives in `skills/task-board/`:
 
-- `SKILL.md` — when to create/read/move a card, and the hard rules.
+- `SKILL.md` — when to create/read/move a card, the general API rules, and the hard rules.
 - `contract.md` — command inputs/outputs, exit codes, timeouts, permissions.
-- `reference.md` — the card endpoints, fields, and move semantics.
-- `scripts/tbcard` — Python 3 stdlib client (`doctor`, `add`, `show`, `move`,
-  `start`/`test`/`done`, `comment`).
+- `reference.md` — the full endpoint and field reference.
+- `scripts/tb` — single-file Python 3 stdlib client. General calls (`GET`/`POST`/
+  `PATCH`/`DELETE`, `health`, `config`, `stream`) and card commands (`doctor`,
+  `add`, `show`, `ls`, `find`, `move`, `start`/`test`/`done`, `comment`, `edit`).
 - `templates/card.md` — description template with acceptance criteria.
 
 Read that `SKILL.md` before creating or moving a card. Cards must carry complete
-acceptance criteria. Never archive or delete cards — a human archives manually.
+acceptance criteria. Never archive or delete cards — a human archives manually
+(the client refuses issue archiving unless a human sets `TASK_BOARD_ALLOW_ARCHIVE=1`).
 
 ## Build, Test, and Development Commands
 

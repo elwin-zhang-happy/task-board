@@ -1,157 +1,308 @@
 ---
 name: task-board
-description: Read and change tasks in the local Task Board app over its HTTP API — list, search, create, edit, move, and archive issues; manage labels, subtasks, comments, and agent runs. Use when the user asks about their board, backlog, or tasks, wants an issue filed or updated, or wants a run triggered or inspected.
+description: 读改本地 Task Board 上的任务：通用 HTTP API 调用（列表、搜索、建卡、改字段、换列、标签、子任务、评论、活动、agent 运行、SSE），以及受约束的卡片工作流（建卡必须写完整验收清单；开工移入进行中 in_progress，只做测试/验收移入待验收 in_review，验收全部通过移入已完成 done；用评论记录证据；禁止归档）。Use when the user asks about their board, backlog or tasks, wants an issue filed/updated/moved, wants a run triggered or inspected, or asks an agent to work a task-board card. Do not archive or delete cards on your own initiative.
 ---
 
 # Task Board
 
-Task Board is a local-first kanban desktop app (Tauri 2 + Axum + SQLite). Every
-business operation is a JSON-over-HTTP call against a loopback server, so any
-local agent can drive it without touching the GUI.
+Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + SQLite）。所有业务操作
+都是发往回环 HTTP 服务端的 JSON 调用，任何本地 agent 都能在不碰 GUI 的情况下驱动它。
 
-All commands below use `scripts/tb`, a thin curl wrapper that resolves the
-address and credentials once. Drop to plain `curl` only when you need
-something `tb` hides.
+本 skill 提供两层能力，共用一个客户端 `scripts/tb`（单文件 Python 3，只用标准库）：
 
-For card-workflow requests — file a feature card, read a card's requirements,
-move it to 进行中 / 待验收 / 已完成 — prefer the `task-board-cards` skill. It
-enforces complete acceptance criteria and deliberately offers no archive
-command: a human archives cards.
-
-## Connect
-
-`tb` resolves each value in this order:
-
-| Value | Source | Default |
+| 层 | 用途 | 命令 |
 | --- | --- | --- |
-| base URL | `TASK_BOARD_API_URL`, then `TASK_BOARD_PORT`, then probe `17820–17839` | `http://127.0.0.1:17820` |
-| token | `TASK_BOARD_API_TOKEN`, then `TASK_BOARD_TOKEN_FILE`, then `./api-token` (also repo root) | — |
-| tenant | `TASK_BOARD_TENANT_ID` | `00000000-0000-0000-0000-000000000001` |
+| 通用 API | 任意接口调用，字段级控制 | `tb GET/POST/PATCH/DELETE <path>`、`tb stream` |
+| 卡片工作流 | 建卡、读卡、换列、评论；带验收与归档约束 | `tb add/show/ls/find/move/start/test/done/comment` |
 
-Check connectivity before doing anything else:
+卡片引用 `<card>` 支持三种写法：UUID、`#12`、`12`（卡片编号）。
 
-```sh
-bash scripts/tb health     # {"status":"ok"} — public, no token needed
-bash scripts/tb GET meta   # tenant, status keys, priorities
+下文 `scripts/tb` 路径相对于本 skill 目录。从仓库根目录执行时用
+`skills/task-board/scripts/tb`；`.claude/skills` 和 `.agents/skills` 都是指向
+`skills/` 的符号链接，几种路径等价。装到全局 skill 目录时用其绝对路径。
+
+## 连接与配置
+
+`tb` 按顺序解析连接信息：
+
+| 项 | 环境变量 | 默认 |
+| --- | --- | --- |
+| 地址 | `TASK_BOARD_API_URL`，其次 `TASK_BOARD_PORT` | 探测 `127.0.0.1:17820–17839` |
+| token | `TASK_BOARD_API_TOKEN`，其次 `TASK_BOARD_TOKEN_FILE`，其次向上查找 `api-token`（到 work tree 根） | — |
+| 租户 | `TASK_BOARD_TENANT_ID` | `00000000-0000-0000-0000-000000000001` |
+| 单请求超时 | 固定 `20s` | `20s` |
+| 硬超时 | `TASK_BOARD_TIMEOUT` | `60s`（1–600）；`stream` 不设 |
+| 输出上限 | `TASK_BOARD_MAX_OUTPUT_BYTES` | `1 MiB` |
+| 审计日志 | `TASK_BOARD_AUDIT_LOG` | 关闭 |
+| 远程地址 | `TASK_BOARD_ALLOW_REMOTE` | 禁止；只允许回环 |
+| 任意读路径 | `TASK_BOARD_ALLOW_ANY_PATH` | 禁止；只读 cwd/skill/TMPDIR |
+| 归档 issue | `TASK_BOARD_ALLOW_ARCHIVE` | 禁止；归档由人手动完成 |
+
+每个请求两个头：
+
+```http
+Authorization: Bearer <api-token>
+X-Tenant-ID: <tenant-uuid>
 ```
 
-If `tb` reports no token:
+只接受回环地址（`127.0.0.1` / `localhost` / `::1`），并拒绝 HTTP 重定向，
+避免 token 离开本机。读 token 时不要把它打印出来；`tb config` 只显示前 4 位。
 
-- **Standalone server** (the agent-facing setup). `cargo run -p task-board-backend
-  --bin server -- --port 17820` writes an `api-token` file next to its SQLite
-  database (the repo root by default), which `tb` picks up automatically.
-- **Desktop app.** Its token is generated in-process and handed only to the
-  WebView through the `api_config` IPC command; other processes cannot read it.
-  Either run the standalone server, or point it at the app's database
-  (`~/Library/Application Support/com.taskboard.app/task-board.db` on macOS).
-  Caveat: the desktop window does not receive SSE updates produced by the
-  other process, so reload it to see changes.
+### 启动可被 agent 访问的服务
 
-Read the token from the environment or file — never print it in output.
-`tb config` shows it redacted.
-
-## Use it
-
-Generic call: `tb <METHOD> <path> [body]`. The path may be `/api/issues` or the
-shorthand `issues`; the body is a JSON string, `@file`, or `-` for stdin. `tb`
-prints the response body on stdout and exits non-zero for HTTP >= 400.
+桌面应用的 token 在进程内生成、只交给 WebView，外部 agent 读不到。要用**独立服务器**：
+它把 token 写到数据库同目录的 `api-token`（默认仓库根目录），`tb` 会自动读到。
 
 ```sh
-bash scripts/tb GET  "issues?status=todo&priority=urgent"
-bash scripts/tb POST issues '{"title":"Fix login redirect","priority":"high"}'
-bash scripts/tb PATCH "issues/$ID" '{"description":"Repro steps ..."}'
+# 仓库根目录执行；默认端口 17820，默认数据库 ./task-board.db
+cargo run -p task-board-backend --bin server -- --port 17820
+
+# 或使用已构建的二进制
+./target/debug/server --port 17820
 ```
 
-Common flows:
+独立服务器可以和桌面应用打开同一个数据库（WAL 模式），但两者事件总线独立，
+桌面窗口需要刷新才能看到 agent 的改动。
+
+### 先自检
 
 ```sh
-# What is on the board?
-bash scripts/tb GET "issues?status=backlog,todo&sort=priority&order=desc"
-bash scripts/tb GET "search?q=redirect&limit=10"
-
-# File a task; read the new id from .id in the response
-bash scripts/tb POST issues '{"title":"...","description":"...","status":"todo"}'
-
-# Edit fields — status is NOT editable here (see rule 1)
-bash scripts/tb PATCH "issues/$ID" '{"priority":"high","due_date":"2026-12-05"}'
-
-# Change status / reorder: pass the two neighbouring cards
-bash scripts/tb POST "issues/$ID/move" \
-  '{"status":"in_progress","before_id":null,"after_id":"<first-card-id>"}'
-
-# Record progress and close out
-bash scripts/tb POST "issues/$ID/comments" '{"body":"Done in commit abc123"}'
-bash scripts/tb DELETE "issues/$ID"        # archive, idempotent
+python3 scripts/tb doctor     # 地址、租户、打码 token、health、状态列
+python3 scripts/tb config     # 只显示解析结果
+python3 scripts/tb health     # {"status":"ok"}，免凭据
 ```
 
-## Rules that bite
+`token: (缺失)` 时先解决上面的服务问题。
 
-1. **Status changes only through move.** `PATCH /api/issues/{id}` rejects any
-   `status` field, including `null`. Use `POST /api/issues/{id}/move`.
-2. **Move anchors are the neighbours, not the card itself.** `before_id` is the
-   card that will sit immediately *above* the moved card; `after_id` the card
-   *below* it. They must be adjacent in the target column. An empty column
-   takes both as `null`; top of a column is `before_id: null` plus the first
-   card as `after_id`; bottom is the last card as `before_id` plus
-   `after_id: null`. Fetch the column first: `GET issues?status=<key>`.
-   Non-adjacent anchors, or anchors outside the target column, are
-   `409 position_conflict`; an unknown anchor id is `404 not_found`.
-3. **Stale writes are rejected.** `PATCH` and `/move` accept
-   `expected_revision` (`409 revision_conflict` on mismatch); `/move` also
-   accepts `expected_status`. Omit them for last-write-wins.
-4. **Explicit `null` clears; omission leaves unchanged.** Nullable fields:
-   `due_date`, `label_ids` (`null` or `[]` clears), `parent_id` (`null`
-   detaches). `null` for a non-nullable field is `422 ... not_nullable`.
-5. **Archive, don't delete.** `DELETE /api/issues/{id}` sets `archived_at`.
-   Archived issues are hidden unless `include_archived=true`, and cannot be
-   moved or run.
-6. **List filters combine per key.** `status`, `priority`, and `label_id` are
-   comma-separated and OR within a key, AND across keys. `limit` defaults to
-   2000 (max 2000). `q` on the list endpoint is a case-insensitive substring
-   search; `GET /api/search` is FTS5 with ranked `<mark>` snippets.
-7. **Batch** applies one patch to at most 200 ids in one transaction and
-   returns a per-item outcome (`updated`, `unchanged`, `skipped` + `code`).
-8. **Comments nest one level.** A `parent_id` must name a top-level comment of
-   the same issue; deeper nesting is `422 nested`.
-9. **Subtasks are ordinary issues with `parent_id`.** `GET
-   issues/{id}/children` lists direct active children. Progress is derived, not
-   stored.
+## 通用 API 调用
 
-## Errors
+```sh
+tb GET    <path> [body]
+tb POST   <path> [body]
+tb PATCH  <path> [body]
+tb DELETE <path> [body]
+tb stream
+```
 
-Every non-2xx response has the same envelope:
+- `<path>` 可写 `/api/issues` 或简写 `issues`。
+- `[body]` 是 JSON 字符串、`@文件` 或 `-`（stdin）；**原样转发**，不会重新序列化，
+  所以要传合法 JSON。
+- 响应原文打印到 stdout；HTTP >= 400 打印错误信封并按退出码 `1` 退出。
+- `DELETE /api/issues/{id}` 是归档，默认拒绝；只有人明确要求时设
+  `TASK_BOARD_ALLOW_ARCHIVE=1`。删除标签/评论/agent 不受此限制。
+- `tb stream` 跟随 `/api/events/stream`（SSE），不设硬超时、不受输出上限约束。
+
+```sh
+tb GET  "issues?status=todo&priority=urgent"
+tb GET  "issues?status=backlog,todo&sort=priority&order=desc"
+tb GET  "search?q=redirect&limit=10"
+tb POST issues '{"title":"Fix login redirect","priority":"high"}'
+tb PATCH "issues/$ID" '{"priority":"high","due_date":"2026-12-05"}'
+tb POST "issues/$ID/comments" '{"body":"Done in commit abc123"}'
+tb GET  "issues/$ID/children"
+tb GET  "issues/$ID/activity"
+```
+
+### 容易踩的规则
+
+1. **状态只能通过 move 改。** `PATCH /api/issues/{id}` 出现 `status` 字段就拒绝
+   （`422 {"status":"not_allowed"}`）。用 `POST /api/issues/{id}/move`，或简单的
+   `POST /api/issues/batch`（单卡换列，落到目标列列首）。
+2. **`/move` 的锚点是相邻卡片，不是被移动的卡片。** `before_id` 是移动后紧邻
+   **上方**的卡片，`after_id` 是紧邻**下方**的卡片；两者必须在目标列中相邻。
+   空列两个都 `null`；列首 `before_id: null` + 原第一张卡；列尾原最后一张卡 +
+   `after_id: null`。锚点不相邻/不在目标列 → `409 position_conflict`；
+   未知锚点 → `404 not_found`。
+3. **过期写入被拒绝。** `PATCH` 和 `/move` 接受 `expected_revision`
+   （不一致 → `409 revision_conflict`）；`/move` 还接受 `expected_status`。
+   不传则 last-write-wins。
+4. **显式 `null` 清空，省略表示不变。** 可空字段：`due_date`、`label_ids`
+   （`null` 或 `[]` 清空）、`parent_id`（`null` 变顶层）。非可空字段传 `null` →
+   `422 not_nullable`。
+5. **归档不是删除，且 agent 不主动归档。** `DELETE /api/issues/{id}` 只设置
+   `archived_at`；已归档卡片默认隐藏（`include_archived=true` 可见），不能移动或运行。
+6. **列表筛选：同一 key 内 OR，不同 key 之间 AND。** `status`、`priority`、
+   `label_id` 都是逗号分隔。`limit` 默认/上限 2000；列表的 `q` 是标题+描述子串，
+   `GET /api/search` 是 FTS5（带 `<mark>` 高亮）。
+7. **Batch** 一次最多 200 个 id，单事务、每项独立 savepoint，返回逐项 outcome
+   （`updated` / `unchanged` / `skipped` + `code`）。
+8. **评论只嵌套一层。** `parent_id` 必须指向同卡片的一级评论，再嵌套 → `422 nested`。
+9. **子任务是带 `parent_id` 的普通 issue。** 进度是派生的，不单独存储。
+
+### 错误信封
+
+所有非 2xx 响应格式一致：
 
 ```json
 {"error":{"code":"validation_failed","message":"Validation failed","fields":{"title":"required"},"request_id":"01a2..."}}
 ```
 
-| Status | `code` | Meaning |
+| HTTP | `code` | 含义 |
 | --- | --- | --- |
-| 400 | `bad_request`, `tenant_required`, `tenant_not_found` | malformed JSON/query; missing or unknown tenant header |
-| 401 | `unauthorized` | missing or wrong bearer token |
-| 404 | `not_found` | unknown id, or an id from another tenant |
-| 409 | `revision_conflict`, `position_conflict` | stale guard / non-adjacent anchors — refetch and retry |
-| 409 | `agent_disabled`, `agent_cli_unavailable`, `run_already_active`, `issue_archived` | run preconditions |
-| 422 | `validation_failed` | `fields` maps field name to a code |
-| 500 | `internal` | include the `request_id` when reporting |
+| 400 | `bad_request`, `tenant_required`, `tenant_not_found` | JSON/查询语法错；缺租户头或租户未知 |
+| 401 | `unauthorized` | token 缺失或错误 |
+| 404 | `not_found` | id 不存在，或属于其他租户 |
+| 409 | `revision_conflict`, `position_conflict` | 版本过期 / 锚点不合法——重读后重试 |
+| 409 | `agent_disabled`, `agent_cli_unavailable`, `run_already_active`, `issue_archived` | run 前置条件不满足 |
+| 422 | `validation_failed` | `fields` 是字段名到错误码的映射 |
+| 500 | `internal` | 报障时附上 `request_id` |
 
-Quote the `request_id` in bug reports; it matches the server log line.
+`request_id` 与服务端日志一致。
 
-## Agent runs (optional, costs money)
+### Agent 运行（可选，会产生费用）
 
-Runs execute a configured CLI agent against an issue in an isolated git
-worktree. Triggering one requires a configured agent (see `agents`).
+运行会让已配置的 CLI agent 在隔离的 git worktree 里处理一张 issue。触发前需要
+已配置的 agent。
 
 ```sh
-bash scripts/tb GET agents
-bash scripts/tb POST "issues/$ID/run" '{"agent_id":"<agent-id>"}'   # 202
-bash scripts/tb GET "runs?issue_id=$ID"
-bash scripts/tb GET "runs/$RUN_ID/events?after_seq=0"
-bash scripts/tb POST "runs/$RUN_ID/cancel"
+tb GET  agents
+tb POST "issues/$ID/run" '{"agent_id":"<agent-id>"}'   # 202
+tb GET  "runs?issue_id=$ID"
+tb GET  "runs/$RUN_ID/events?after_seq=0"
+tb POST "runs/$RUN_ID/cancel"
 ```
 
-Live updates: `bash scripts/tb stream` follows `/api/events/stream` (events:
-`snapshot`, `run.log`, `run.updated`, `issue.updated`, `resync`). The browser
-`EventSource` cannot send a bearer token, so stream over `fetch` or curl.
+实时更新用 `tb stream`（事件：`snapshot`、`run.log`、`run.updated`、
+`issue.updated`、`resync`）。浏览器 `EventSource` 不能带 bearer token，所以要
+用 `tb stream` 或自己用 `fetch`/curl。
 
-Full endpoint and field reference: [reference.md](reference.md).
+## 卡片工作流
+
+### 建卡规范（强制）
+
+一个卡片 = 一个可独立验收的功能。描述必须包含**这个功能的完整验收**，而不是一句话
+标题。`tb add` 会检查描述里有「验收标准」标题和至少一个 `- [ ]` 条目，缺失就拒绝创建。
+
+模板（`tb template` 可直接打印）：
+
+```markdown
+## 背景
+（为什么要做；现状和问题）
+
+## 目标
+（完成后用户/系统能做什么；范围与不做什么）
+
+## 验收标准
+- [ ] （可观察行为 1：给定…当…则…）
+- [ ] （正常路径）
+- [ ] （失败/边界路径）
+- [ ] （数据或权限约束）
+
+## 验证方式
+（具体命令、测试文件或手动步骤；期望结果）
+```
+
+验收条目要求：
+
+- 每条都**可观察、可判定**，不要写“代码质量好”“功能正常”这类无法验证的话。
+- 覆盖正常路径、失败路径、边界条件；涉及数据时写清约束。
+- 把用户需求里提到的所有验收点都写进去，不要只挑一条。
+- 描述上限 20,000 字符；标题 1–200 字符。
+
+```sh
+python3 scripts/tb add \
+  --title "登录失败后保留原页面并提示错误" \
+  --desc-file - \
+  --priority high \
+  --status todo <<'EOF'
+## 背景
+现在登录失败会整页刷新，用户输入丢失。
+
+## 目标
+失败时停留当前页，显示服务端错误信息；成功仍跳转首页。
+
+## 验收标准
+- [ ] 输入错误密码提交后，页面不刷新，URL 不变
+- [ ] 邮箱和密码输入框保留用户已填内容
+- [ ] 错误提示显示服务端返回的 message
+- [ ] 连续失败 3 次后按钮禁用 30 秒
+
+## 验证方式
+npm run build && npm run test；手动用错误密码登录两次。
+EOF
+```
+
+`--status` 默认 `todo`（待开始）；先放待办池用 `--status backlog`。
+`--label` 可重复，接受标签名或 UUID。`--parent` 建子任务。
+已有同标题未归档卡片时默认拒绝创建并提示已有编号（best-effort 去重）；
+确需重复时加 `--allow-duplicate`。
+
+### 读卡
+
+```sh
+python3 scripts/tb show 12                 # 标题、状态、标签、完整描述
+python3 scripts/tb show 12 --comments      # 连同评论（实现记录、讨论）
+python3 scripts/tb show 12 --json          # 原始 JSON
+python3 scripts/tb ls                      # 全部未归档，按看板顺序
+python3 scripts/tb ls in_progress          # 只看进行中
+python3 scripts/tb find "登录"             # 子串搜索标题+描述（中文可靠）
+python3 scripts/tb find login --fts        # FTS5 全文检索（英文更好）
+```
+
+**动卡之前先 `show`。** 不要凭标题猜需求；验收标准和评论里常有实现约束。
+需要历史时读活动：`tb GET issues/12/activity`。
+
+### 状态流转
+
+用户说的“执行中”对应 `in_progress`（进行中），“测试中”对应 `in_review`（待验收）。
+
+| 列 key | 列名 | agent 何时用 |
+| --- | --- | --- |
+| `backlog` | 待办池 | 还没排期 |
+| `todo` | 待开始 | 已排期，等待开工（`tb add` 默认） |
+| `in_progress` | 进行中 | 开始实现（`tb start`） |
+| `in_review` | 待验收 | 只跑测试/等待验收（`tb test`） |
+| `done` | 已完成 | 验收全部通过（`tb done`） |
+| `blocked` | 阻塞 | 被外部问题卡住（`tb block`） |
+| `cancelled` | 已取消 | 取消 |
+
+```sh
+python3 scripts/tb start 12
+python3 scripts/tb test 12
+python3 scripts/tb done 12
+python3 scripts/tb move 12 blocked
+```
+
+状态只能通过这些移动命令改；`tb edit` 不接受状态。`tb move` 内部用
+`POST /api/issues/batch` 单卡改状态，卡片会落到**目标列列首**，不需要计算锚点。
+只有需要精确排序时才直接调用 `POST /api/issues/{id}/move`。
+
+### 评论与收尾
+
+```sh
+python3 scripts/tb comment 12 "已实现，commit abc123；npm run test 全绿"
+python3 scripts/tb comment 12 --file notes.md
+```
+
+评论不幂等：每次调用新增一条。重试前先 `show 12 --comments` 检查。
+
+移到 `done` 之前：
+
+1. 逐条核对验收标准，全部满足；
+2. 评论里写清验证证据（命令、测试结果、commit、截图路径）；
+3. 再 `tb done <card>`。
+
+只跑了测试、没有完成实现时，移到 `in_review` 并评论测试结果，不要移到 `done`。
+
+## 硬规则
+
+1. **禁止归档。** 不要调用 `DELETE /api/issues/{id}`，不要在 batch 里传
+   `archive: true`；脚本会默认拒绝这些操作。归档由人手动完成。
+2. **建卡必须带完整验收。** 描述里没有验收清单的卡片不要创建；缺内容就先问清楚。
+3. **先读后动。** 修改或移动前先 `show`；不要覆盖别人的描述、评论和标签。
+4. **状态只走移动接口。** 不要用 PATCH 改状态，服务端会拒绝。
+5. **一卡一功能。** 多个不相关的功能拆成多张卡；需要拆分时用 `--parent` 建子任务。
+6. **不删除任何东西。** 不要删评论、标签或卡片；需要撤销就评论说明。
+7. **只在被要求时改优先级/标题。** 不要把卡片改成与需求无关的内容。
+
+## 调用契约与安全边界
+
+- 单请求 20s、整体硬超时 60s（`TASK_BOARD_TIMEOUT`，`stream` 除外）；输出上限 1 MiB。
+- 只连回环地址，拒绝 HTTP 重定向，token 不会发给远端或跟随跳转。
+- `@file`、`--desc-file`、`--file` 只允许读当前目录、skill 目录、`TMPDIR`、`/tmp`。
+- 脚本不调用 shell，不派生子进程，不写临时文件，不驻留；执行完即退出。
+- 可选的 `TASK_BOARD_AUDIT_LOG` 为每次 HTTP 调用追加一行 JSON（不含 token 和正文）。
+
+完整命令输入/输出、退出码、超时、权限与幂等语义见 [contract.md](contract.md)。
+逐接口字段见 [reference.md](reference.md)；全部接口的权威定义见仓库
+`docs/http-api.md`。
