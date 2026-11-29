@@ -675,11 +675,11 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
 - 桌面应用的 token 无法被外部进程读取，agent 集成请使用独立服务器（或在浏览器调试模式下
   使用 `VITE_API_TOKEN`）。
 - 独立服务器会在数据库旁写 `api-token`；agent 读取该文件即可。
-- 项目内提供了配套 skill：`.agents/skills/task-board/`（`SKILL.md` 为操作规则，
+- 项目内提供了配套 skill：`skills/task-board/`（`SKILL.md` 为操作规则，
   `reference.md` 为字段级参考，`scripts/tb` 是自动解析地址与凭据的 curl 封装）。
   用法示例：
 
   ```sh
-  bash .agents/skills/task-board/scripts/tb GET "issues?status=todo"
-  bash .agents/skills/task-board/scripts/tb POST issues '{"title":"..."}'
+  bash skills/task-board/scripts/tb GET "issues?status=todo"
+  bash skills/task-board/scripts/tb POST issues '{"title":"..."}'
   ```

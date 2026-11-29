@@ -12,6 +12,7 @@
 - `crates/backend`：Axum + SQLite，承载全部业务规则、数据访问与租户作用域；不依赖 Tauri
 - `src/`：Vue 3 客户端，只通过 HTTP API 访问业务
 - `src-tauri/`：Tauri 2 外壳，用 `tauri-plugin-httpd` 托管后端 Router，只负责窗口与 `api_config`
+- `skills/`：面向 agent 的 skill 包（卡片工作流、HTTP API 客户端），`.claude/skills` 与 `.agents/skills` 是指向它的符号链接
 - 所有业务数据带 `tenant_id`；当前只有一个本地租户，结构上预留服务器与多租户拆分
 
 > 当前状态：功能说明中列出的能力均已实现。后端提供 SQLite 租户基础设施、任务/标签/子任务/评论与活动/全文搜索/批量编辑，以及智能体配置、CLI 启动探测、运行队列、worktree 隔离、事件流与状态回写；前端提供看板与表格视图、跨列拖拽、筛选与本地视图、搜索、批量操作、任务详情侧栏，以及运行徽标、排队位置、流式日志、取消/重跑和「通过」验收入口。结构化日志同时写入 stderr 与 `<data_dir>/logs`（按天滚动保留 7 天）。

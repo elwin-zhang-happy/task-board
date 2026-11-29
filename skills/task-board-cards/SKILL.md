@@ -12,8 +12,8 @@ description: 在本地 Task Board 上创建、读取和流转卡片：建卡必�
 卡片引用 `<card>` 支持三种写法：UUID、`#12`、`12`（卡片编号）。
 
 下文的 `scripts/tbcard` 路径相对于本 skill 目录。从仓库根目录执行时用
-`.agents/skills/task-board-cards/scripts/tbcard`；`.claude/skills` 是指向
-`.agents/skills` 的符号链接，两种路径等价。装到全局 skill 目录时用其绝对路径。
+`skills/task-board-cards/scripts/tbcard`；`.claude/skills` 和 `.agents/skills`
+都是指向 `skills/` 的符号链接，几种路径等价。装到全局 skill 目录时用其绝对路径。
 
 ## 配置
 

@@ -13,14 +13,19 @@ Each subdirectory is one self-contained package:
 
 ## Discovery
 
-- **Codex** reads `.agents/skills/` natively.
-- **Claude Code** reads `.claude/skills/`, which is a symlink to this directory —
-  one copy, no drift. Do not add real files under `.claude/skills`.
+This directory is the single source of truth. The agent-specific paths are
+relative symlinks to it, so every CLI sees one copy with no drift.
+
+- **Claude Code** reads `.claude/skills/` → `../skills`.
+- **Codex** reads `.agents/skills/` → `../skills`.
 - **Other agents** are pointed here from the root `AGENTS.md`.
+
+Do not add real files under `.claude/skills` or `.agents/skills`; edit packages
+in this directory only.
 
 ## Adding a package
 
-1. Create `.agents/skills/<name>/SKILL.md` with `name` and `description`
+1. Create `skills/<name>/SKILL.md` with `name` and `description`
    frontmatter; put supporting files beside it and reference them with relative
    paths.
 2. Keep it agent-neutral: no client-specific tool names in the instructions, and
