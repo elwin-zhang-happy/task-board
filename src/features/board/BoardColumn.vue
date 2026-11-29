@@ -96,13 +96,11 @@ useDraggable(list, items, {
   // dragged element itself, so its DOM parent must be the list container —
   // hence no per-card wrapper element.
   draggable: "article.card",
-  // Dragging starts from the card's grip, matching the hover affordance, so a
-  // stray press on the card body does not accidentally reorder it.
-  handle: ".drag-handle",
-  // Interactive controls never drag, even though the grip already limits where
-  // a drag can begin; this keeps a press on a button from being interpreted as
-  // a drag if the grip selector ever widens.
-  filter: "button, input, select, textarea",
+  // The whole card is the drag handle: people grab the card, not a tiny grip.
+  // A press that never moves stays a click, so opening the panel still works —
+  // SortableJS reports `onEnd` only after the pointer has actually moved.
+  // Interactive controls are excluded so their own presses stay clicks.
+  filter: "button, input, select, textarea, a",
   preventOnFilter: false,
   group: { name: "board", pull: true, put: true },
   // Native HTML5 drags cannot cross the Tauri WebView's nested DOM reliably,
