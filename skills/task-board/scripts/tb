@@ -99,6 +99,13 @@ TEMPLATE = """## 背景
 ## 目标
 （这个功能完成后，用户/系统能做什么；范围与不做什么）
 
+## 实现步骤
+1. （按顺序写要做的事：改哪个模块、文件或接口）
+2. （迁移、开关、回滚点）
+
+## 基线
+（改动前的现状：当前行为、版本、数据规模或指标；用来判断改动后是否真的变化）
+
 ## 验收标准
 - [ ] （可观察的行为 1：给定…当…则…）
 - [ ] （可观察的行为 2：正常路径）
@@ -110,9 +117,23 @@ TEMPLATE = """## 背景
 """
 
 CHECKBOX_RE = re.compile(r"^\s{0,3}[-*+]\s+\[[ xX]\]\s+\S", re.M)
-ACCEPTANCE_HEADING_RE = re.compile(
-    r"^\s{0,3}#{1,6}\s.*(验收|acceptance|definition of done|done when)",
-    re.I | re.M,
+
+
+def heading_re(*names):
+    return re.compile(
+        r"^\s{0,3}#{1,6}\s.*(" + "|".join(names) + r")", re.I | re.M
+    )
+
+
+# 每张卡片的描述必须包含的小节，顺序与模板一致。
+REQUIRED_SECTIONS = (
+    ("背景", heading_re("背景", "background", "context")),
+    ("目标", heading_re("目标", "goal", "objective")),
+    ("实现步骤", heading_re("实现步骤", "步骤", "steps", "implementation plan", "plan")),
+    ("基线", heading_re("基线", "baseline", "current state")),
+)
+ACCEPTANCE_HEADING_RE = heading_re(
+    "验收", "acceptance", "definition of done", "done when"
 )
 
 
@@ -521,8 +542,11 @@ def read_body_arg(spec):
     return spec
 
 
-def acceptance_problems(description):
+def description_problems(description):
     problems = []
+    for name, pattern in REQUIRED_SECTIONS:
+        if not pattern.search(description):
+            problems.append(f"缺少「## {name}」小节标题")
     if not ACCEPTANCE_HEADING_RE.search(description):
         problems.append("缺少「## 验收标准」小节标题")
     if not CHECKBOX_RE.search(description):
@@ -530,14 +554,18 @@ def acceptance_problems(description):
     return problems
 
 
-def enforce_acceptance(description, allow_missing):
-    problems = acceptance_problems(description)
+def enforce_description(description, allow_missing):
+    problems = description_problems(description)
     if not problems or allow_missing:
         return
-    print("tb: 卡片描述没有包含完整验收，已拒绝创建/修改：", file=sys.stderr)
+    print("tb: 卡片描述不符合建卡规范，已拒绝创建/修改：", file=sys.stderr)
     for problem in problems:
         print(f"  - {problem}", file=sys.stderr)
-    print("\n请按下面的模板补齐（验收标准要覆盖正常路径、失败路径和边界）：\n", file=sys.stderr)
+    print(
+        "\n请按下面的模板补齐（背景、目标、实现步骤、基线、验收标准缺一不可；"
+        "验收标准要覆盖正常路径、失败路径和边界）：\n",
+        file=sys.stderr,
+    )
     print(TEMPLATE, file=sys.stderr)
     sys.exit(2)
 
@@ -715,7 +743,7 @@ def cmd_add(args):
     description = read_text(args.desc_file)
     if not description.strip():
         die("卡片描述不能为空：验收标准写在这里。", 2)
-    enforce_acceptance(description, args.allow_missing_acceptance)
+    enforce_description(description, args.allow_missing_acceptance)
 
     title = args.title.strip()
     if not args.allow_duplicate:
@@ -812,7 +840,7 @@ def cmd_edit(args):
         patch["title"] = args.title.strip()
     if args.desc_file is not None:
         description = read_text(args.desc_file)
-        enforce_acceptance(description, args.allow_missing_acceptance)
+        enforce_description(description, args.allow_missing_acceptance)
         patch["description"] = description
     if args.priority:
         patch["priority"] = args.priority
@@ -922,7 +950,9 @@ def build_parser():
     show.add_argument("--json", action="store_true")
     show.set_defaults(func=cmd_show)
 
-    add = subparsers.add_parser("add", help="创建卡片（强制完整验收）")
+    add = subparsers.add_parser(
+        "add", help="创建卡片（强制背景/目标/实现步骤/基线/验收标准）"
+    )
     add.add_argument("--title", "-t", required=True)
     add.add_argument(
         "--desc-file",
@@ -940,7 +970,7 @@ def build_parser():
     add.add_argument(
         "--allow-missing-acceptance",
         action="store_true",
-        help="跳过完整验收检查（不推荐）",
+        help="跳过建卡规范检查（不推荐）",
     )
     add.add_argument(
         "--allow-duplicate",

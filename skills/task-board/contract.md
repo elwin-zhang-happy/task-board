@@ -57,7 +57,7 @@
 | --- | --- |
 | `0` | 成功（包括输出被截断） |
 | `1` | HTTP 非 2xx，或业务拒绝（如同标题重复、移动被跳过） |
-| `2` | 用法/配置错误：缺 token、未知状态、路径越界、验收缺失、权限拒绝 |
+| `2` | 用法/配置错误：缺 token、未知状态、路径越界、描述不合规、权限拒绝 |
 | `3` | 连不上 API 服务 |
 | `4` | 硬超时 |
 
@@ -68,7 +68,7 @@
 | 缺 API token | 退出 2，提示独立服务器和 token 来源 |
 | `TASK_BOARD_API_URL` 非回环 | 退出 2，除非 `TASK_BOARD_ALLOW_REMOTE=1` |
 | 读文件越界 | 退出 2，除非 `TASK_BOARD_ALLOW_ANY_PATH=1` |
-| 描述缺验收标题或 `- [ ]` 条目 | 退出 2，打印模板，除非 `--allow-missing-acceptance` |
+| 描述缺必需小节（背景/目标/实现步骤/基线/验收标准）或 `- [ ]` 条目 | 退出 2，打印模板，除非 `--allow-missing-acceptance` |
 | 同标题未归档卡片已存在 | 退出 1，提示已有编号，除非 `--allow-duplicate` |
 | `DELETE /api/issues/{id}` | 退出 2，除非 `TASK_BOARD_ALLOW_ARCHIVE=1`（人类归档用） |
 | body 含 `archive: true` 或非空 `archived_at` | 退出 2，除非 `TASK_BOARD_ALLOW_ARCHIVE=1` |

@@ -1,6 +1,6 @@
 ---
 name: task-board
-description: 读改本地 Task Board 上的任务：通用 HTTP API 调用（列表、搜索、建卡、改字段、换列、标签、子任务、评论、活动、agent 运行、SSE），以及受约束的卡片工作流（建卡必须写完整验收清单；开工移入进行中 in_progress，只做测试/验收移入待验收 in_review，验收全部通过移入已完成 done；用评论记录证据；禁止归档）。Use when the user asks about their board, backlog or tasks, wants an issue filed/updated/moved, wants a run triggered or inspected, or asks an agent to work a task-board card. Do not archive or delete cards on your own initiative.
+description: 读改本地 Task Board 上的任务：通用 HTTP API 调用（列表、搜索、建卡、改字段、换列、标签、子任务、评论、活动、agent 运行、SSE），以及受约束的卡片工作流（建卡描述必须包含背景、目标、实现步骤、基线和验收清单；开工移入进行中 in_progress，只做测试/验收移入待验收 in_review，验收全部通过移入已完成 done；用评论记录证据；禁止归档）。Use when the user asks about their board, backlog or tasks, wants an issue filed/updated/moved, wants a run triggered or inspected, or asks an agent to work a task-board card. Do not archive or delete cards on your own initiative.
 ---
 
 # Task Board
@@ -170,8 +170,10 @@ tb POST "runs/$RUN_ID/cancel"
 
 ### 建卡规范（强制）
 
-一个卡片 = 一个可独立验收的功能。描述必须包含**这个功能的完整验收**，而不是一句话
-标题。`tb add` 会检查描述里有「验收标准」标题和至少一个 `- [ ]` 条目，缺失就拒绝创建。
+一个卡片 = 一个可独立验收的功能。描述必须固定包含五个小节：
+**背景、目标、实现步骤、基线、验收标准**，而不是一句话标题。`tb add` / `tb edit`
+会检查这五个小节标题和至少一个 `- [ ]` 验收条目，缺失就拒绝创建或修改
+（`--allow-missing-acceptance` 只在用户明确要求时使用）。
 
 模板（`tb template` 可直接打印）：
 
@@ -182,6 +184,13 @@ tb POST "runs/$RUN_ID/cancel"
 ## 目标
 （完成后用户/系统能做什么；范围与不做什么）
 
+## 实现步骤
+1. （按顺序写要做的事：改哪个模块、文件或接口）
+2. （迁移、开关、回滚点）
+
+## 基线
+（改动前的现状：当前行为、版本、数据规模或指标）
+
 ## 验收标准
 - [ ] （可观察行为 1：给定…当…则…）
 - [ ] （正常路径）
@@ -191,6 +200,14 @@ tb POST "runs/$RUN_ID/cancel"
 ## 验证方式
 （具体命令、测试文件或手动步骤；期望结果）
 ```
+
+各小节要求：
+
+- **背景**：为什么做；现状是什么、问题在哪。与基线区分：背景讲动机，基线讲现状数据。
+- **目标**：完成后用户/系统能做什么；写清范围，也写清这次不做什么。
+- **实现步骤**：按顺序列出改动点（模块/文件/接口），以及迁移、开关、回滚点。
+- **基线**：改动前可核对的当前行为、版本、数据规模或指标，用来判断改动是否真的生效。
+- **验收标准**：见下面的验收条目要求。
 
 验收条目要求：
 
@@ -210,6 +227,13 @@ python3 scripts/tb add \
 
 ## 目标
 失败时停留当前页，显示服务端错误信息；成功仍跳转首页。
+
+## 实现步骤
+1. `src/views/Login.vue` 提交逻辑改为捕获 4xx，不再整页刷新。
+2. 失败计数保存到组件本地状态，不做持久化。
+
+## 基线
+现在失败必定整页刷新，URL 变回 `/`，输入框清空。
 
 ## 验收标准
 - [ ] 输入错误密码提交后，页面不刷新，URL 不变
@@ -288,7 +312,8 @@ python3 scripts/tb comment 12 --file notes.md
 
 1. **禁止归档。** 不要调用 `DELETE /api/issues/{id}`，不要在 batch 里传
    `archive: true`；脚本会默认拒绝这些操作。归档由人手动完成。
-2. **建卡必须带完整验收。** 描述里没有验收清单的卡片不要创建；缺内容就先问清楚。
+2. **建卡必须带完整描述。** 描述里必须有背景、目标、实现步骤、基线和验收清单，
+   缺任何一节都不要创建；缺内容就先问清楚。
 3. **先读后动。** 修改或移动前先 `show`；不要覆盖别人的描述、评论和标签。
 4. **状态只走移动接口。** 不要用 PATCH 改状态，服务端会拒绝。
 5. **一卡一功能。** 多个不相关的功能拆成多张卡；需要拆分时用 `--parent` 建子任务。

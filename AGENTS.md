@@ -25,10 +25,11 @@ The skill lives in `skills/task-board/`:
 - `scripts/tb` — single-file Python 3 stdlib client. General calls (`GET`/`POST`/
   `PATCH`/`DELETE`, `health`, `config`, `stream`) and card commands (`doctor`,
   `add`, `show`, `ls`, `find`, `move`, `start`/`test`/`done`, `comment`, `edit`).
-- `templates/card.md` — description template with acceptance criteria.
+- `templates/card.md` — description template with the required sections (background,
+  goal, implementation steps, baseline, acceptance criteria).
 
 Read that `SKILL.md` before creating or moving a card. Cards must carry complete
-acceptance criteria. Never archive or delete cards — a human archives manually
+background, goal, implementation steps, baseline, and acceptance criteria. Never archive or delete cards — a human archives manually
 (the client refuses issue archiving unless a human sets `TASK_BOARD_ALLOW_ARCHIVE=1`).
 
 ## Build, Test, and Development Commands
