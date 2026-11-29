@@ -58,7 +58,7 @@ impl AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self::new(
-            "sqlite://task-board.db?mode=rwc",
+            "sqlite://lighthouse-task-board.db?mode=rwc",
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17820),
         )
     }
@@ -72,7 +72,10 @@ mod tests {
     fn default_config_uses_localhost_and_expected_port() {
         let config = AppConfig::default();
 
-        assert_eq!(config.database_url(), "sqlite://task-board.db?mode=rwc");
+        assert_eq!(
+            config.database_url(),
+            "sqlite://lighthouse-task-board.db?mode=rwc"
+        );
         assert_eq!(
             config.bind_addr(),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17820)
@@ -82,13 +85,13 @@ mod tests {
     #[test]
     fn data_dir_is_the_database_directory() {
         let config = AppConfig::new(
-            "sqlite:///Users/agent/Library/Application Support/Task Board/task-board.db?mode=rwc",
+            "sqlite:///Users/agent/Library/Application Support/Lighthouse Task Board/lighthouse-task-board.db?mode=rwc",
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17820),
         );
 
         assert_eq!(
             config.data_dir(),
-            PathBuf::from("/Users/agent/Library/Application Support/Task Board")
+            PathBuf::from("/Users/agent/Library/Application Support/Lighthouse Task Board")
         );
     }
 

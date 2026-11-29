@@ -66,12 +66,12 @@
 | 场景 | 行为 |
 | --- | --- |
 | 缺 API token | 退出 2，提示独立服务器和 token 来源 |
-| `TASK_BOARD_API_URL` 非回环 | 退出 2，除非 `TASK_BOARD_ALLOW_REMOTE=1` |
-| 读文件越界 | 退出 2，除非 `TASK_BOARD_ALLOW_ANY_PATH=1` |
+| `LIGHTHOUSE_TASK_BOARD_API_URL` 非回环 | 退出 2，除非 `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1` |
+| 读文件越界 | 退出 2，除非 `LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH=1` |
 | 描述缺必需小节（背景/目标/实现步骤/基线/验收标准）或 `- [ ]` 条目 | 退出 2，打印模板，除非 `--allow-missing-acceptance` |
 | 同标题未归档卡片已存在 | 退出 1，提示已有编号，除非 `--allow-duplicate` |
-| `DELETE /api/issues/{id}` | 退出 2，除非 `TASK_BOARD_ALLOW_ARCHIVE=1`（人类归档用） |
-| body 含 `archive: true` 或非空 `archived_at` | 退出 2，除非 `TASK_BOARD_ALLOW_ARCHIVE=1` |
+| `DELETE /api/issues/{id}` | 退出 2，除非 `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1`（人类归档用） |
+| body 含 `archive: true` 或非空 `archived_at` | 退出 2，除非 `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1` |
 | 输出超过上限 | 退出 0，末尾打印截断提示 |
 | 执行超过硬超时 | 退出 4 |
 
@@ -83,9 +83,9 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 - 单次 HTTP 请求：`20s`（`api()` 的 `timeout`）。
 - 端口探测：每个候选 `0.5s`，端口范围 `17820–17839`。
 - 整体硬超时：`60s`，由守护线程 watchdog + `os._exit(4)` 实现，可用
-  `TASK_BOARD_TIMEOUT` 调到 `1–600s`。阻塞在 stdin/FIFO 或网络读上也能终止。
+  `LIGHTHOUSE_TASK_BOARD_TIMEOUT` 调到 `1–600s`。阻塞在 stdin/FIFO 或网络读上也能终止。
   `stream` 是长连接，不安装硬超时。
-- 输出上限：默认 `1 MiB`，可用 `TASK_BOARD_MAX_OUTPUT_BYTES`
+- 输出上限：默认 `1 MiB`，可用 `LIGHTHOUSE_TASK_BOARD_MAX_OUTPUT_BYTES`
   调到 `1 KiB–64 MiB`；超出部分截断并提示。`stream` 不受此上限约束。
 - 没有子进程，所以不需要进程组 kill / `PR_SET_PDEATHSIG` / cgroup。
   如果纳入平台执行器，执行器层应另外补进程组清理、CPU/内存配额、并发配额
@@ -95,14 +95,14 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 ## 网络与权限
 
 - **只允许回环地址**：`127.0.0.1`、`localhost`、`::1`。token 不应该发给远端。
-  确需远程时显式设 `TASK_BOARD_ALLOW_REMOTE=1`。
+  确需远程时显式设 `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1`。
 - **拒绝重定向**：HTTP 3xx 不会跟随，避免 token 被转发到别的主机。
 - **读路径限制**：`@file`、`--desc-file`、`--file` 只能读当前目录、skill 目录、
   `TMPDIR` 或 `/tmp` 下的文件；符号链接按解析后的真实路径判断。确需其他路径
-  时显式设 `TASK_BOARD_ALLOW_ANY_PATH=1`。
+  时显式设 `LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH=1`。
 - **归档由人手动完成**：`DELETE /api/issues/{id}`、batch 的 `archive: true`、写
   非空 `archived_at` 默认都拒绝；只有人明确要求并使用
-  `TASK_BOARD_ALLOW_ARCHIVE=1` 时才放行。删除标签/评论/agent 不受此限制。
+  `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1` 时才放行。删除标签/评论/agent 不受此限制。
 - **不调用 shell**：脚本没有 `subprocess`、`os.system`、`eval`、`exec`，
   不存在命令拼接面。
 - token 只在请求头里出现；`doctor` / `config` 只显示前 4 位。
@@ -125,7 +125,7 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 ## 审计
 
 - 服务端每个请求都有 `request_id`，写入服务端日志；错误体也会返回。
-- 可选 `TASK_BOARD_AUDIT_LOG=<path>`：脚本为每次 HTTP 调用追加一行 JSON
+- 可选 `LIGHTHOUSE_TASK_BOARD_AUDIT_LOG=<path>`：脚本为每次 HTTP 调用追加一行 JSON
   （`ts`、`method`、`path`、`status`），不记录 token 和请求/响应正文。
 - 脚本自身的 stdout/stderr 由调用方（agent 或执行器）收集。
 

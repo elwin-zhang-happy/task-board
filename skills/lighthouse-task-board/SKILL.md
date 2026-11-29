@@ -1,11 +1,11 @@
 ---
-name: task-board
-description: 读改本地 Task Board 上的任务：通用 HTTP API 调用（列表、搜索、建卡、改字段、换列、标签、子任务、评论、活动、agent 运行、SSE），以及受约束的卡片工作流（建卡描述必须包含背景、目标、实现步骤、基线和验收清单；开工移入进行中 in_progress，只做测试/验收移入待验收 in_review，验收全部通过移入已完成 done；用评论记录证据；禁止归档）。Use when the user asks about their board, backlog or tasks, wants an issue filed/updated/moved, wants a run triggered or inspected, or asks an agent to work a task-board card. Do not archive or delete cards on your own initiative.
+name: lighthouse-task-board
+description: 读改本地 Lighthouse Task Board 上的任务：通用 HTTP API 调用（列表、搜索、建卡、改字段、换列、标签、子任务、评论、活动、agent 运行、SSE），以及受约束的卡片工作流（建卡描述必须包含背景、目标、实现步骤、基线和验收清单；开工移入进行中 in_progress，只做测试/验收移入待验收 in_review，验收全部通过移入已完成 done；用评论记录证据；禁止归档）。Use when the user asks about their board, backlog or tasks, wants an issue filed/updated/moved, wants a run triggered or inspected, or asks an agent to work a lighthouse-task-board card. Do not archive or delete cards on your own initiative.
 ---
 
-# Task Board
+# Lighthouse Task Board
 
-Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + SQLite）。所有业务操作
+Lighthouse Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + SQLite）。所有业务操作
 都是发往回环 HTTP 服务端的 JSON 调用，任何本地 agent 都能在不碰 GUI 的情况下驱动它。
 
 本 skill 提供两层能力，共用一个客户端 `scripts/tb`（单文件 Python 3，只用标准库）：
@@ -18,7 +18,7 @@ Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + SQLite）�
 卡片引用 `<card>` 支持三种写法：UUID、`#12`、`12`（卡片编号）。
 
 下文 `scripts/tb` 路径相对于本 skill 目录。从仓库根目录执行时用
-`skills/task-board/scripts/tb`；`.claude/skills` 和 `.agents/skills` 都是指向
+`skills/lighthouse-task-board/scripts/tb`；`.claude/skills` 和 `.agents/skills` 都是指向
 `skills/` 的符号链接，几种路径等价。装到全局 skill 目录时用其绝对路径。
 
 ## 连接与配置
@@ -27,16 +27,16 @@ Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + SQLite）�
 
 | 项 | 环境变量 | 默认 |
 | --- | --- | --- |
-| 地址 | `TASK_BOARD_API_URL`，其次 `TASK_BOARD_PORT` | 探测 `127.0.0.1:17820–17839` |
-| token | `TASK_BOARD_API_TOKEN`，其次 `TASK_BOARD_TOKEN_FILE`，其次向上查找 `api-token`（到 work tree 根） | — |
-| 租户 | `TASK_BOARD_TENANT_ID` | `00000000-0000-0000-0000-000000000001` |
+| 地址 | `LIGHTHOUSE_TASK_BOARD_API_URL`，其次 `LIGHTHOUSE_TASK_BOARD_PORT` | 探测 `127.0.0.1:17820–17839` |
+| token | `LIGHTHOUSE_TASK_BOARD_API_TOKEN`，其次 `LIGHTHOUSE_TASK_BOARD_TOKEN_FILE`，其次向上查找 `api-token`（到 work tree 根） | — |
+| 租户 | `LIGHTHOUSE_TASK_BOARD_TENANT_ID` | `00000000-0000-0000-0000-000000000001` |
 | 单请求超时 | 固定 `20s` | `20s` |
-| 硬超时 | `TASK_BOARD_TIMEOUT` | `60s`（1–600）；`stream` 不设 |
-| 输出上限 | `TASK_BOARD_MAX_OUTPUT_BYTES` | `1 MiB` |
-| 审计日志 | `TASK_BOARD_AUDIT_LOG` | 关闭 |
-| 远程地址 | `TASK_BOARD_ALLOW_REMOTE` | 禁止；只允许回环 |
-| 任意读路径 | `TASK_BOARD_ALLOW_ANY_PATH` | 禁止；只读 cwd/skill/TMPDIR |
-| 归档 issue | `TASK_BOARD_ALLOW_ARCHIVE` | 禁止；归档由人手动完成 |
+| 硬超时 | `LIGHTHOUSE_TASK_BOARD_TIMEOUT` | `60s`（1–600）；`stream` 不设 |
+| 输出上限 | `LIGHTHOUSE_TASK_BOARD_MAX_OUTPUT_BYTES` | `1 MiB` |
+| 审计日志 | `LIGHTHOUSE_TASK_BOARD_AUDIT_LOG` | 关闭 |
+| 远程地址 | `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE` | 禁止；只允许回环 |
+| 任意读路径 | `LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH` | 禁止；只读 cwd/skill/TMPDIR |
+| 归档 issue | `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE` | 禁止；归档由人手动完成 |
 
 每个请求两个头：
 
@@ -54,8 +54,8 @@ X-Tenant-ID: <tenant-uuid>
 它把 token 写到数据库同目录的 `api-token`（默认仓库根目录），`tb` 会自动读到。
 
 ```sh
-# 仓库根目录执行；默认端口 17820，默认数据库 ./task-board.db
-cargo run -p task-board-backend --bin server -- --port 17820
+# 仓库根目录执行；默认端口 17820，默认数据库 ./lighthouse-task-board.db
+cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 
 # 或使用已构建的二进制
 ./target/debug/server --port 17820
@@ -89,7 +89,7 @@ tb stream
   所以要传合法 JSON。
 - 响应原文打印到 stdout；HTTP >= 400 打印错误信封并按退出码 `1` 退出。
 - `DELETE /api/issues/{id}` 是归档，默认拒绝；只有人明确要求时设
-  `TASK_BOARD_ALLOW_ARCHIVE=1`。删除标签/评论/agent 不受此限制。
+  `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1`。删除标签/评论/agent 不受此限制。
 - `tb stream` 跟随 `/api/events/stream`（SSE），不设硬超时、不受输出上限约束。
 
 ```sh
@@ -322,11 +322,11 @@ python3 scripts/tb comment 12 --file notes.md
 
 ## 调用契约与安全边界
 
-- 单请求 20s、整体硬超时 60s（`TASK_BOARD_TIMEOUT`，`stream` 除外）；输出上限 1 MiB。
+- 单请求 20s、整体硬超时 60s（`LIGHTHOUSE_TASK_BOARD_TIMEOUT`，`stream` 除外）；输出上限 1 MiB。
 - 只连回环地址，拒绝 HTTP 重定向，token 不会发给远端或跟随跳转。
 - `@file`、`--desc-file`、`--file` 只允许读当前目录、skill 目录、`TMPDIR`、`/tmp`。
 - 脚本不调用 shell，不派生子进程，不写临时文件，不驻留；执行完即退出。
-- 可选的 `TASK_BOARD_AUDIT_LOG` 为每次 HTTP 调用追加一行 JSON（不含 token 和正文）。
+- 可选的 `LIGHTHOUSE_TASK_BOARD_AUDIT_LOG` 为每次 HTTP 调用追加一行 JSON（不含 token 和正文）。
 
 完整命令输入/输出、退出码、超时、权限与幂等语义见 [contract.md](contract.md)。
 逐接口字段见 [reference.md](reference.md)；全部接口的权威定义见仓库

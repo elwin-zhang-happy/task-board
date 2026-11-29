@@ -184,7 +184,7 @@ async fn backup_database(pool: &DatabasePool, database_path: &Path) -> anyhow::R
         .with_context(|| format!("failed to create backup directory {}", backup_dir.display()))?;
 
     let timestamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
-    let backup_path = backup_dir.join(format!("task-board-{timestamp}.db"));
+    let backup_path = backup_dir.join(format!("lighthouse-task-board-{timestamp}.db"));
     let quoted_path = quote_sqlite_string(&backup_path)?;
 
     query(&format!("VACUUM INTO {quoted_path}"))
@@ -273,7 +273,7 @@ async fn prune_backups(new_backup_path: &Path) {
             Ok(Some(entry)) => {
                 let file_name = entry.file_name();
                 let file_name = file_name.to_string_lossy();
-                if file_name.starts_with("task-board-") && file_name.ends_with(".db") {
+                if file_name.starts_with("lighthouse-task-board-") && file_name.ends_with(".db") {
                     backups.push(entry.path());
                 }
             }
@@ -333,7 +333,7 @@ mod tests {
 
     async fn create_database() -> (TempDir, PathBuf, DatabasePool) {
         let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
-        let database_path = temp_dir.path().join("task-board.db");
+        let database_path = temp_dir.path().join("lighthouse-task-board.db");
         let database_url = format!("sqlite://{}", database_path.display());
         let pool = initialize_database(&database_url)
             .await
@@ -363,7 +363,9 @@ mod tests {
             .filter(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("task-board-") && name.ends_with(".db"))
+                    .is_some_and(|name| {
+                        name.starts_with("lighthouse-task-board-") && name.ends_with(".db")
+                    })
             })
             .collect::<Vec<_>>();
         backups.sort();
@@ -477,7 +479,7 @@ mod tests {
         )
         .expect("initial migration should be written");
 
-        let database_path = temp_dir.path().join("task-board.db");
+        let database_path = temp_dir.path().join("lighthouse-task-board.db");
         let database_url = format!("sqlite://{}", database_path.display());
 
         let initial_migrator = Migrator::new(migrations_dir.clone())

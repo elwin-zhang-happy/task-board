@@ -434,7 +434,7 @@ mod tests {
             ),
             (json!({ "name": "x" }), "repo_path", "required"),
             (
-                json!({ "name": "x", "repo_path": "/definitely/missing/task-board" }),
+                json!({ "name": "x", "repo_path": "/definitely/missing/lighthouse-task-board" }),
                 "repo_path",
                 "not_found",
             ),
@@ -540,7 +540,7 @@ mod tests {
             &app,
             LOCAL_TENANT_ID,
             &id,
-            json!({ "repo_path": "/definitely/missing/task-board" }),
+            json!({ "repo_path": "/definitely/missing/lighthouse-task-board" }),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);

@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 /// Bundle identifier shared with `tauri.conf.json`.
-const APP_ID: &str = "com.taskboard.app";
+const APP_ID: &str = "com.lighthouse.taskboard";
 /// Argument that tells a fresh process to start without showing the window.
 pub const BACKGROUND_ARG: &str = "--background";
 
@@ -15,7 +15,7 @@ pub const BACKGROUND_ARG: &str = "--background";
 #[allow(dead_code)]
 const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[allow(dead_code)]
-const WINDOWS_RUN_VALUE: &str = "TaskBoard";
+const WINDOWS_RUN_VALUE: &str = "LighthouseTaskBoard";
 
 /// Returns whether the app is registered to start at login.
 pub fn is_enabled() -> bool {
@@ -110,7 +110,7 @@ fn desktop_entry(program: &str) -> String {
     format!(
         r#"[Desktop Entry]
 Type=Application
-Name=Task Board
+Name=Lighthouse Task Board
 Comment=本地任务看板（后台常驻）
 Exec="{program}" {BACKGROUND_ARG}
 Terminal=false
@@ -139,7 +139,7 @@ fn desktop_entry_path() -> Option<PathBuf> {
     home_dir().map(|home| {
         home.join(".config")
             .join("autostart")
-            .join("task-board.desktop")
+            .join("lighthouse-task-board.desktop")
     })
 }
 
@@ -232,11 +232,13 @@ mod tests {
 
     #[test]
     fn plist_starts_the_app_in_background() {
-        let plist = plist_contents("/Applications/Task Board.app/Contents/MacOS/task-board");
+        let plist = plist_contents(
+            "/Applications/Lighthouse Task Board.app/Contents/MacOS/lighthouse-task-board",
+        );
         assert!(plist.contains("<string>--background</string>"));
         assert!(
             plist.contains(
-                "<string>/Applications/Task Board.app/Contents/MacOS/task-board</string>"
+                "<string>/Applications/Lighthouse Task Board.app/Contents/MacOS/lighthouse-task-board</string>"
             )
         );
         assert!(plist.contains("<key>RunAtLoad</key>"));
@@ -252,16 +254,21 @@ mod tests {
 
     #[test]
     fn desktop_entry_quotes_the_program_path() {
-        let entry = desktop_entry("/opt/Task Board/task-board");
-        assert!(entry.contains("Exec=\"/opt/Task Board/task-board\" --background"));
+        let entry = desktop_entry("/opt/Lighthouse Task Board/lighthouse-task-board");
+        assert!(
+            entry
+                .contains("Exec=\"/opt/Lighthouse Task Board/lighthouse-task-board\" --background")
+        );
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
     }
 
     #[test]
     fn windows_run_value_quotes_program_and_flag() {
         assert_eq!(
-            windows_run_command(r"C:\Program Files\Task Board\task-board.exe"),
-            "\"C:\\Program Files\\Task Board\\task-board.exe\" --background"
+            windows_run_command(
+                r"C:\Program Files\Lighthouse Task Board\lighthouse-task-board.exe"
+            ),
+            "\"C:\\Program Files\\Lighthouse Task Board\\lighthouse-task-board.exe\" --background"
         );
     }
 }

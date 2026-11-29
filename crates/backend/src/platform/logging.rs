@@ -24,7 +24,7 @@ use tracing_subscriber::{
 pub const RETENTION_DAYS: i64 = 7;
 
 /// Prefix shared by every daily log file.
-const LOG_PREFIX: &str = "task-board";
+const LOG_PREFIX: &str = "lighthouse-task-board";
 
 /// Writer that opens one file per UTC day and prunes expired files.
 #[derive(Clone, Debug)]

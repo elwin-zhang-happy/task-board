@@ -1,6 +1,6 @@
-# Task Board HTTP 接口文档
+# Lighthouse Task Board HTTP 接口文档
 
-本文件描述 Task Board 暴露的全部 HTTP 接口。后端位于 `crates/backend`（Axum + SQLite），
+本文件描述 Lighthouse Task Board 暴露的全部 HTTP 接口。后端位于 `crates/backend`（Axum + SQLite），
 桌面应用与独立服务器共用同一套 Router，因此下面的接口在两种运行形态下完全一致。
 
 - 所有业务接口都是本地回环上的 JSON-over-HTTP 调用，没有 GraphQL、RPC 或 IPC 入口。
@@ -12,8 +12,8 @@
 ### 1.1 桌面应用（Tauri）
 
 - 监听地址：`http://127.0.0.1:<port>`，端口从 `17820` 开始，在 `17820–17839` 内取第一个可用端口。
-- 数据库：`app_data_dir/task-board.db`。macOS 为
-  `~/Library/Application Support/com.taskboard.app/task-board.db`。
+- 数据库：`app_data_dir/lighthouse-task-board.db`。macOS 为
+  `~/Library/Application Support/com.lighthouse.taskboard/lighthouse-task-board.db`。
 - Bearer token：进程启动时随机生成（256 位，十六进制），只通过 `api_config` IPC 命令交给
   WebView。**外部进程读不到这个 token**，因此除 `/api/health` 外无法直接调用。
 - 租户：`00000000-0000-0000-0000-000000000001`。
@@ -21,18 +21,18 @@
 ### 1.2 独立服务器（供本地 agent / 浏览器调试）
 
 ```sh
-cargo run -p task-board-backend --bin server -- --port 17820
+cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 ```
 
 | 参数 | 环境变量 | 默认值 |
 | --- | --- | --- |
-| `--db` | `DATABASE_URL` | `sqlite://task-board.db?mode=rwc` |
+| `--db` | `DATABASE_URL` | `sqlite://lighthouse-task-board.db?mode=rwc` |
 | `--port` | `PORT` | `17820` |
 | `--token` | `API_TOKEN` | 未提供时生成并写入 token 文件 |
 
 - token 未通过参数或环境变量提供时，服务器会在数据库同目录创建 `api-token`
   （Unix 权限 `0600`）并复用；token 不会写入日志。
-- 默认数据库是工作目录下的 `task-board.db`，token 文件即工作目录下的 `api-token`。
+- 默认数据库是工作目录下的 `lighthouse-task-board.db`，token 文件即工作目录下的 `api-token`。
 - 数据库使用 WAL、`busy_timeout = 5s`，可与桌面应用同时打开同一文件；但两个进程的事件总线
   相互独立，桌面窗口不会收到另一个进程产生的 SSE 更新，需要刷新页面。
 
@@ -675,11 +675,11 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
 - 桌面应用的 token 无法被外部进程读取，agent 集成请使用独立服务器（或在浏览器调试模式下
   使用 `VITE_API_TOKEN`）。
 - 独立服务器会在数据库旁写 `api-token`；agent 读取该文件即可。
-- 项目内提供了配套 skill：`skills/task-board/`（`SKILL.md` 为操作规则与卡片工作流，
+- 项目内提供了配套 skill：`skills/lighthouse-task-board/`（`SKILL.md` 为操作规则与卡片工作流，
   `reference.md` 为字段级参考，`contract.md` 为命令契约，`scripts/tb` 是自动解析
   地址与凭据的单文件 Python 客户端）。用法示例：
 
   ```sh
-  python3 skills/task-board/scripts/tb GET "issues?status=todo"
-  python3 skills/task-board/scripts/tb POST issues '{"title":"..."}'
+  python3 skills/lighthouse-task-board/scripts/tb GET "issues?status=todo"
+  python3 skills/lighthouse-task-board/scripts/tb POST issues '{"title":"..."}'
   ```

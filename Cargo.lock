@@ -2350,6 +2350,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "lighthouse-task-board"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "lighthouse-task-board-backend",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-httpd",
+ "tauri-plugin-single-instance",
+ "tempfile",
+ "tikv-jemallocator",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "lighthouse-task-board-backend"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "getrandom 0.3.4",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sqlx-core",
+ "sqlx-macros",
+ "sqlx-sqlite",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tikv-jemallocator",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "link-section"
 version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4049,53 +4096,6 @@ name = "target-lexicon"
 version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
-
-[[package]]
-name = "task-board"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "task-board-backend",
- "tauri",
- "tauri-build",
- "tauri-plugin-httpd",
- "tauri-plugin-single-instance",
- "tempfile",
- "tikv-jemallocator",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "task-board-backend"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "getrandom 0.3.4",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sqlx-core",
- "sqlx-macros",
- "sqlx-sqlite",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tikv-jemallocator",
- "time",
- "tokio",
- "tokio-stream",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
 
 [[package]]
 name = "tauri"

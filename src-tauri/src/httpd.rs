@@ -92,7 +92,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temporary data directory should be created");
         let database_url = format!(
             "sqlite://{}?mode=rwc",
-            temp_dir.path().join("task-board.db").display()
+            temp_dir.path().join("lighthouse-task-board.db").display()
         );
         let config = AppConfig::new(
             database_url,

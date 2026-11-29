@@ -8,5 +8,5 @@
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() {
-    task_board_lib::run()
+    lighthouse_task_board_lib::run()
 }

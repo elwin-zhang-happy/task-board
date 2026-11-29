@@ -20,7 +20,7 @@ use tauri::{
 use crate::autostart;
 
 /// Identifier used to look the tray icon back up.
-pub const TRAY_ID: &str = "task-board-tray";
+pub const TRAY_ID: &str = "lighthouse-task-board-tray";
 
 const MENU_SHOW: &str = "tray-show-board";
 const MENU_AUTOSTART: &str = "tray-autostart";
@@ -52,7 +52,13 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         autostart::is_enabled(),
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, MENU_QUIT, "退出 Task Board", true, None::<&str>)?;
+    let quit = MenuItem::with_id(
+        app,
+        MENU_QUIT,
+        "退出 Lighthouse Task Board",
+        true,
+        None::<&str>,
+    )?;
 
     let menu = MenuBuilder::new(app)
         .item(&show)
@@ -71,7 +77,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     #[allow(unused_mut)]
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("Task Board")
+        .tooltip("Lighthouse Task Board")
         .icon(tray_icon())
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -169,10 +175,10 @@ fn apply_status(
 
     let tooltip = match counts {
         Some(counts) => format!(
-            "Task Board · 运行中 {} · 排队 {}",
+            "Lighthouse Task Board · 运行中 {} · 排队 {}",
             counts.running, counts.queued
         ),
-        None => "Task Board · 启动中".to_string(),
+        None => "Lighthouse Task Board · 启动中".to_string(),
     };
     let _ = tray.set_tooltip(Some(tooltip));
 }

@@ -1,4 +1,4 @@
-//! HTTP backend for Task Board.
+//! HTTP backend for Lighthouse Task Board.
 //!
 //! This crate owns all business routes and data access. It intentionally has no
 //! dependency on Tauri so the same router can run inside the desktop application
@@ -238,13 +238,13 @@ impl fmt::Debug for AppState {
 /// The desktop app uses the default (`keep`); the standalone server can opt
 /// into `on_success` or `never` without a schema change.
 fn worktree_cleanup_policy() -> CleanupPolicy {
-    let Ok(value) = std::env::var("TASK_BOARD_WORKTREE_CLEANUP") else {
+    let Ok(value) = std::env::var("LIGHTHOUSE_TASK_BOARD_WORKTREE_CLEANUP") else {
         return CleanupPolicy::default();
     };
     CleanupPolicy::from_setting(&value).unwrap_or_else(|| {
         tracing::warn!(
             value = %value,
-            "unknown TASK_BOARD_WORKTREE_CLEANUP value; using the default policy"
+            "unknown LIGHTHOUSE_TASK_BOARD_WORKTREE_CLEANUP value; using the default policy"
         );
         CleanupPolicy::default()
     })
@@ -416,7 +416,7 @@ pub(crate) mod test_support {
     pub(crate) fn database_url(temp_dir: &TempDir) -> String {
         format!(
             "sqlite://{}",
-            temp_dir.path().join("task-board.db").display()
+            temp_dir.path().join("lighthouse-task-board.db").display()
         )
     }
 
@@ -738,12 +738,12 @@ mod tests {
     #[test]
     fn token_path_sits_next_to_file_database() {
         let config = AppConfig::new(
-            "sqlite:///var/lib/task-board/task-board.db",
+            "sqlite:///var/lib/lighthouse-task-board/lighthouse-task-board.db",
             std::net::SocketAddr::from(([127, 0, 0, 1], 17820)),
         );
         assert_eq!(
             api_token_path(&config),
-            PathBuf::from("/var/lib/task-board/api-token")
+            PathBuf::from("/var/lib/lighthouse-task-board/api-token")
         );
     }
 

@@ -1,6 +1,6 @@
-# Task Board 功能说明
+# Lighthouse Task Board 功能说明
 
-Task Board 是一个本地优先的任务看板应用：打开即用，数据保存在本机，不依赖账号、网络或第三方服务。
+Lighthouse Task Board 是一个本地优先的任务看板应用：打开即用，数据保存在本机，不依赖账号、网络或第三方服务。
 桌面应用与独立服务器共用同一套 HTTP API，因此本机脚本、CLI 和 AI 智能体也能以相同方式读写看板。
 
 - 业务数据全部走本地 HTTP 接口，接口的完整定义见 [http-api.md](http-api.md)。
@@ -20,13 +20,14 @@ Task Board 是一个本地优先的任务看板应用：打开即用，数据保
 桌面模式：
 
 - API 监听 `127.0.0.1`，端口从 `17820` 开始，在 `17820–17839` 内取第一个可用端口。
-- 数据库位于应用数据目录：macOS 为 `~/Library/Application Support/com.taskboard.app/task-board.db`。
+- 数据库位于应用数据目录：macOS 为 `~/Library/Application Support/com.lighthouse.taskboard/lighthouse-task-board.db`。
+- 从旧名称（Task Board）升级时，首次启动会把旧应用数据目录（macOS 为 `~/Library/Application Support/com.taskboard.app`）里的数据库、token、备份与日志复制到新目录；新目录已有数据库时不覆盖，旧目录保留不动。
 - 访问 token 在进程启动时随机生成，只交给应用内页面；外部进程拿不到该 token。
 
 独立服务器：
 
 ```sh
-cargo run -p task-board-backend --bin server -- --port 17820
+cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 ```
 
 - 可用 `--db` / `DATABASE_URL`、`--port` / `PORT`、`--token` / `API_TOKEN` 配置。
@@ -51,16 +52,16 @@ cargo run -p task-board-backend --bin server -- --port 17820
 
 - 关闭主窗口（macOS 红色按钮或 `Cmd+W`）只隐藏窗口；进程、本地 API 与运行队列继续工作，正在运行和排队的 agent 任务不受影响。
 - 菜单栏图标常驻，左键打开菜单：
-  - 「打开看板」「运行中：N」「排队中：N」「登录时启动」「退出 Task Board」。
+  - 「打开看板」「运行中：N」「排队中：N」「登录时启动」「退出 Lighthouse Task Board」。
   - 双击图标可直接打开看板；macOS 点击 Dock 图标同样会恢复窗口。
   - 计数来自进程内运行队列，每 3 秒刷新；macOS 在图标旁显示 `● N`（有运行中任务）或 `◷ N`（仅排队），空闲时只显示图标。
 - 「登录时启动」只登记下次登录的启动项，不会立刻另起实例，也不影响当前进程：
-  - macOS：`~/Library/LaunchAgents/com.taskboard.app.plist`
+  - macOS：`~/Library/LaunchAgents/com.lighthouse.taskboard.plist`
   - Windows：当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-  - Linux：`~/.config/autostart/task-board.desktop`
+  - Linux：`~/.config/autostart/lighthouse-task-board.desktop`
   - 登录启动会带 `--background`：不显示窗口，macOS 下不占 Dock；从菜单栏打开看板后恢复普通应用形态。
 - 单实例：重复启动只会聚焦已有窗口；带 `--background` 的重复启动不会抢焦点。
-- 退出：菜单栏「退出 Task Board」或 `Cmd+Q`。退出前会把仍在运行的 run 标记为中断，与崩溃后下次启动的恢复逻辑一致。
+- 退出：菜单栏「退出 Lighthouse Task Board」或 `Cmd+Q`。退出前会把仍在运行的 run 标记为中断，与崩溃后下次启动的恢复逻辑一致。
 - 这是常驻桌面进程，不是系统守护进程：进程被强杀或崩溃后不会自动拉起。需要崩溃自愈或完全无界面时，请使用独立 `server` 配合 launchd/systemd 管理。
 
 ---
@@ -304,7 +305,7 @@ cargo run -p task-board-backend --bin server -- --port 17820
 - 每次运行在应用数据目录下按租户创建的独立 git worktree 中执行，并使用 `agent/TASK-<编号>-<运行标识>` 分支。
 - worktree 只隔离 git 工作树，不是文件系统沙箱；该功能按「受信任的本机执行」设计。
 - 清理 worktree 前，运行器必须先把改动 commit 或导出 patch 并确认保存成功；未持久化的改动不会被删除。
-- 默认保留 worktree 7 天；可通过环境变量 `TASK_BOARD_WORKTREE_CLEANUP` 改为成功后删除、保留指定天数或永不删除。
+- 默认保留 worktree 7 天；可通过环境变量 `LIGHTHOUSE_TASK_BOARD_WORKTREE_CLEANUP` 改为成功后删除、保留指定天数或永不删除。
 - 分支不会自动删除。
 - 子进程使用显式的环境变量白名单，保留登录所需的 Claude 环境变量；不经过 shell，任务文本作为独立参数传入。
 
@@ -346,7 +347,7 @@ cargo run -p task-board-backend --bin server -- --port 17820
 | 运行 | 触发、历史、详情、取消、事件回放 |
 | 事件流 | SSE 实时推送任务、运行与日志更新 |
 
-完整路径、请求体、校验规则、错误码与调用示例见 [http-api.md](http-api.md)；面向 agent 的卡片工作流见 `skills/task-board/`。
+完整路径、请求体、校验规则、错误码与调用示例见 [http-api.md](http-api.md)；面向 agent 的卡片工作流见 `skills/lighthouse-task-board/`。
 
 ---
 

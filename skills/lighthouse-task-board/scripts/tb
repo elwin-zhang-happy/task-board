@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""tb — Task Board client for agents.
+"""tb — Lighthouse Task Board client for agents.
 
-Talks to the local Task Board HTTP API. One file, Python 3 standard library
+Talks to the local Lighthouse Task Board HTTP API. One file, Python 3 standard library
 only, so it runs wherever Python 3 does.
 
 Two modes:
@@ -12,17 +12,17 @@ Two modes:
 Card references accept a UUID, "#12", or "12" (the issue number).
 
 Environment:
-  TASK_BOARD_API_URL     e.g. http://127.0.0.1:17820 (skips discovery)
-  TASK_BOARD_PORT        port on 127.0.0.1 (used when API_URL is unset)
-  TASK_BOARD_API_TOKEN   bearer token (else read from an api-token file)
-  TASK_BOARD_TOKEN_FILE  path to a file containing only the token
-  TASK_BOARD_TENANT_ID   tenant uuid (default: the local tenant)
-  TASK_BOARD_TIMEOUT     hard wall-clock limit in seconds (default 60)
-  TASK_BOARD_MAX_OUTPUT_BYTES  stdout cap (default 1048576)
-  TASK_BOARD_AUDIT_LOG   optional JSONL request log path
-  TASK_BOARD_ALLOW_REMOTE     set 1 to allow a non-loopback API URL
-  TASK_BOARD_ALLOW_ANY_PATH   set 1 to read files outside cwd/skill/TMPDIR
-  TASK_BOARD_ALLOW_ARCHIVE    set 1 to allow archiving issues (humans only)
+  LIGHTHOUSE_TASK_BOARD_API_URL     e.g. http://127.0.0.1:17820 (skips discovery)
+  LIGHTHOUSE_TASK_BOARD_PORT        port on 127.0.0.1 (used when API_URL is unset)
+  LIGHTHOUSE_TASK_BOARD_API_TOKEN   bearer token (else read from an api-token file)
+  LIGHTHOUSE_TASK_BOARD_TOKEN_FILE  path to a file containing only the token
+  LIGHTHOUSE_TASK_BOARD_TENANT_ID   tenant uuid (default: the local tenant)
+  LIGHTHOUSE_TASK_BOARD_TIMEOUT     hard wall-clock limit in seconds (default 60)
+  LIGHTHOUSE_TASK_BOARD_MAX_OUTPUT_BYTES  stdout cap (default 1048576)
+  LIGHTHOUSE_TASK_BOARD_AUDIT_LOG   optional JSONL request log path
+  LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE     set 1 to allow a non-loopback API URL
+  LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH   set 1 to read files outside cwd/skill/TMPDIR
+  LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE    set 1 to allow archiving issues (humans only)
 
 Exit codes: 0 ok, 1 HTTP error, 2 usage/config, 3 unreachable, 4 timeout.
 """
@@ -213,7 +213,7 @@ def install_deadline():
     os._exit from a daemon thread does. There are no child processes, so no
     process-group kill is needed.
     """
-    seconds = _env_int("TASK_BOARD_TIMEOUT", HARD_TIMEOUT_DEFAULT, 1, 600)
+    seconds = _env_int("LIGHTHOUSE_TASK_BOARD_TIMEOUT", HARD_TIMEOUT_DEFAULT, 1, 600)
 
     def watchdog():
         time.sleep(seconds)
@@ -229,7 +229,7 @@ def install_deadline():
 
 
 def audit(method, path, status):
-    destination = os.environ.get("TASK_BOARD_AUDIT_LOG", "").strip()
+    destination = os.environ.get("LIGHTHOUSE_TASK_BOARD_AUDIT_LOG", "").strip()
     if not destination:
         return
     entry = {
@@ -255,7 +255,7 @@ def _read_roots():
 
 def checked_path(spec):
     resolved = Path(spec).expanduser().resolve()
-    if os.environ.get("TASK_BOARD_ALLOW_ANY_PATH") == "1":
+    if os.environ.get("LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH") == "1":
         return resolved
     for root in _read_roots():
         try:
@@ -265,7 +265,7 @@ def checked_path(spec):
             continue
     die(
         f"拒绝读取 {resolved}：只允许当前目录、skill 目录或 TMPDIR 下的文件。"
-        "确需其他路径请设 TASK_BOARD_ALLOW_ANY_PATH=1。",
+        "确需其他路径请设 LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH=1。",
         2,
     )
 
@@ -273,11 +273,11 @@ def checked_path(spec):
 def validate_base(url):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        die(f"TASK_BOARD_API_URL 不是合法的 http(s) 地址：{url!r}", 2)
-    if parsed.hostname not in LOOPBACK_HOSTS and os.environ.get("TASK_BOARD_ALLOW_REMOTE") != "1":
+        die(f"LIGHTHOUSE_TASK_BOARD_API_URL 不是合法的 http(s) 地址：{url!r}", 2)
+    if parsed.hostname not in LOOPBACK_HOSTS and os.environ.get("LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE") != "1":
         die(
             f"拒绝非回环地址 {parsed.hostname}：bearer token 只应发给本机。"
-            "确需远程请设 TASK_BOARD_ALLOW_REMOTE=1。",
+            "确需远程请设 LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1。",
             2,
         )
     return url.rstrip("/")
@@ -287,12 +287,12 @@ def validate_base(url):
 
 
 def resolve_token():
-    value = os.environ.get("TASK_BOARD_API_TOKEN", "").strip()
+    value = os.environ.get("LIGHTHOUSE_TASK_BOARD_API_TOKEN", "").strip()
     if value:
         return value
 
     candidates = []
-    configured = os.environ.get("TASK_BOARD_TOKEN_FILE", "").strip()
+    configured = os.environ.get("LIGHTHOUSE_TASK_BOARD_TOKEN_FILE", "").strip()
     if configured:
         candidates.append(Path(configured))
 
@@ -323,14 +323,14 @@ def _url_ok(url, headers=None, timeout=0.5):
 
 
 def resolve_base(token, tenant):
-    configured = os.environ.get("TASK_BOARD_API_URL", "").strip()
+    configured = os.environ.get("LIGHTHOUSE_TASK_BOARD_API_URL", "").strip()
     if configured:
         return validate_base(configured)
 
-    port = os.environ.get("TASK_BOARD_PORT", "").strip()
+    port = os.environ.get("LIGHTHOUSE_TASK_BOARD_PORT", "").strip()
     if port:
         if not port.isdigit() or not 1 <= int(port) <= 65535:
-            die(f"TASK_BOARD_PORT 不是合法端口：{port!r}", 2)
+            die(f"LIGHTHOUSE_TASK_BOARD_PORT 不是合法端口：{port!r}", 2)
         return f"http://127.0.0.1:{port}"
 
     first = None
@@ -354,7 +354,7 @@ def resolve_base(token, tenant):
 
 
 def load_config():
-    tenant = os.environ.get("TASK_BOARD_TENANT_ID", "").strip() or DEFAULT_TENANT
+    tenant = os.environ.get("LIGHTHOUSE_TASK_BOARD_TENANT_ID", "").strip() or DEFAULT_TENANT
     token = resolve_token()
     return Config(resolve_base(token, tenant), tenant, token)
 
@@ -364,7 +364,7 @@ def require_token():
         die(
             "没有找到 API token。\n"
             "  - 独立服务器会把 token 写到数据库同目录的 api-token（默认仓库根目录）。\n"
-            "  - 或设置 TASK_BOARD_API_TOKEN / TASK_BOARD_TOKEN_FILE。\n"
+            "  - 或设置 LIGHTHOUSE_TASK_BOARD_API_TOKEN / LIGHTHOUSE_TASK_BOARD_TOKEN_FILE。\n"
             "  - 桌面应用的 token 只在进程内生成，外部 agent 读不到；请用独立服务器。",
             2,
         )
@@ -401,7 +401,7 @@ def _print_http_error(error):
     if request_id:
         print(f"  request_id: {request_id}", file=sys.stderr)
     if error.code == 401:
-        print("  检查 TASK_BOARD_API_TOKEN 或 api-token 文件。", file=sys.stderr)
+        print("  检查 LIGHTHOUSE_TASK_BOARD_API_TOKEN 或 api-token 文件。", file=sys.stderr)
     if error.code in (301, 302, 303, 307, 308):
         print("  拒绝跟随重定向，避免 bearer token 被转发到其他主机。", file=sys.stderr)
     if error.code == 409:
@@ -593,13 +593,13 @@ def _has_archive_marker(value):
 
 
 def guard_archive(method, path, body_text):
-    """Archiving issues is human-only unless TASK_BOARD_ALLOW_ARCHIVE=1."""
-    if os.environ.get("TASK_BOARD_ALLOW_ARCHIVE") == "1":
+    """Archiving issues is human-only unless LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1."""
+    if os.environ.get("LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE") == "1":
         return
     parsed = urllib.parse.urlparse(normalize_path(path)).path
     if method == "DELETE" and re.match(r"^/api/issues(/|$)", parsed):
         die(
-            "归档由人手动完成。确由人要求归档时设 TASK_BOARD_ALLOW_ARCHIVE=1。",
+            "归档由人手动完成。确由人要求归档时设 LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1。",
             2,
         )
     if body_text:
@@ -610,7 +610,7 @@ def guard_archive(method, path, body_text):
         if _has_archive_marker(payload):
             die(
                 "拒绝批量归档/写 archived_at。归档由人手动完成；"
-                "确由人要求时设 TASK_BOARD_ALLOW_ARCHIVE=1。",
+                "确由人要求时设 LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1。",
                 2,
             )
 
@@ -668,7 +668,7 @@ def cmd_doctor(_args):
     health = public_get("/api/health")
     print(f"health:    {health.get('status') if health else 'unreachable'}")
     if not CFG.token:
-        print("\n没有 token：启动独立服务器后会生成 api-token，或设置 TASK_BOARD_API_TOKEN。")
+        print("\n没有 token：启动独立服务器后会生成 api-token，或设置 LIGHTHOUSE_TASK_BOARD_API_TOKEN。")
         return
     try:
         meta = api("GET", "/api/meta")
@@ -906,7 +906,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="tb",
         description=(
-            "Task Board 客户端：通用 HTTP 调用，以及建卡必须带完整验收的卡片工作流。"
+            "Lighthouse Task Board 客户端：通用 HTTP 调用，以及建卡必须带完整验收的卡片工作流。"
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -924,7 +924,7 @@ def build_parser():
         ("GET", "读取；path 可写 /api/issues 或 issues"),
         ("POST", "创建或触发；body 为 JSON、@file 或 -"),
         ("PATCH", "局部更新；body 为 JSON、@file 或 -"),
-        ("DELETE", "删除/归档；归档 issue 需 TASK_BOARD_ALLOW_ARCHIVE=1"),
+        ("DELETE", "删除/归档；归档 issue 需 LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1"),
     ):
         call = subparsers.add_parser(verb, aliases=[verb.lower()], help=text)
         call.add_argument("path", help="接口路径，如 issues?status=todo")
@@ -1032,7 +1032,7 @@ def main(argv=None):
     if args.func is not cmd_stream:
         install_deadline()
         limit = _env_int(
-            "TASK_BOARD_MAX_OUTPUT_BYTES", MAX_OUTPUT_DEFAULT, 1024, 64 * 1024 * 1024
+            "LIGHTHOUSE_TASK_BOARD_MAX_OUTPUT_BYTES", MAX_OUTPUT_DEFAULT, 1024, 64 * 1024 * 1024
         )
         sys.stdout = LimitedWriter(sys.stdout, limit)
 

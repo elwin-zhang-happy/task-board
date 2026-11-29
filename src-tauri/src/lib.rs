@@ -7,6 +7,7 @@ mod tray;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -25,6 +26,92 @@ const MAIN_WINDOW: &str = "main";
 /// Starts the process without showing the board; used by the login item.
 const BACKGROUND_FLAG: &str = "--background";
 
+/// Database file kept in the app-data directory.
+const DATABASE_FILE: &str = "lighthouse-task-board.db";
+/// Bundle identifier used before the rename to Lighthouse Task Board.
+const LEGACY_IDENTIFIER: &str = "com.taskboard.app";
+/// Database file name used before the rename.
+const LEGACY_DATABASE_FILE: &str = "task-board.db";
+
+/// Copies a board created before the rename into the new app-data directory.
+///
+/// The rename changes the bundle identifier, and with it the app-data
+/// directory, so without this the first launch would start with an empty
+/// board. It runs once: a database that already exists is never overwritten.
+fn migrate_legacy_data(new_dir: &Path) {
+    let Some(parent) = new_dir.parent() else {
+        return;
+    };
+    let legacy_dir = parent.join(LEGACY_IDENTIFIER);
+    if !legacy_dir.is_dir() || new_dir.join(DATABASE_FILE).exists() {
+        return;
+    }
+    if !legacy_dir.join(LEGACY_DATABASE_FILE).is_file() {
+        return;
+    }
+
+    match copy_legacy_data(&legacy_dir, new_dir) {
+        Ok(()) => tracing::info!(
+            from = %legacy_dir.display(),
+            to = %new_dir.display(),
+            "migrated board data from before the rename"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            from = %legacy_dir.display(),
+            "failed to migrate the board from before the rename; starting fresh"
+        ),
+    }
+}
+
+/// Copies the database and the runtime files that belong to it.
+fn copy_legacy_data(legacy_dir: &Path, new_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(new_dir)?;
+    std::fs::copy(
+        legacy_dir.join(LEGACY_DATABASE_FILE),
+        new_dir.join(DATABASE_FILE),
+    )?;
+
+    // SQLite looks for sidecars next to the database, so they must be renamed
+    // along with it or the copied WAL would be ignored.
+    for suffix in ["-wal", "-shm"] {
+        let source = legacy_dir.join(format!("{LEGACY_DATABASE_FILE}{suffix}"));
+        if source.is_file() {
+            std::fs::copy(source, new_dir.join(format!("{DATABASE_FILE}{suffix}")))?;
+        }
+    }
+
+    // Keeping the token means agents that already know it do not need to
+    // rediscover one after the rename.
+    let token = legacy_dir.join("api-token");
+    if token.is_file() {
+        std::fs::copy(token, new_dir.join("api-token"))?;
+    }
+
+    for name in ["backups", "logs"] {
+        copy_dir(&legacy_dir.join(name), &new_dir.join(name))?;
+    }
+    Ok(())
+}
+
+fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir(&entry.path(), &destination)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_background = std::env::args().skip(1).any(|arg| arg == BACKGROUND_FLAG);
@@ -41,14 +128,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![api_config::api_config])
         .setup(move |app| {
             let app_data_dir = app.path().app_data_dir()?;
-            if let Err(error) =
-                backend::platform::logging::init_logging(&app_data_dir, "warn,task_board=info")
-            {
+            if let Err(error) = backend::platform::logging::init_logging(
+                &app_data_dir,
+                "warn,lighthouse_task_board=info",
+            ) {
                 eprintln!("failed to initialize file logging: {error}");
             }
+            migrate_legacy_data(&app_data_dir);
             let database_url = format!(
                 "sqlite://{}?mode=rwc",
-                app_data_dir.join("task-board.db").display()
+                app_data_dir.join("lighthouse-task-board.db").display()
             );
             let backend_config = AppConfig::new(
                 database_url,
@@ -61,11 +150,11 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 match start_api(&app_handle, backend_config).await {
                     Ok(config) => {
-                        tracing::info!(base_url = %config.base_url, "Task Board API listening");
+                        tracing::info!(base_url = %config.base_url, "Lighthouse Task Board API listening");
                         let _ = startup_sender.send(StartupPhase::Ready(config));
                     }
                     Err(error) => {
-                        tracing::error!(%error, "Task Board API startup failed");
+                        tracing::error!(%error, "Lighthouse Task Board API startup failed");
                         let _ = startup_sender.send(StartupPhase::Failed(error));
                     }
                 }
@@ -102,7 +191,7 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building Task Board");
+        .expect("error while building Lighthouse Task Board");
 
     app.run(|app, event| match event {
         RunEvent::ExitRequested { .. } => {
@@ -163,5 +252,76 @@ pub(crate) fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn copies_the_pre_rename_board_and_its_runtime_files() {
+        let root = tempdir().expect("temp dir");
+        let legacy = root.path().join(LEGACY_IDENTIFIER);
+        let current = root.path().join("com.lighthouse.taskboard");
+        std::fs::create_dir_all(legacy.join("backups")).expect("legacy backups");
+        std::fs::create_dir_all(legacy.join("logs")).expect("legacy logs");
+        std::fs::write(legacy.join(LEGACY_DATABASE_FILE), b"db").expect("legacy db");
+        std::fs::write(legacy.join("task-board.db-wal"), b"wal").expect("legacy wal");
+        std::fs::write(legacy.join("api-token"), b"token").expect("legacy token");
+        std::fs::write(legacy.join("backups").join("old.db"), b"backup").expect("legacy backup");
+        std::fs::write(legacy.join("logs").join("old.log"), b"log").expect("legacy log");
+
+        migrate_legacy_data(&current);
+
+        assert_eq!(
+            std::fs::read(current.join(DATABASE_FILE)).expect("db"),
+            b"db"
+        );
+        assert_eq!(
+            std::fs::read(current.join("lighthouse-task-board.db-wal")).expect("wal"),
+            b"wal"
+        );
+        assert_eq!(
+            std::fs::read(current.join("api-token")).expect("token"),
+            b"token"
+        );
+        assert_eq!(
+            std::fs::read(current.join("backups").join("old.db")).expect("backup"),
+            b"backup"
+        );
+        assert_eq!(
+            std::fs::read(current.join("logs").join("old.log")).expect("log"),
+            b"log"
+        );
+    }
+
+    #[test]
+    fn never_overwrites_an_existing_database() {
+        let root = tempdir().expect("temp dir");
+        let legacy = root.path().join(LEGACY_IDENTIFIER);
+        let current = root.path().join("com.lighthouse.taskboard");
+        std::fs::create_dir_all(&legacy).expect("legacy dir");
+        std::fs::create_dir_all(&current).expect("current dir");
+        std::fs::write(legacy.join(LEGACY_DATABASE_FILE), b"old").expect("legacy db");
+        std::fs::write(current.join(DATABASE_FILE), b"new").expect("current db");
+
+        migrate_legacy_data(&current);
+
+        assert_eq!(
+            std::fs::read(current.join(DATABASE_FILE)).expect("db"),
+            b"new"
+        );
+    }
+
+    #[test]
+    fn does_nothing_without_a_pre_rename_directory() {
+        let root = tempdir().expect("temp dir");
+        let current = root.path().join("com.lighthouse.taskboard");
+
+        migrate_legacy_data(&current);
+
+        assert!(!current.exists());
     }
 }
