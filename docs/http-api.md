@@ -413,7 +413,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 `payload` 随 `kind` 变化：
 
 - `created`：`{"status": "...", "priority": "..."}`
-- `updated`：`{"changes":[{"field":"title","from":"...","to":"..."}]}`；描述、标签等噪杂字段省略 `from`/`to`
+- `updated`：`{"changes":[{"field":"title","from":"...","to":"..."}]}`；描述、标签等嘈杂字段省略 `from`/`to`
 - `moved`：`{"from":"todo","to":"in_progress"}`
 - `archived`：`{}`
 
@@ -542,7 +542,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | GET | `/api/runs` | `?issue_id=&status=queued,running` | `{items, total}`，最新在前 |
 | GET | `/api/runs/{id}` | — | 单个运行 |
 | POST | `/api/runs/{id}/cancel` | — | 终态运行原样返回；排队中立即取消，运行中请求取消 |
-| GET | `/api/runs/{id}/events` | `?after_seq=<n>` | `{items, total}`，按序号回放 |
+| GET | `/api/runs/{id}/events` | `?after_seq=<n>` | `{items, total}`，返回 `after_seq` 之后最新的 2000 条，按序号升序 |
 
 触发前置条件（`409`）：
 
@@ -575,6 +575,13 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 `kind` 取值：`init`、`assistant`、`tool_result`、`delta`、`result`、`stderr`、`raw`、`warning`。
 `payload` 已脱敏。事件数量达到上限后，低价值事件会被丢弃并产生 `warning` 事件；
 `result` 与 `warning` 不会被丢弃。
+
+回放窗口：`GET /api/runs/{id}/events` 只返回 `after_seq` 之后**最新 2000 条**事件
+（一次运行最多保留 50,000 条）。长运行应从上次的 `seq` 继续轮询，不能指望一次拿到全部历史。
+
+服务退出：应用或独立服务器关闭时，仍在运行中的运行会被标记为 `failed`，
+`error_code` 为 `interrupted`；对应任务若仍在 `in_progress` 且未归档则变为 `blocked`，
+否则保留当前状态并写入一条说明评论。
 
 ## 12. 服务端事件流（SSE）
 

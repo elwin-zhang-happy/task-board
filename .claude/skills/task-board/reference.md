@@ -349,7 +349,7 @@ Run object:
 | GET | `/api/runs` | `?issue_id=&status=csv` | `{items, total}`, newest first |
 | GET | `/api/runs/{id}` | — | one Run |
 | POST | `/api/runs/{id}/cancel` | — | terminal runs return unchanged; queued runs cancel immediately |
-| GET | `/api/runs/{id}/events` | `?after_seq=<n>` | `{items, total}`; replay after a sequence number |
+| GET | `/api/runs/{id}/events` | `?after_seq=<n>` | `{items, total}`; newest 2,000 events after the sequence, ascending |
 
 Trigger preconditions (`409`): `issue_archived`, `agent_disabled`,
 `agent_cli_unavailable`, `run_already_active`. An issue has at most one
@@ -369,8 +369,18 @@ Run event record:
 ```
 
 Event kinds: `init`, `assistant`, `tool_result`, `delta`, `result`, `stderr`,
-`raw`, `warning`. Payloads are already redacted. Poll with
-`after_seq=<last seq>` or subscribe to the stream below.
+`raw`, `warning`. Payloads are already redacted. Each run keeps at most 50,000
+events; past that cap low-value events are dropped and one `warning` event is
+emitted (`result` and `warning` are always kept).
+
+Replay is bounded: `GET /api/runs/{id}/events` returns at most the newest 2,000
+events after `after_seq`. For a long run, poll with `after_seq=<last seq>`
+rather than expecting the whole history in one response, or subscribe to the
+stream below.
+
+If the app or server exits while a run is still active, that run is finalized as
+`failed` with `error_code: "interrupted"`; its issue moves to `blocked` when it
+is still `in_progress` and not archived.
 
 ## Server-sent events
 
