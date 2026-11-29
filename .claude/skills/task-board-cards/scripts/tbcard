@@ -12,25 +12,38 @@ Environment:
   TASK_BOARD_API_TOKEN   bearer token (else read from an api-token file)
   TASK_BOARD_TOKEN_FILE  path to a file containing only the token
   TASK_BOARD_TENANT_ID   tenant uuid (default: the local tenant)
+  TASK_BOARD_TIMEOUT     hard wall-clock limit in seconds (default 60)
+  TASK_BOARD_MAX_OUTPUT_BYTES  stdout cap (default 1048576)
+  TASK_BOARD_AUDIT_LOG   optional JSONL request log path
+  TASK_BOARD_ALLOW_REMOTE     set 1 to allow a non-loopback API URL
+  TASK_BOARD_ALLOW_ANY_PATH   set 1 to read files outside cwd/skill/TMPDIR
 
-Exit codes: 0 ok, 1 HTTP error, 2 usage/config, 3 unreachable.
+Exit codes: 0 ok, 1 HTTP error, 2 usage/config, 3 unreachable, 4 timeout.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_TENANT = "00000000-0000-0000-0000-000000000001"
 DEFAULT_PORTS = range(17820, 17840)
+HTTP_TIMEOUT = 20
+HARD_TIMEOUT_DEFAULT = 60
+MAX_OUTPUT_DEFAULT = 1024 * 1024
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -112,6 +125,137 @@ def die(message, code=1):
     sys.exit(code)
 
 
+class LimitedWriter:
+    """Caps stdout so a huge description or comment list cannot flood the agent."""
+
+    def __init__(self, stream, limit):
+        self.stream = stream
+        self.limit = limit
+        self.written = 0
+        self.truncated = False
+
+    def write(self, text):
+        if self.truncated:
+            return len(text)
+        data = text.encode("utf-8")
+        remaining = self.limit - self.written
+        if len(data) > remaining:
+            self.stream.write(data[:remaining].decode("utf-8", "ignore"))
+            self.stream.write("\n[tbcard: 输出超过上限，已截断]\n")
+            self.written = self.limit
+            self.truncated = True
+            return len(text)
+        self.stream.write(text)
+        self.written += len(data)
+        return len(text)
+
+    def flush(self):
+        self.stream.flush()
+
+    def isatty(self):
+        return self.stream.isatty()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the bearer token never leaves the configured host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _env_int(name, default, low, high):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        die(f"{name} 必须是整数，收到 {raw!r}", 2)
+    if not low <= value <= high:
+        die(f"{name} 必须在 {low}..{high} 之间，收到 {value}", 2)
+    return value
+
+
+def install_deadline():
+    """Hard wall-clock limit enforced by a watchdog thread.
+
+    A signal handler does not reliably break out of a blocking stdin/FIFO read;
+    os._exit from a daemon thread does. There are no child processes, so no
+    process-group kill is needed.
+    """
+    seconds = _env_int("TASK_BOARD_TIMEOUT", HARD_TIMEOUT_DEFAULT, 1, 600)
+
+    def watchdog():
+        time.sleep(seconds)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        print(f"tbcard: 执行超过 {seconds}s 硬超时，已终止。", file=sys.stderr)
+        sys.stderr.flush()
+        os._exit(4)
+
+    threading.Thread(target=watchdog, name="tbcard-deadline", daemon=True).start()
+
+
+def audit(method, path, status):
+    destination = os.environ.get("TASK_BOARD_AUDIT_LOG", "").strip()
+    if not destination:
+        return
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "method": method,
+        "path": path,
+        "status": status,
+    }
+    try:
+        with open(destination, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as error:
+        print(f"tbcard: 写审计日志失败（忽略）：{error}", file=sys.stderr)
+
+
+def _read_roots():
+    roots = [Path.cwd().resolve(), Path(__file__).resolve().parent.parent]
+    for candidate in (os.environ.get("TMPDIR"), "/tmp"):
+        if candidate:
+            roots.append(Path(candidate).resolve())
+    return roots
+
+
+def checked_path(spec):
+    resolved = Path(spec).expanduser().resolve()
+    if os.environ.get("TASK_BOARD_ALLOW_ANY_PATH") == "1":
+        return resolved
+    for root in _read_roots():
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    die(
+        f"拒绝读取 {resolved}：只允许当前目录、skill 目录或 TMPDIR 下的文件。"
+        "确需其他路径请设 TASK_BOARD_ALLOW_ANY_PATH=1。",
+        2,
+    )
+
+
+def validate_base(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        die(f"TASK_BOARD_API_URL 不是合法的 http(s) 地址：{url!r}", 2)
+    if parsed.hostname not in LOOPBACK_HOSTS and os.environ.get("TASK_BOARD_ALLOW_REMOTE") != "1":
+        die(
+            f"拒绝非回环地址 {parsed.hostname}：bearer token 只应发给本机。"
+            "确需远程请设 TASK_BOARD_ALLOW_REMOTE=1。",
+            2,
+        )
+    return url.rstrip("/")
+
+
 # ---------------------------------------------------------------- connection
 
 
@@ -145,7 +289,7 @@ def resolve_token():
 def _url_ok(url, headers=None, timeout=0.5):
     try:
         request = urllib.request.Request(url, headers=headers or {})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             return 200 <= response.status < 300
     except Exception:
         return False
@@ -154,10 +298,12 @@ def _url_ok(url, headers=None, timeout=0.5):
 def resolve_base(token, tenant):
     configured = os.environ.get("TASK_BOARD_API_URL", "").strip()
     if configured:
-        return configured.rstrip("/")
+        return validate_base(configured)
 
     port = os.environ.get("TASK_BOARD_PORT", "").strip()
     if port:
+        if not port.isdigit() or not 1 <= int(port) <= 65535:
+            die(f"TASK_BOARD_PORT 不是合法端口：{port!r}", 2)
         return f"http://127.0.0.1:{port}"
 
     first = None
@@ -229,12 +375,16 @@ def _print_http_error(error):
         print(f"  request_id: {request_id}", file=sys.stderr)
     if error.code == 401:
         print("  检查 TASK_BOARD_API_TOKEN 或 api-token 文件。", file=sys.stderr)
+    if error.code in (301, 302, 303, 307, 308):
+        print("  拒绝跟随重定向，避免 bearer token 被转发到其他主机。", file=sys.stderr)
     if error.code == 409:
         print("  重新 show 一次卡片拿到最新 revision 后重试。", file=sys.stderr)
     sys.exit(1)
 
 
-def api(method, path, body=None, timeout=20):
+def api(method, path, body=None, timeout=HTTP_TIMEOUT):
+    method = method.upper()
+    normalized = normalize_path(path)
     headers = {
         "Authorization": f"Bearer {CFG.token}",
         "X-Tenant-ID": CFG.tenant,
@@ -247,25 +397,31 @@ def api(method, path, body=None, timeout=20):
         headers["Content-Type"] = "application/json"
 
     request = urllib.request.Request(
-        CFG.base + normalize_path(path),
+        CFG.base + normalized,
         data=data,
         headers=headers,
-        method=method.upper(),
+        method=method,
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             raw = response.read()
+            audit(method, normalized, response.status)
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as error:
+        audit(method, normalized, error.code)
         _print_http_error(error)
     except urllib.error.URLError as error:
         die(f"无法连接 {CFG.base}：{error.reason}。服务器启动了吗？", 3)
+    except (http.client.HTTPException, OSError) as error:
+        die(f"请求失败：{error}。服务器是否提前关闭了连接？", 3)
+    except ValueError as error:
+        die(f"响应不是合法 JSON：{error}", 3)
 
 
 def public_get(path, timeout=5):
     request = urllib.request.Request(CFG.base + path, headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
     except Exception:
         return None
@@ -327,10 +483,11 @@ def read_text(spec):
         if sys.stdin.isatty():
             die("需要内容：用 --desc-file <文件>，或通过 stdin 传入（-）。", 2)
         return sys.stdin.read()
+    path = checked_path(spec)
     try:
-        return Path(spec).read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8")
     except OSError as error:
-        die(f"读不到文件 {spec}: {error}", 2)
+        die(f"读不到文件 {path}: {error}", 2)
 
 
 def acceptance_problems(description):
@@ -448,8 +605,28 @@ def cmd_add(args):
         die("卡片描述不能为空：验收标准写在这里。", 2)
     enforce_acceptance(description, args.allow_missing_acceptance)
 
+    title = args.title.strip()
+    if not args.allow_duplicate:
+        page = api(
+            "GET",
+            "/api/issues?" + urllib.parse.urlencode({"q": title, "limit": "50"}),
+        )
+        duplicates = [
+            item
+            for item in page.get("items", [])
+            if item.get("title", "").strip() == title and not item.get("archived_at")
+        ]
+        if duplicates:
+            existing = duplicates[0]
+            die(
+                f"已有同标题卡片 #{existing['number']}"
+                f"（{status_label(existing['status'])}）：{existing['title']}。"
+                "加 --allow-duplicate 可强制新建。",
+                1,
+            )
+
     body = {
-        "title": args.title.strip(),
+        "title": title,
         "description": description,
         "status": resolve_status(args.status),
         "priority": args.priority,
@@ -531,6 +708,8 @@ def cmd_edit(args):
         die("没有要修改的字段（--title / --desc-file / --priority）。", 2)
 
     issue_id = resolve_card(args.card)
+    current = api("GET", f"/api/issues/{issue_id}")
+    patch["expected_revision"] = current.get("revision")
     issue = api("PATCH", f"/api/issues/{issue_id}", patch)
     if args.json:
         dump(issue)
@@ -580,24 +759,26 @@ def cmd_template(_args):
     print(TEMPLATE, end="")
 
 
+def _check_raw_target(method, path):
+    normalized = normalize_path(path)
+    base = urllib.parse.urlparse(normalized).path
+    if method != "GET":
+        die(
+            "raw 只读；写操作请用 add/move/comment/edit。"
+            "归档永远由人手动完成。",
+            2,
+        )
+    if re.match(r"^/api/(agents|runs|events)(/|$)", base):
+        die("raw 不允许访问 agent/run/events 接口（可能产生费用或长连接）。", 2)
+    if not re.match(r"^/api/(health|meta|issues|labels|search)(/|$)", base):
+        die(f"raw GET 只允许 health/meta/issues/labels/search，收到 {base}", 2)
+    return normalized
+
+
 def cmd_raw(args):
     method = args.method.upper()
-    path = args.path
-    if method == "DELETE" and "/issues" in path:
-        die("禁止归档：归档由人手动完成。tbcard 不提供归档/删除命令。", 2)
-    if method == "GET":
-        result = api(method, path)
-    else:
-        body = json.loads(args.body) if args.body else None
-        if (
-            method in ("POST", "PATCH")
-            and isinstance(body, dict)
-            and path.rstrip("/").endswith("/issues/batch")
-            and (body.get("patch") or {}).get("archive")
-        ):
-            die("禁止归档：归档由人手动完成。tbcard 不提供归档/删除命令。", 2)
-        result = api(method, path, body)
-    dump(result)
+    path = _check_raw_target(method, args.path)
+    dump(api(method, path))
 
 
 # ---------------------------------------------------------------------- main
@@ -649,6 +830,11 @@ def build_parser():
         action="store_true",
         help="跳过完整验收检查（不推荐）",
     )
+    add.add_argument(
+        "--allow-duplicate",
+        action="store_true",
+        help="允许与现有未归档卡片完全同标题（默认拒绝，避免重复建卡）",
+    )
     add.add_argument("--json", action="store_true")
     add.set_defaults(func=cmd_add)
 
@@ -693,10 +879,12 @@ def build_parser():
     find.add_argument("--json", action="store_true")
     find.set_defaults(func=cmd_find)
 
-    raw = subparsers.add_parser("raw", help="调试用：直接调用任意接口（禁止 DELETE 归档）")
-    raw.add_argument("method", choices=["GET", "POST", "PATCH", "DELETE", "get", "post", "patch", "delete"])
+    raw = subparsers.add_parser(
+        "raw",
+        help="调试用：只读 GET（写操作走 add/move/comment/edit，归档禁止）",
+    )
+    raw.add_argument("method", choices=["GET", "get"])
     raw.add_argument("path")
-    raw.add_argument("body", nargs="?")
     raw.set_defaults(func=cmd_raw)
 
     return parser
@@ -704,6 +892,12 @@ def build_parser():
 
 def main(argv=None):
     global CFG
+    install_deadline()
+    limit = _env_int(
+        "TASK_BOARD_MAX_OUTPUT_BYTES", MAX_OUTPUT_DEFAULT, 1024, 64 * 1024 * 1024
+    )
+    sys.stdout = LimitedWriter(sys.stdout, limit)
+
     parser = build_parser()
     args = parser.parse_args(argv)
     CFG = load_config()

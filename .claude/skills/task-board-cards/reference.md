@@ -265,6 +265,6 @@ Accept: application/json
 
 `DELETE /api/issues/{id}` 只是设置 `archived_at`。归档由人手动完成：
 
-- agent 不要调用 `DELETE`，不要用 `tbcard raw DELETE`；
+- agent 不要调用 `DELETE`；`tbcard raw` 只有 GET，写操作没有归档入口；
 - 不要用 `POST /api/issues/batch` 的 `archive: true`；
 - 已归档卡片不能移动、修改或触发运行。

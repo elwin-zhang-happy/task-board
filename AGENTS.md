@@ -17,6 +17,7 @@ Agents (Claude Code, Codex, other CLIs) drive cards through the local HTTP API.
 The workflow lives in `.claude/skills/task-board-cards/`:
 
 - `SKILL.md` — when to create/read/move a card, and the hard rules.
+- `contract.md` — command inputs/outputs, exit codes, timeouts, permissions.
 - `reference.md` — the card endpoints, fields, and move semantics.
 - `scripts/tbcard` — Python 3 stdlib client (`doctor`, `add`, `show`, `move`,
   `start`/`test`/`done`, `comment`).
