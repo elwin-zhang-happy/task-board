@@ -30,6 +30,7 @@ Exit codes: 0 ok, 1 HTTP error, 2 usage/config, 3 unreachable, 4 timeout.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
@@ -43,6 +44,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, NoReturn, TextIO, cast
 
 DEFAULT_TENANT = "00000000-0000-0000-0000-000000000001"
 DEFAULT_PORTS = range(17820, 17840)
@@ -116,12 +118,13 @@ TEMPLATE = """## 背景
 （具体命令、测试文件或手动步骤；期望结果）
 """
 
-CHECKBOX_RE = re.compile(r"^\s{0,3}[-*+]\s+\[[ xX]\]\s+\S", re.M)
+CHECKBOX_RE = re.compile(r"^\s{0,3}[-*+]\s+\[[ xX]\]\s+\S", re.MULTILINE)
 
 
-def heading_re(*names):
+def heading_re(*names: str) -> re.Pattern[str]:
     return re.compile(
-        r"^\s{0,3}#{1,6}\s.*(" + "|".join(names) + r")", re.I | re.M
+        r"^\s{0,3}#{1,6}\s.*(" + "|".join(names) + r")",
+        re.IGNORECASE | re.MULTILINE,
     )
 
 
@@ -138,16 +141,16 @@ ACCEPTANCE_HEADING_RE = heading_re(
 
 
 class Config:
-    def __init__(self, base, tenant, token):
-        self.base = base
-        self.tenant = tenant
-        self.token = token
+    def __init__(self, base: str, tenant: str, token: str | None) -> None:
+        self.base: str = base
+        self.tenant: str = tenant
+        self.token: str | None = token
 
 
-CFG = None
+CFG = Config("", DEFAULT_TENANT, None)
 
 
-def die(message, code=1):
+def die(message: str, code: int = 1) -> NoReturn:
     print(f"tb: {message}", file=sys.stderr)
     sys.exit(code)
 
@@ -155,13 +158,13 @@ def die(message, code=1):
 class LimitedWriter:
     """Caps stdout so a huge description or comment list cannot flood the agent."""
 
-    def __init__(self, stream, limit):
-        self.stream = stream
-        self.limit = limit
-        self.written = 0
-        self.truncated = False
+    def __init__(self, stream: TextIO, limit: int) -> None:
+        self.stream: TextIO = stream
+        self.limit: int = limit
+        self.written: int = 0
+        self.truncated: bool = False
 
-    def write(self, text):
+    def write(self, text: str) -> int:
         if self.truncated:
             return len(text)
         data = text.encode("utf-8")
@@ -176,24 +179,32 @@ class LimitedWriter:
         self.written += len(data)
         return len(text)
 
-    def flush(self):
+    def flush(self) -> None:
         self.stream.flush()
 
-    def isatty(self):
+    def isatty(self) -> bool:
         return self.stream.isatty()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Refuse redirects so the bearer token never leaves the configured host."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
         return None
 
 
 OPENER = urllib.request.build_opener(_NoRedirect())
 
 
-def _env_int(name, default, low, high):
+def _env_int(name: str, default: int, low: int, high: int) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -206,7 +217,7 @@ def _env_int(name, default, low, high):
     return value
 
 
-def install_deadline():
+def install_deadline() -> None:
     """Hard wall-clock limit enforced by a watchdog thread.
 
     A signal handler does not reliably break out of a blocking stdin/FIFO read;
@@ -215,12 +226,10 @@ def install_deadline():
     """
     seconds = _env_int("LIGHTHOUSE_TASK_BOARD_TIMEOUT", HARD_TIMEOUT_DEFAULT, 1, 600)
 
-    def watchdog():
+    def watchdog() -> None:
         time.sleep(seconds)
-        try:
+        with contextlib.suppress(OSError, ValueError):
             sys.stdout.flush()
-        except Exception:
-            pass
         print(f"tb: 执行超过 {seconds}s 硬超时，已终止。", file=sys.stderr)
         sys.stderr.flush()
         os._exit(4)
@@ -228,12 +237,13 @@ def install_deadline():
     threading.Thread(target=watchdog, name="tb-deadline", daemon=True).start()
 
 
-def audit(method, path, status):
+def audit(method: str, path: str, status: int) -> None:
     destination = os.environ.get("LIGHTHOUSE_TASK_BOARD_AUDIT_LOG", "").strip()
     if not destination:
         return
     entry = {
-        "ts": datetime.now(timezone.utc).isoformat(),
+        # timezone.utc 可兼容 Python 3.9；datetime.UTC 需要 3.11+。
+        "ts": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
         "method": method,
         "path": path,
         "status": status,
@@ -245,7 +255,7 @@ def audit(method, path, status):
         print(f"tb: 写审计日志失败（忽略）：{error}", file=sys.stderr)
 
 
-def _read_roots():
+def _read_roots() -> list[Path]:
     roots = [Path.cwd().resolve(), Path(__file__).resolve().parent.parent]
     for candidate in (os.environ.get("TMPDIR"), "/tmp"):
         if candidate:
@@ -253,7 +263,7 @@ def _read_roots():
     return roots
 
 
-def checked_path(spec):
+def checked_path(spec: str) -> Path:
     resolved = Path(spec).expanduser().resolve()
     if os.environ.get("LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH") == "1":
         return resolved
@@ -270,7 +280,7 @@ def checked_path(spec):
     )
 
 
-def validate_base(url):
+def validate_base(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         die(f"LIGHTHOUSE_TASK_BOARD_API_URL 不是合法的 http(s) 地址：{url!r}", 2)
@@ -286,7 +296,7 @@ def validate_base(url):
 # ---------------------------------------------------------------- connection
 
 
-def resolve_token():
+def resolve_token() -> str | None:
     value = os.environ.get("LIGHTHOUSE_TASK_BOARD_API_TOKEN", "").strip()
     if value:
         return value
@@ -313,16 +323,18 @@ def resolve_token():
     return None
 
 
-def _url_ok(url, headers=None, timeout=0.5):
+def _url_ok(
+    url: str, headers: dict[str, str] | None = None, timeout: float = 0.5
+) -> bool:
     try:
         request = urllib.request.Request(url, headers=headers or {})
         with OPENER.open(request, timeout=timeout) as response:
             return 200 <= response.status < 300
-    except Exception:
+    except (OSError, http.client.HTTPException, ValueError):
         return False
 
 
-def resolve_base(token, tenant):
+def resolve_base(token: str | None, tenant: str) -> str:
     configured = os.environ.get("LIGHTHOUSE_TASK_BOARD_API_URL", "").strip()
     if configured:
         return validate_base(configured)
@@ -353,13 +365,16 @@ def resolve_base(token, tenant):
     return first or "http://127.0.0.1:17820"
 
 
-def load_config():
+def load_config() -> Config:
     tenant = os.environ.get("LIGHTHOUSE_TASK_BOARD_TENANT_ID", "").strip() or DEFAULT_TENANT
     token = resolve_token()
-    return Config(resolve_base(token, tenant), tenant, token)
+    CFG.base = resolve_base(token, tenant)
+    CFG.tenant = tenant
+    CFG.token = token
+    return CFG
 
 
-def require_token():
+def require_token() -> None:
     if not CFG.token:
         die(
             "没有找到 API token。\n"
@@ -373,7 +388,7 @@ def require_token():
 # ---------------------------------------------------------------------- HTTP
 
 
-def normalize_path(path):
+def normalize_path(path: str) -> str:
     if path.startswith("/api/") or path == "/api":
         return path
     if path.startswith("/"):
@@ -381,13 +396,13 @@ def normalize_path(path):
     return "/api/" + path
 
 
-def _print_http_error(error):
+def _print_http_error(error: urllib.error.HTTPError) -> NoReturn:
     raw = error.read()
     envelope = {}
     try:
         envelope = json.loads(raw).get("error", {})
-    except Exception:
-        pass
+    except (AttributeError, TypeError, ValueError):
+        envelope = {}
     code = envelope.get("code", "")
     message = envelope.get("message") or raw.decode("utf-8", "replace")[:500]
     print(f"tb: HTTP {error.code} {code} — {message}".rstrip(), file=sys.stderr)
@@ -409,7 +424,9 @@ def _print_http_error(error):
     sys.exit(1)
 
 
-def api_text(method, path, body_text=None, timeout=HTTP_TIMEOUT):
+def api_text(
+    method: str, path: str, body_text: str | None = None, timeout: float = HTTP_TIMEOUT
+) -> tuple[int, str]:
     """Send one request; return (status, response text). Exits on failure."""
     method = method.upper()
     normalized = normalize_path(path)
@@ -444,7 +461,7 @@ def api_text(method, path, body_text=None, timeout=HTTP_TIMEOUT):
         die(f"请求失败：{error}。服务器是否提前关闭了连接？", 3)
 
 
-def api(method, path, body=None, timeout=HTTP_TIMEOUT):
+def api(method: str, path: str, body: Any = None, timeout: float = HTTP_TIMEOUT) -> Any:
     text = None if body is None else json.dumps(body, ensure_ascii=False)
     _, raw = api_text(method, path, text, timeout)
     if not raw.strip():
@@ -455,28 +472,28 @@ def api(method, path, body=None, timeout=HTTP_TIMEOUT):
         die(f"响应不是合法 JSON：{error}", 3)
 
 
-def public_get(path, timeout=5):
+def public_get(path: str, timeout: float = 5) -> Any:
     request = urllib.request.Request(CFG.base + path, headers={"Accept": "application/json"})
     try:
         with OPENER.open(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
-    except Exception:
+    except (OSError, http.client.HTTPException, ValueError):
         return None
 
 
 # ------------------------------------------------------------------ helpers
 
 
-def dump(value):
+def dump(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def status_label(key):
+def status_label(key: str) -> str:
     name = STATUS_NAMES.get(key)
     return f"{name}({key})" if name else key
 
 
-def resolve_status(value):
+def resolve_status(value: str) -> str:
     cleaned = str(value).strip()
     key = STATUS_ALIASES.get(cleaned) or STATUS_ALIASES.get(cleaned.lower())
     if not key:
@@ -485,10 +502,8 @@ def resolve_status(value):
     return key
 
 
-def resolve_card(reference):
-    cleaned = str(reference).strip()
-    if cleaned.startswith("#"):
-        cleaned = cleaned[1:]
+def resolve_card(reference: str) -> str:
+    cleaned = str(reference).strip().removeprefix("#")
     if UUID_RE.match(cleaned):
         return cleaned
     if not cleaned.isdigit():
@@ -503,7 +518,7 @@ def resolve_card(reference):
     return (active or matches)[0]["id"]
 
 
-def resolve_label(value):
+def resolve_label(value: str) -> str:
     cleaned = str(value).strip()
     if UUID_RE.match(cleaned):
         return cleaned
@@ -515,7 +530,7 @@ def resolve_label(value):
     die(f"找不到标签 {cleaned!r}。现有标签：{names}", 2)
 
 
-def read_text(spec):
+def read_text(spec: str | None) -> str:
     if spec is None or spec == "-":
         if sys.stdin.isatty():
             die("需要内容：用 --desc-file <文件>，或通过 stdin 传入（-）。", 2)
@@ -527,7 +542,7 @@ def read_text(spec):
         die(f"读不到文件 {path}: {error}", 2)
 
 
-def read_body_arg(spec):
+def read_body_arg(spec: str | None) -> str | None:
     """Read a generic-call body: JSON string, @file, or - for stdin."""
     if spec is None:
         return None
@@ -542,7 +557,7 @@ def read_body_arg(spec):
     return spec
 
 
-def description_problems(description):
+def description_problems(description: str) -> list[str]:
     problems = []
     for name, pattern in REQUIRED_SECTIONS:
         if not pattern.search(description):
@@ -554,7 +569,7 @@ def description_problems(description):
     return problems
 
 
-def enforce_description(description, allow_missing):
+def enforce_description(description: str, allow_missing: bool) -> None:
     problems = description_problems(description)
     if not problems or allow_missing:
         return
@@ -570,7 +585,7 @@ def enforce_description(description, allow_missing):
     sys.exit(2)
 
 
-def card_line(issue):
+def card_line(issue: dict[str, Any]) -> str:
     return (
         f"#{issue['number']:<4} {status_label(issue['status']):<18} "
         f"{issue.get('priority', 'none'):<7} {issue['title']}"
@@ -580,7 +595,7 @@ def card_line(issue):
 # ------------------------------------------------------------ generic calls
 
 
-def _has_archive_marker(value):
+def _has_archive_marker(value: Any) -> bool:
     if isinstance(value, dict):
         if value.get("archive") is True:
             return True
@@ -592,7 +607,7 @@ def _has_archive_marker(value):
     return False
 
 
-def guard_archive(method, path, body_text):
+def guard_archive(method: str, path: str, body_text: str | None) -> None:
     """Archiving issues is human-only unless LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1."""
     if os.environ.get("LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE") == "1":
         return
@@ -615,7 +630,7 @@ def guard_archive(method, path, body_text):
             )
 
 
-def cmd_http(args):
+def cmd_http(args: argparse.Namespace) -> None:
     method = args.method.upper()
     body = read_body_arg(args.body)
     guard_archive(method, args.path, body)
@@ -624,21 +639,21 @@ def cmd_http(args):
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
-def cmd_health(_args):
+def cmd_health(_args: argparse.Namespace) -> None:
     health = public_get("/api/health")
     if health is None:
         die(f"无法连接 {CFG.base}。服务器启动了吗？", 3)
     print(json.dumps(health, ensure_ascii=False))
 
 
-def cmd_config(_args):
+def cmd_config(_args: argparse.Namespace) -> None:
     token = f"{CFG.token[:4]}..." if CFG.token else "(missing)"
     print(f"base_url={CFG.base}")
     print(f"tenant_id={CFG.tenant}")
     print(f"token={token}")
 
 
-def cmd_stream(_args):
+def cmd_stream(_args: argparse.Namespace) -> None:
     headers = {
         "Authorization": f"Bearer {CFG.token}",
         "X-Tenant-ID": CFG.tenant,
@@ -661,7 +676,7 @@ def cmd_stream(_args):
 # ------------------------------------------------------------------ commands
 
 
-def cmd_doctor(_args):
+def cmd_doctor(_args: argparse.Namespace) -> None:
     print(f"base_url:  {CFG.base}")
     print(f"tenant_id: {CFG.tenant}")
     print(f"token:     {CFG.token[:4] + '…' if CFG.token else '(缺失)'}")
@@ -680,7 +695,7 @@ def cmd_doctor(_args):
     print("优先级: " + ", ".join(meta.get("priorities", [])))
 
 
-def cmd_ls(args):
+def cmd_ls(args: argparse.Namespace) -> None:
     params = {"limit": str(args.limit), "sort": "board"}
     if args.all:
         params["include_archived"] = "true"
@@ -699,7 +714,7 @@ def cmd_ls(args):
     print(f"\n共 {page.get('total', len(items))} 张")
 
 
-def cmd_show(args):
+def cmd_show(args: argparse.Namespace) -> None:
     issue_id = resolve_card(args.card)
     issue = api("GET", f"/api/issues/{issue_id}")
     comments = None
@@ -739,7 +754,7 @@ def cmd_show(args):
             print()
 
 
-def cmd_add(args):
+def cmd_add(args: argparse.Namespace) -> None:
     description = read_text(args.desc_file)
     if not description.strip():
         die("卡片描述不能为空：验收标准写在这里。", 2)
@@ -787,7 +802,7 @@ def cmd_add(args):
     print(issue["title"])
 
 
-def cmd_move(args, status=None):
+def cmd_move(args: argparse.Namespace, status: str | None = None) -> None:
     key = resolve_status(status or args.status)
     issue_id = resolve_card(args.card)
     result = api(
@@ -808,23 +823,23 @@ def cmd_move(args, status=None):
     print(issue["title"])
 
 
-def cmd_start(args):
+def cmd_start(args: argparse.Namespace) -> None:
     cmd_move(args, "in_progress")
 
 
-def cmd_test(args):
+def cmd_test(args: argparse.Namespace) -> None:
     cmd_move(args, "in_review")
 
 
-def cmd_done(args):
+def cmd_done(args: argparse.Namespace) -> None:
     cmd_move(args, "done")
 
 
-def cmd_block(args):
+def cmd_block(args: argparse.Namespace) -> None:
     cmd_move(args, "blocked")
 
 
-def cmd_comment(args):
+def cmd_comment(args: argparse.Namespace) -> None:
     body = read_text(args.file) if args.file else args.body
     if not body or not body.strip():
         die("评论内容不能为空。", 2)
@@ -834,8 +849,8 @@ def cmd_comment(args):
     print(comment["body"].rstrip())
 
 
-def cmd_edit(args):
-    patch = {}
+def cmd_edit(args: argparse.Namespace) -> None:
+    patch: dict[str, Any] = {}
     if args.title:
         patch["title"] = args.title.strip()
     if args.desc_file is not None:
@@ -858,7 +873,7 @@ def cmd_edit(args):
     print(issue["title"])
 
 
-def cmd_find(args):
+def cmd_find(args: argparse.Namespace) -> None:
     if args.fts:
         # FTS5's default tokenizer treats a run of CJK characters as one
         # token, so Chinese keywords often miss. Use --fts for English terms
@@ -895,14 +910,14 @@ def cmd_find(args):
     print(f"\n共 {page.get('total', len(items))} 张")
 
 
-def cmd_template(_args):
+def cmd_template(_args: argparse.Namespace) -> None:
     print(TEMPLATE, end="")
 
 
 # ---------------------------------------------------------------------- main
 
 
-def build_parser():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tb",
         description=(
@@ -1024,8 +1039,7 @@ def build_parser():
     return parser
 
 
-def main(argv=None):
-    global CFG
+def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -1034,9 +1048,12 @@ def main(argv=None):
         limit = _env_int(
             "LIGHTHOUSE_TASK_BOARD_MAX_OUTPUT_BYTES", MAX_OUTPUT_DEFAULT, 1024, 64 * 1024 * 1024
         )
-        sys.stdout = LimitedWriter(sys.stdout, limit)
+        # LimitedWriter 只代理 write/flush/isatty，用于限制输出体积，
+        # 不是完整的 TextIO 实现；先转 object 再转 TextIO 以显式绕过检查。
+        cap = LimitedWriter(sys.stdout, limit)
+        sys.stdout = cast(TextIO, cast(object, cap))
 
-    CFG = load_config()
+    load_config()
 
     if args.func not in (cmd_doctor, cmd_template, cmd_health, cmd_config):
         require_token()
