@@ -39,6 +39,16 @@ Vite 固定端口 `1420`（`strictPort`），不要修改。Rust 检查包括 `c
 
 独立运行时，`server` 通过 `API_TOKEN` 环境变量或 `--token` 参数接收 Bearer token（建议使用环境变量，避免 token 留在 shell 历史）；两者都未提供时，会在数据库同目录创建 `api-token`（Unix 权限 0600）并复用，不会把 token 写入日志。Tauri 桌面模式不受影响，token 仍只在进程内生成并注入 WebView。
 
+## 内存分配器
+
+桌面应用与独立 `server` 使用 [jemalloc](https://jemalloc.net/)（`tikv-jemallocator`）作为全局分配器，移动端（Android/iOS）保留系统分配器。构建期默认参数写在 `.cargo/config.toml` 的 `JEMALLOC_SYS_WITH_MALLOC_CONF` 中，空闲页约 1 秒内归还系统；运行时可覆盖：
+
+```sh
+_RJEM_MALLOC_CONF="dirty_decay_ms:0,muzzy_decay_ms:0" npm run tauri dev
+```
+
+修改 `.cargo/config.toml` 后需要重新编译 jemalloc（会触发 `tikv-jemalloc-sys` 重建）。注意该分配器只覆盖 Rust 侧的分配；macOS 的 WKWebView、Windows 的 WebView2，以及 bundled SQLite 的 C 层内存仍走各自的原生分配器。
+
 ## IDE
 
 - [VS Code](https://code.visualstudio.com/) + [Vue - Official](https://marketplace.visualstudio.com/items?itemName=Vue.volar) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
