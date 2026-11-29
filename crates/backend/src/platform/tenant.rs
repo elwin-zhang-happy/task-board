@@ -111,7 +111,7 @@ mod tests {
 
     async fn protected_router() -> (TempDir, DatabasePool, Router) {
         let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
-        let database_path = temp_dir.path().join("task-board.db");
+        let database_path = temp_dir.path().join("lighthouse-task-board.db");
         let database_url = format!("sqlite://{}", database_path.display());
         let pool = crate::platform::db::initialize_database(&database_url)
             .await

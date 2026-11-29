@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use clap::Parser;
-use task_board_backend::{
+use lighthouse_task_board_backend::{
     platform::{auth::ApiToken, config::AppConfig},
     serve, serve_with_token,
 };
@@ -13,13 +13,16 @@ use task_board_backend::{
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser)]
-#[command(name = "task-board-server", about = "Standalone Task Board backend")]
+#[command(
+    name = "lighthouse-task-board-server",
+    about = "Standalone Lighthouse Task Board backend"
+)]
 struct Args {
     /// SQLite database URL or path.
     #[arg(
         long,
         env = "DATABASE_URL",
-        default_value = "sqlite://task-board.db?mode=rwc"
+        default_value = "sqlite://lighthouse-task-board.db?mode=rwc"
     )]
     db: String,
 
@@ -44,9 +47,9 @@ async fn main() -> anyhow::Result<()> {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port),
     );
 
-    if let Err(error) = task_board_backend::platform::logging::init_logging(
+    if let Err(error) = lighthouse_task_board_backend::platform::logging::init_logging(
         &config.data_dir(),
-        "task_board_backend=info,server=info",
+        "lighthouse_task_board_backend=info,server=info",
     ) {
         eprintln!("failed to initialize file logging: {error}");
     }

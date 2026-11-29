@@ -8,7 +8,7 @@ Each subdirectory is one self-contained package.
 
 | Package | Purpose |
 | --- | --- |
-| `task-board/` | Task Board over its local HTTP API. Two layers in one package: generic calls (issues, labels, subtasks, comments, search, activity, agent runs, SSE) via `scripts/tb GET/POST/PATCH/DELETE`, and the guarded card workflow (complete acceptance criteria, 进行中 / 待验收 / 已完成 moves, evidence in comments, no archiving) via `scripts/tb add/show/move/start/test/done/comment`. Python 3 stdlib, no dependencies. |
+| `lighthouse-task-board/` | Lighthouse Task Board over its local HTTP API. Two layers in one package: generic calls (issues, labels, subtasks, comments, search, activity, agent runs, SSE) via `scripts/tb GET/POST/PATCH/DELETE`, and the guarded card workflow (complete acceptance criteria, 进行中 / 待验收 / 已完成 moves, evidence in comments, no archiving) via `scripts/tb add/show/move/start/test/done/comment`. Python 3 stdlib, no dependencies. |
 
 ## Discovery
 

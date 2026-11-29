@@ -1,12 +1,12 @@
 [package]
-name = "task-board-backend"
+name = "lighthouse-task-board-backend"
 version = "0.1.0"
 edition = "2024"
-description = "HTTP backend for Task Board"
+description = "HTTP backend for Lighthouse Task Board"
 publish = false
 
 [lib]
-name = "task_board_backend"
+name = "lighthouse_task_board_backend"
 path = "src/lib.rs"
 
 [[bin]]

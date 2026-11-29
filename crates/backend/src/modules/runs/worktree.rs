@@ -46,7 +46,7 @@ impl Default for CleanupPolicy {
 }
 
 impl CleanupPolicy {
-    /// Parses the value of `TASK_BOARD_WORKTREE_CLEANUP`.
+    /// Parses the value of `LIGHTHOUSE_TASK_BOARD_WORKTREE_CLEANUP`.
     ///
     /// Accepted forms are `keep` (default 7 days), `keep:<N>`, `keep_days:<N>`,
     /// a bare number of days, `on_success`, and `never`. Unknown values return
@@ -372,9 +372,9 @@ impl WorktreeManager {
             &worktree.path,
             &[
                 "-c",
-                "user.name=Task Board Agent",
+                "user.name=Lighthouse Task Board Agent",
                 "-c",
-                "user.email=agent@task-board.local",
+                "user.email=agent@lighthouse-task-board.local",
                 "commit",
                 "-m",
                 commit_message,

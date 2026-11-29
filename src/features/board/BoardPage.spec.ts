@@ -2492,7 +2492,7 @@ describe("BoardPage filters and views", () => {
     await wrapper.find("form.save-form").trigger("submit");
     await flushPromises();
 
-    const stored = JSON.parse(localStorage.getItem("task-board.views") ?? "[]") as unknown[];
+    const stored = JSON.parse(localStorage.getItem("lighthouse-task-board.views") ?? "[]") as unknown[];
     expect(stored).toEqual([
       {
         name: "我的进行中",
@@ -2543,7 +2543,7 @@ describe("BoardPage filters and views", () => {
     await flushPromises();
 
     expect(wrapper.find('section[aria-label="进行中"]').exists()).toBe(false);
-    expect(JSON.parse(localStorage.getItem("task-board.hiddenColumns") ?? "[]")).toEqual([
+    expect(JSON.parse(localStorage.getItem("lighthouse-task-board.hiddenColumns") ?? "[]")).toEqual([
       "in_progress",
     ]);
   });
@@ -2562,7 +2562,7 @@ describe("BoardPage filters and views", () => {
     await buttonWithText(wrapper, "删除视图").trigger("click");
     await flushPromises();
 
-    expect(JSON.parse(localStorage.getItem("task-board.views") ?? "[]")).toEqual([]);
+    expect(JSON.parse(localStorage.getItem("lighthouse-task-board.views") ?? "[]")).toEqual([]);
     expect(wrapper.find("select[aria-label='视图'] option[value='临时视图']").exists()).toBe(
       false,
     );
@@ -2574,7 +2574,7 @@ describe("BoardPage filters and views", () => {
     await flushPromises();
 
     expect(wrapper.find(".save-error").text()).toContain("内置视图");
-    expect(JSON.parse(localStorage.getItem("task-board.views") ?? "[]")).toEqual([]);
+    expect(JSON.parse(localStorage.getItem("lighthouse-task-board.views") ?? "[]")).toEqual([]);
   });
 
   it("hides a column, persists it, and keeps three visible", async () => {
@@ -2590,7 +2590,7 @@ describe("BoardPage filters and views", () => {
     await flushPromises();
 
     expect(wrapper.find('section[aria-label="进行中"]').exists()).toBe(false);
-    expect(JSON.parse(localStorage.getItem("task-board.hiddenColumns") ?? "[]")).toEqual([
+    expect(JSON.parse(localStorage.getItem("lighthouse-task-board.hiddenColumns") ?? "[]")).toEqual([
       "in_progress",
     ]);
 

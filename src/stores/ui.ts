@@ -70,15 +70,15 @@ export const useUiStore = defineStore("ui", {
     /**
      * Status keys hidden from the board (`FR-12`).
      *
-     * Persisted under `task-board.hiddenColumns`; `toggleColumn` enforces at
+     * Persisted under `lighthouse-task-board.hiddenColumns`; `toggleColumn` enforces at
      * least three visible columns.
      */
     hiddenColumns: readStoredHiddenColumns(),
     /** Whether columns without issues are rendered. */
     showEmpty: true,
-    /** Named views saved on this machine under `task-board.views`. */
+    /** Named views saved on this machine under `lighthouse-task-board.views`. */
     savedViews: readStoredViews(),
-    /** Board or table layout; persisted under `task-board.layout`. */
+    /** Board or table layout; persisted under `lighthouse-task-board.layout`. */
     layout: readStoredLayout(),
     /** Visible table columns, in canonical header order. */
     tableColumns: readStoredTableColumns(),

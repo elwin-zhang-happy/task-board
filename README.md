@@ -1,4 +1,4 @@
-# Task Board
+# Lighthouse Task Board
 
 本地优先的任务看板。Tauri 2 + Vue 3 前端，Axum + SQLite 后端，所有业务通过本地 HTTP API 完成。
 
@@ -31,7 +31,7 @@ npm test               # Vitest 单元与组件测试
 npm run tauri dev      # Tauri 桌面窗口
 npm run tauri build    # 桌面安装包
 cargo build            # 构建 Cargo workspace
-cargo run -p task-board-backend --bin server -- --port 17820
+cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 cargo test
 ```
 

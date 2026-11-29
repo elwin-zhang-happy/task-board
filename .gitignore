@@ -31,6 +31,9 @@ refs/
 
 # Local runtime data created by the standalone server and desktop app
 api-token
+lighthouse-task-board.db
+lighthouse-task-board.db-*
+# Database files left behind by the pre-rename name
 task-board.db
 task-board.db-*
 backups/

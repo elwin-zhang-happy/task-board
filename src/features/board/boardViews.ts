@@ -1,7 +1,7 @@
 // Named local views and column-display preferences (FR-11, FR-12).
 //
-// Views never touch the backend: saved views live under `task-board.views` and
-// the current column visibility under `task-board.hiddenColumns`. Both are
+// Views never touch the backend: saved views live under `lighthouse-task-board.views` and
+// the current column visibility under `lighthouse-task-board.hiddenColumns`. Both are
 // read once at startup and written whenever they change.
 
 import type { StatusDefinition } from "../../api/schemas";
@@ -13,10 +13,10 @@ import {
 } from "./boardFilters";
 
 /** localStorage key holding user-saved views. */
-export const VIEWS_STORAGE_KEY = "task-board.views";
+export const VIEWS_STORAGE_KEY = "lighthouse-task-board.views";
 
 /** localStorage key holding the current hidden column keys. */
-export const HIDDEN_COLUMNS_STORAGE_KEY = "task-board.hiddenColumns";
+export const HIDDEN_COLUMNS_STORAGE_KEY = "lighthouse-task-board.hiddenColumns";
 
 /** The board refuses to hide more columns than this. */
 export const MIN_VISIBLE_COLUMNS = 3;

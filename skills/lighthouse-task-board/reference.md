@@ -1,4 +1,4 @@
-# Task Board HTTP API reference
+# Lighthouse Task Board HTTP API reference
 
 Base URL: `http://127.0.0.1:<port>` — the desktop app binds the first free port
 in `17820–17839`; the standalone server defaults to `17820`.

@@ -253,7 +253,10 @@ mod tests {
 
     async fn test_pool() -> (tempfile::TempDir, DatabasePool) {
         let temp = tempfile::tempdir().expect("temporary directory should be created");
-        let url = format!("sqlite://{}", temp.path().join("task-board.db").display());
+        let url = format!(
+            "sqlite://{}",
+            temp.path().join("lighthouse-task-board.db").display()
+        );
         let pool = initialize_database(&url)
             .await
             .expect("database should initialize");

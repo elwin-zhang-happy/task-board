@@ -47,10 +47,10 @@ export interface TableGroup {
 }
 
 /** localStorage keys for the table preferences. */
-export const LAYOUT_STORAGE_KEY = "task-board.layout";
-export const TABLE_COLUMNS_STORAGE_KEY = "task-board.tableColumns";
-export const TABLE_SORT_STORAGE_KEY = "task-board.tableSort";
-export const TABLE_GROUPING_STORAGE_KEY = "task-board.tableGrouping";
+export const LAYOUT_STORAGE_KEY = "lighthouse-task-board.layout";
+export const TABLE_COLUMNS_STORAGE_KEY = "lighthouse-task-board.tableColumns";
+export const TABLE_SORT_STORAGE_KEY = "lighthouse-task-board.tableSort";
+export const TABLE_GROUPING_STORAGE_KEY = "lighthouse-task-board.tableGrouping";
 
 /** Column order in the table header. */
 export const TABLE_COLUMNS: readonly TableColumn[] = [

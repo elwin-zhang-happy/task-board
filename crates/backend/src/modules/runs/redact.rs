@@ -179,6 +179,9 @@ mod tests {
     #[test]
     fn leaves_ordinary_dashed_words_alone() {
         assert_eq!(redact_secret_patterns("sk-1"), "sk-1");
-        assert_eq!(redact_secret_patterns("task-board"), "task-board");
+        assert_eq!(
+            redact_secret_patterns("lighthouse-task-board"),
+            "lighthouse-task-board"
+        );
     }
 }
