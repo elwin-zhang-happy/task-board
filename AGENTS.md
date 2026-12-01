@@ -16,13 +16,15 @@ The Axum/SQLite backend lives in `crates/backend`; the desktop app and the stand
 
 ## Agent Workflow (Lighthouse Task Board skill)
 
-Agents (Claude Code, Codex, other CLIs) drive the board through the skill's
-`scripts/tb` client, never by calling the local HTTP API directly. The skill lives
-in `skills/lighthouse-task-board/`:
+Agents (Claude Code, Codex, other CLIs) drive the board through the skill's MCP
+tools or `scripts/tb` client, never by calling the local HTTP API directly. The
+skill lives in `skills/lighthouse-task-board/`:
 
 - `SKILL.md` — when to create/read/move a card, the general API rules, and the hard rules.
-- `contract.md` — command inputs/outputs, exit codes, timeouts, permissions.
+- `contract.md` — tool/command inputs/outputs, exit codes, timeouts, permissions.
 - `reference.md` — the full endpoint and field reference.
+- `scripts/board_mcp.py` — stdio MCP adapter; forwards each tool call to `scripts/tb`.
+  The repository root `.mcp.json` registers it, so MCP runs outside the Bash sandbox.
 - `scripts/tb` — single-file Python 3 stdlib client. General calls (`GET`/`POST`/
   `PATCH`/`DELETE`, `health`, `config`, `stream`) and card commands (`doctor`,
   `add`, `show`, `ls`, `find`, `move`, `start`/`test`/`done`, `comment`, `edit`).

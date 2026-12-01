@@ -228,8 +228,11 @@ fn shutdown_runs(app: &AppHandle) {
 }
 
 async fn start_api(app: &AppHandle, config: AppConfig) -> Result<ApiConfig, String> {
-    let token =
-        ApiToken::generate().map_err(|error| format!("failed to generate API token: {error}"))?;
+    // Keep the token next to the database so local agents can read it. The
+    // standalone server uses the same file, so both processes share one token.
+    let token_path = config.data_dir().join("api-token");
+    let token = ApiToken::load_or_create(&token_path)
+        .map_err(|error| format!("failed to load or create API token: {error}"))?;
     let backend_state = AppState::initialize_with_token(config, token)
         .await
         .map_err(|error| format!("failed to initialize backend: {error}"))?;

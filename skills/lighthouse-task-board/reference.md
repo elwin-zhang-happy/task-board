@@ -1,8 +1,8 @@
 # Lighthouse Task Board HTTP API reference
 
 > This file is field-level reference material for reading and troubleshooting. Agents
-> must call the board through `scripts/tb`; do not use the HTTP conventions below to
-> send requests with curl, fetch, or another HTTP client.
+> call the board through the MCP tools or `scripts/tb`; do not use the HTTP
+> conventions below to send requests with curl, fetch, or another HTTP client.
 
 Base URL: `http://127.0.0.1:<port>` — the desktop app binds the first free port
 in `17820–17839`; the standalone server defaults to `17820`.

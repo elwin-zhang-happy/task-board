@@ -35,7 +35,8 @@ impl ApiToken {
     /// Creates a token from an existing secret.
     ///
     /// This is intended for tests and for hosts that load a token from an
-    /// external secret store. Local desktop startup should use [`Self::generate`].
+    /// external secret store. Desktop and standalone startup use
+    /// [`Self::load_or_create`].
     pub fn from_secret(secret: impl Into<String>) -> Self {
         Self(secret.into().into())
     }
@@ -43,8 +44,8 @@ impl ApiToken {
     /// Loads a token from `path`, creating a new token file when it is missing
     /// or empty. On Unix the file is kept owner-only (0600).
     ///
-    /// The standalone server uses this so the token survives restarts without
-    /// being written to the logs.
+    /// The desktop app and the standalone server use this so the token survives
+    /// restarts and local agents can find it, without writing it to the logs.
     ///
     /// # Errors
     ///
