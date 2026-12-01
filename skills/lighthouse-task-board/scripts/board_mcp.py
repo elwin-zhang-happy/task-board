@@ -15,7 +15,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 SERVER_NAME = "lighthouse-task-board"
 SERVER_VERSION = "1.0.0"
@@ -221,6 +221,11 @@ def _text(args: dict[str, Any], key: str, required: bool = False) -> str | None:
     return value or None
 
 
+def _required_text(args: dict[str, Any], key: str) -> str:
+    """Like `_text(..., required=True)`, but typed as `str` for the callers."""
+    return cast(str, _text(args, key, required=True))
+
+
 def _bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
     value = args.get(key)
     if value is None:
@@ -259,7 +264,7 @@ def _priority(args: dict[str, Any]) -> str | None:
 
 
 def _build_show(args: dict[str, Any]) -> tuple[list[str], str | None]:
-    argv = ["show", _text(args, "card", required=True)]
+    argv = ["show", _required_text(args, "card")]
     if _bool(args, "comments", True):
         argv.append("--comments")
     return argv, None
@@ -279,7 +284,7 @@ def _build_ls(args: dict[str, Any]) -> tuple[list[str], str | None]:
 
 
 def _build_find(args: dict[str, Any]) -> tuple[list[str], str | None]:
-    argv = ["find", _text(args, "query", required=True)]
+    argv = ["find", _required_text(args, "query")]
     limit = _int(args, "limit", low=1, high=100)
     if limit is not None:
         argv += ["--limit", str(limit)]
@@ -294,7 +299,7 @@ def _build_add(args: dict[str, Any]) -> tuple[list[str], str | None]:
     argv = [
         "add",
         "--title",
-        _text(args, "title", required=True),
+        _required_text(args, "title"),
         "--desc-file",
         "-",
     ]
@@ -318,21 +323,21 @@ def _build_add(args: dict[str, Any]) -> tuple[list[str], str | None]:
         argv.append("--allow-duplicate")
     if _bool(args, "allow_missing_acceptance"):
         argv.append("--allow-missing-acceptance")
-    return argv, _text(args, "description", required=True)
+    return argv, _required_text(args, "description")
 
 
 def _build_move(args: dict[str, Any]) -> tuple[list[str], str | None]:
     return [
         "move",
-        _text(args, "card", required=True),
-        _text(args, "status", required=True),
+        _required_text(args, "card"),
+        _required_text(args, "status"),
     ], None
 
 
 def _build_comment(args: dict[str, Any]) -> tuple[list[str], str | None]:
     return (
-        ["comment", _text(args, "card", required=True), "--file", "-"],
-        _text(args, "body", required=True),
+        ["comment", _required_text(args, "card"), "--file", "-"],
+        _required_text(args, "body"),
     )
 
 
@@ -355,10 +360,10 @@ def _build_edit(args: dict[str, Any]) -> tuple[list[str], str | None]:
 
 
 def _build_api(args: dict[str, Any]) -> tuple[list[str], str | None]:
-    method = (_text(args, "method", required=True) or "").upper()
+    method = _required_text(args, "method").upper()
     if method not in ("GET", "POST", "PATCH", "DELETE"):
         raise ToolInputError("method 必须是 GET、POST、PATCH 或 DELETE")
-    argv = [method, _text(args, "path", required=True)]
+    argv = [method, _required_text(args, "path")]
     body = args.get("body")
     if body is not None:
         if not isinstance(body, (dict, list)):
@@ -398,6 +403,7 @@ def run_tb(argv: list[str], stdin_text: str | None = None) -> tuple[int, str, st
                 encoding="utf-8",
                 errors="replace",
                 timeout=TB_TIMEOUT,
+                check=False,
             )
         else:
             completed = subprocess.run(
@@ -408,6 +414,7 @@ def run_tb(argv: list[str], stdin_text: str | None = None) -> tuple[int, str, st
                 encoding="utf-8",
                 errors="replace",
                 timeout=TB_TIMEOUT,
+                check=False,
             )
     except subprocess.TimeoutExpired:
         return 4, "", f"tb 在 {TB_TIMEOUT}s 内没有返回"
@@ -507,9 +514,10 @@ def main() -> None:
         except json.JSONDecodeError as error:
             _error(None, -32700, f"parse error: {error.msg}")
             continue
+        # Keep the server alive for the next call.
         try:
             handle(message)
-        except Exception as error:  # keep the server alive for the next call
+        except Exception as error:  # noqa: BLE001
             message_id = message.get("id") if isinstance(message, dict) else None
             _error(message_id, -32603, f"internal error: {error}")
 
