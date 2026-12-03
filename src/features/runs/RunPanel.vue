@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
-import { errorMessage } from "../../api/errors";
 import type { Agent, Issue, Run, RunEvent } from "../../api/schemas";
 import RunBadge from "./RunBadge.vue";
 import RunButton from "./RunButton.vue";
 import RunTimeline from "./RunTimeline.vue";
-import { isActiveRun } from "./useRuns";
+import { followUpErrorMessage, isActiveRun } from "./useRuns";
 
 const props = defineProps<{
   issue: Issue;
@@ -118,7 +117,7 @@ async function submitFollowUp(): Promise<void> {
     await props.followUp(run.id, trimmed);
     message.value = "";
   } catch (failure) {
-    composerError.value = `发送失败：${errorMessage(failure)}`;
+    composerError.value = `发送失败：${followUpErrorMessage(failure)}`;
   } finally {
     sending.value = false;
   }

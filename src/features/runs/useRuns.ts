@@ -48,7 +48,7 @@ function triggerErrorMessage(value: unknown): string {
 }
 
 /** User-facing text for the follow-up endpoint's documented failures. */
-function followUpErrorMessage(value: unknown): string {
+export function followUpErrorMessage(value: unknown): string {
   if (isApiError(value)) {
     switch (value.code) {
       case "run_already_active":

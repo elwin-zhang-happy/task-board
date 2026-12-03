@@ -59,14 +59,14 @@ worktree 可能已被 `OnSuccess` 清理、被启动 GC 回收，或仍在磁盘
 
 ## 验收标准
 
-- [ ] 现有 worktree 路径存在且 branch 匹配 → `restore` 直接复用，返回同一路径、同一 branch，`base_head` 为当前 HEAD。
-- [ ] 路径存在但 branch 不匹配 → `ResumeUnavailable`，不修改工作区。
-- [ ] 路径不存在但 branch 存在 → 在原路径重新创建 worktree，能读到上一轮 commit 的文件。
-- [ ] branch 不存在 → `ResumeUnavailable`。
-- [ ] 路径在 `worktrees_root` 之外 → `ResumeUnavailable`，绝不删除。
-- [ ] 路径存在但不是 git worktree（普通目录/坏链接）→ `ResumeUnavailable`。
-- [ ] 智能体的仓库路径被改过（旧 branch 在新 repo 里不存在）→ `ResumeUnavailable`，error message 同时包含仓库路径与 branch 名。
-- [ ] 现有 `worktree.rs` 的 create/persist/remove/gc 测试全部通过。
+- [x] 现有 worktree 路径存在且 branch 匹配 → `restore` 直接复用，返回同一路径、同一 branch，`base_head` 为当前 HEAD。
+- [x] 路径存在但 branch 不匹配 → `ResumeUnavailable`，不修改工作区。
+- [x] 路径不存在但 branch 存在 → 在原路径重新创建 worktree，能读到上一轮 commit 的文件。
+- [x] branch 不存在 → `ResumeUnavailable`。
+- [x] 路径在 `worktrees_root` 之外 → `ResumeUnavailable`，绝不删除。
+- [x] 路径存在但不是 git worktree（普通目录/坏链接）→ `ResumeUnavailable`。
+- [x] 智能体的仓库路径被改过（旧 branch 在新 repo 里不存在）→ `ResumeUnavailable`，error message 同时包含仓库路径与 branch 名。
+- [x] 现有 `worktree.rs` 的 create/persist/remove/gc 测试全部通过。
 
 ## 验证方式
 

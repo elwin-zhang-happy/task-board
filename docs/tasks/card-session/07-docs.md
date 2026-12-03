@@ -54,13 +54,13 @@
 
 ## 验收标准
 
-- [ ] 文档中的路径、请求体、状态码与 02 的实现逐字一致。
-- [ ] `parent_run_id` 出现在 Run 对象字段表，并注明普通 run 为 `null`。
-- [ ] 文档明确「重跑 = 新会话」「继续会话 = 同一会话」「不支持运行中插话」。
-- [ ] skill reference 与 `http-api.md` 没有互相矛盾。
-- [ ] `http-api.md` 同时写清 `400 bad_request` 与 `422 validation_failed` 的边界，以及 `resume_mismatch`。
-- [ ] `features.md` 写明升级后不支持降级到不含 `0009` 的版本。
-- [ ] 不修改 MCP 工具列表，不新增未实现的命令。
+- [x] 文档中的路径、请求体、状态码与 02 的实现逐字一致。
+- [x] `parent_run_id` 出现在 Run 对象字段表，并注明普通 run 为 `null`。
+- [x] 文档明确「重跑 = 新会话」「继续会话 = 同一会话」「不支持运行中插话」。
+- [x] skill reference 与 `http-api.md` 没有互相矛盾。
+- [x] `http-api.md` 同时写清 `400 bad_request` 与 `422 validation_failed` 的边界，以及 `resume_mismatch`。
+- [x] `features.md` 写明升级后不支持降级到不含 `0009` 的版本。
+- [x] 不修改 MCP 工具列表，不新增未实现的命令。
 
 ## 验证方式
 

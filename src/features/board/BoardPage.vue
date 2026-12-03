@@ -134,13 +134,11 @@ async function cancelRun(runId: string): Promise<void> {
 /**
  * Queues a follow-up message on a finished run.
  *
- * The composable already writes any failure into the run banner, so the
- * rejection is swallowed here to avoid an unhandled promise in the panel.
+ * The rejection reaches the panel's composer, which keeps the typed message
+ * and shows the reason inline; the composable also fills the board banner.
  */
 function followUpRun(runId: string, message: string): Promise<void> {
-  return followUpRunWithMessage(runId, message)
-    .then(() => undefined)
-    .catch(() => undefined);
+  return followUpRunWithMessage(runId, message).then(() => undefined);
 }
 
 /** Opens the settings page from a run dialog. */

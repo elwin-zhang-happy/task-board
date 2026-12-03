@@ -124,15 +124,15 @@ Content-Type: application/json
 
 ## 验收标准
 
-- [ ] 终态父 run + 合法 message → `202`，新 run 为 `queued`，`parent_run_id`、`agent_id`、`session_id`、`worktree_path`、`branch` 均与父 run 一致，`prompt` 等于 trim 后的 message。
-- [ ] 父 run 为 `queued`/`running` → 409 `parent_run_not_terminal`。
-- [ ] 父 run 无 `session_id`（例如 spawn 前失败、queued 取消）→ 409 `parent_run_missing_session`。
-- [ ] 卡片已有活动 run → 409 `run_already_active`；并发两次续聊只有一次成功。
-- [ ] `{"message": ""}`、纯空白、20,001 字符 → 422；20,000 字符 → 成功；空 body / 非 JSON → 400 `bad_request`。
-- [ ] 对 `done` 卡续聊可以成功（`previous_status = done`）；失败进入 `blocked`，取消回到 `done`，成功回到 `in_review`。
-- [ ] 卡片已归档 → 409 `issue_archived`；不存在 → 404。
-- [ ] 跨租户的 run id → 404，不泄露存在性。
-- [ ] 普通 `POST /api/issues/{id}/run` 的行为和测试不变。
+- [x] 终态父 run + 合法 message → `202`，新 run 为 `queued`，`parent_run_id`、`agent_id`、`session_id`、`worktree_path`、`branch` 均与父 run 一致，`prompt` 等于 trim 后的 message。
+- [x] 父 run 为 `queued`/`running` → 409 `parent_run_not_terminal`。
+- [x] 父 run 无 `session_id`（例如 spawn 前失败、queued 取消）→ 409 `parent_run_missing_session`。
+- [x] 卡片已有活动 run → 409 `run_already_active`；并发两次续聊只有一次成功。
+- [x] `{"message": ""}`、纯空白、20,001 字符 → 422；20,000 字符 → 成功；空 body / 非 JSON → 400 `bad_request`。
+- [x] 对 `done` 卡续聊可以成功（`previous_status = done`）；失败进入 `blocked`，取消回到 `done`，成功回到 `in_review`。
+- [x] 卡片已归档 → 409 `issue_archived`；不存在 → 404。
+- [x] 跨租户的 run id → 404，不泄露存在性。
+- [x] 普通 `POST /api/issues/{id}/run` 的行为和测试不变。
 
 ## 验证方式
 

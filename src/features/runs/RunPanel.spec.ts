@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 
+import { ApiError } from "../../api/errors";
 import type { Agent, Issue, Run, RunEvent } from "../../api/schemas";
 import RunPanel from "./RunPanel.vue";
 
@@ -219,6 +220,31 @@ describe("RunPanel", () => {
 
     expect(followUp).toHaveBeenCalledWith("run-1", "把测试补上");
     expect((input.element as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("keeps the message and reports a failed follow-up", async () => {
+    const finished = makeRun({
+      status: "succeeded",
+      session_id: "sess-1",
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const { wrapper, followUp } = mountPanel({ runs: [finished], currentRun: undefined });
+    followUp.mockRejectedValueOnce(
+      new ApiError({
+        status: 409,
+        code: "run_already_active",
+        message: "This issue already has an active run",
+      }),
+    );
+
+    const input = wrapper.get('[data-test="run-follow-up-input"]');
+    await input.setValue("继续");
+    await wrapper.get('[data-test="run-follow-up"]').trigger("click");
+    await flushPromises();
+
+    expect((input.element as HTMLTextAreaElement).value).toBe("继续");
+    expect(wrapper.text()).toContain("发送失败：这张卡正在运行，结束后再继续");
+    expect(wrapper.get('[data-test="run-follow-up"]').attributes("disabled")).toBeUndefined();
   });
 
   it("does not send an empty follow-up message", async () => {

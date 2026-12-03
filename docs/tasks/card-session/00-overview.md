@@ -78,14 +78,14 @@ Lighthouse Task Board 目前每次「运行」都是一次性执行：`claude -p
 
 ## 全局验收
 
-- [ ] 普通运行、排队、取消、超时、恢复的现有测试全部通过。
-- [ ] 续聊使用同一 `session_id`，cwd 仍是父 run 的 worktree。
-- [ ] 续聊成功后卡片回到 `in_review`，失败进入 `blocked`。
-- [ ] 续聊期间不能再次触发/续聊同一张卡（409）。
-- [ ] 续聊消息为 CJK 长文本（≥ 10,000 汉字，字节数超过 32 KiB）时改走 stdin 投递，仍能正常执行。
-- [ ] 续聊 run 回报的 session id 与父会话不一致时，run 以 `resume_mismatch` 失败，不会静默换成新会话。
-- [ ] worktree 被删除后能按 branch 在原路径恢复；无法恢复时 run 失败并说明原因。
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace`、`npm test`、`npm run build` 全部通过。
+- [x] 普通运行、排队、取消、超时、恢复的现有测试全部通过。
+- [x] 续聊使用同一 `session_id`，cwd 仍是父 run 的 worktree。
+- [x] 续聊成功后卡片回到 `in_review`，失败进入 `blocked`。
+- [x] 续聊期间不能再次触发/续聊同一张卡（409）。
+- [x] 续聊消息为 CJK 长文本（≥ 10,000 汉字，字节数超过 32 KiB）时改走 stdin 投递，仍能正常执行。
+- [x] 续聊 run 回报的 session id 与父会话不一致时，run 以 `resume_mismatch` 失败，不会静默换成新会话。
+- [x] worktree 被删除后能按 branch 在原路径恢复；无法恢复时 run 失败并说明原因。
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace`、`npm test`、`npm run build` 全部通过。
 
 ## 使用方式
 

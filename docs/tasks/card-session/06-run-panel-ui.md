@@ -48,11 +48,11 @@
 
      ```ts
      function followUpRun(runId: string, message: string): Promise<void> {
-       return followUp(runId, message).then(() => undefined).catch(() => undefined);
+       return followUp(runId, message).then(() => undefined);
      }
      ```
 
-     错误已经由 composable 写进 `error`，这里吞掉 rejection，避免面板出现未处理 Promise。
+     rejection 必须留给 `RunPanel` 的 `catch`：它据此保留输入并显示 `composerError`；composable 同时把错误写进 `error` 横幅。不要在这里吞掉 rejection，否则发送失败也会清空输入且看不到面板内提示。
    - 传给 `IssuePanel`。
 
 ## 基线
@@ -63,13 +63,13 @@
 
 ## 验收标准
 
-- [ ] 终态 + 有 session + 无活动 run：显示 composer；输入并发送后调用 `followUp(selectedRun.id, text)`，成功后清空。
-- [ ] 活动 run 存在、`readOnly`、选中 run 无 session 时：composer 不出现或禁用，并显示对应提示。
-- [ ] 空消息、纯空白不能发送；发送中按钮禁用，防重复提交。
-- [ ] 续聊 run 选中后，`run.prompt` 以用户消息气泡显示在时间线顶部。
-- [ ] 历史列表能区分「跟进」run，点击后仍能查看其日志。
-- [ ] 「重跑」行为不变：仍创建全新会话。
-- [ ] 键盘 `Cmd/Ctrl+Enter` 可发送，普通 Enter 只换行。
+- [x] 终态 + 有 session + 无活动 run：显示 composer；输入并发送后调用 `followUp(selectedRun.id, text)`，成功后清空。
+- [x] 活动 run 存在、`readOnly`、选中 run 无 session 时：composer 不出现或禁用，并显示对应提示。
+- [x] 空消息、纯空白不能发送；发送中按钮禁用，防重复提交。
+- [x] 续聊 run 选中后，`run.prompt` 以用户消息气泡显示在时间线顶部。
+- [x] 历史列表能区分「跟进」run，点击后仍能查看其日志。
+- [x] 「重跑」行为不变：仍创建全新会话。
+- [x] 键盘 `Cmd/Ctrl+Enter` 可发送，普通 Enter 只换行。
 
 ## 验证方式
 

@@ -96,14 +96,14 @@
 
 ## 验收标准
 
-- [ ] 普通 run 仍创建新 worktree、生成新 session、命令含 `--session-id`、不含 `--resume`。
-- [ ] 续聊 run 不创建新 worktree，cwd 与父 run 相同。
-- [ ] 续聊命令含 `--resume <父 session id>`，不含 `--session-id`。
-- [ ] 续聊 prompt 只包含用户消息与简短上下文，不重复整段任务描述。
-- [ ] 父 worktree 已被删除时，先按 03 恢复再执行；恢复失败时 run 为 `failed`、错误码 `resume_unavailable`，卡片进入 `blocked`。
-- [ ] 续聊 run 的 outcome 仍带回 session/worktree/branch；`finish()` 不会清空预填值。
-- [ ] 续聊 run 回报的 session id 与父会话不同 → run 失败、错误码 `resume_mismatch`，不会把新 id 写回该 run。
-- [ ] 取消/超时路径与普通 run 一致，不会误删 worktree。
+- [x] 普通 run 仍创建新 worktree、生成新 session、命令含 `--session-id`、不含 `--resume`。
+- [x] 续聊 run 不创建新 worktree，cwd 与父 run 相同。
+- [x] 续聊命令含 `--resume <父 session id>`，不含 `--session-id`。
+- [x] 续聊 prompt 只包含用户消息与简短上下文，不重复整段任务描述。
+- [x] 父 worktree 已被删除时，先按 03 恢复再执行；恢复失败时 run 为 `failed`、错误码 `resume_unavailable`，卡片进入 `blocked`。
+- [x] 续聊 run 的 outcome 仍带回 session/worktree/branch；`finish()` 不会清空预填值。
+- [x] 续聊 run 回报的 session id 与父会话不同 → run 失败、错误码 `resume_mismatch`，不会把新 id 写回该 run。
+- [x] 取消/超时路径与普通 run 一致，不会误删 worktree。
 
 ## 验证方式
 

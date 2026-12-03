@@ -67,11 +67,11 @@
 
 ## 验收标准
 
-- [ ] `0009` 在全新数据库和已有 `0008` 数据库上都能应用，`PRAGMA table_info(run)` 能看到 `parent_run_id`。
-- [ ] 普通 run 插入后 `parent_run_id` 为 `null`，行为与改动前一致。
-- [ ] `NewRun` 预填 `session_id` / `worktree_path` / `branch` 后，`insert()` 能写入；`finish()` 收到 `None` 时不会清空预填的 `session_id`。
-- [ ] 所有 run 查询（详情、列表、排队扫描）都能正确读出 `parent_run_id`，不会因列顺序错位。
-- [ ] `Run` 序列化包含 `parent_run_id`；旧数据返回 `null`。
+- [x] `0009` 在全新数据库和已有 `0008` 数据库上都能应用，`PRAGMA table_info(run)` 能看到 `parent_run_id`。
+- [x] 普通 run 插入后 `parent_run_id` 为 `null`，行为与改动前一致。
+- [x] `NewRun` 预填 `session_id` / `worktree_path` / `branch` 后，`insert()` 能写入；`finish()` 收到 `None` 时不会清空预填的 `session_id`。
+- [x] 所有 run 查询（详情、列表、排队扫描）都能正确读出 `parent_run_id`，不会因列顺序错位。
+- [x] `Run` 序列化包含 `parent_run_id`；旧数据返回 `null`。
 
 ## 验证方式
 

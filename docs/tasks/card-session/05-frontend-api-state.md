@@ -69,11 +69,11 @@
 
 ## 验收标准
 
-- [ ] 续聊接口返回的 run 能通过 `runSchema` 校验，`parent_run_id` 不再被丢弃。
-- [ ] `followUp` 成功后 active 列表与 issue 列表都出现新 run，`currentRun` 切换到它。
-- [ ] 失败时 `error` 文案能区分 409 的几种原因，不会只说「请求失败」。
-- [ ] 现有 `start` / `cancel` 行为与测试不变。
-- [ ] SSE 到达的 `run.updated` / `run.log` 仍按 run id 合并，不需要新事件类型。
+- [x] 续聊接口返回的 run 能通过 `runSchema` 校验，`parent_run_id` 不再被丢弃。
+- [x] `followUp` 成功后 active 列表与 issue 列表都出现新 run，`currentRun` 切换到它。
+- [x] 失败时 `error` 文案能区分 409 的几种原因，不会只说「请求失败」。
+- [x] 现有 `start` / `cancel` 行为与测试不变。
+- [x] SSE 到达的 `run.updated` / `run.log` 仍按 run id 合并，不需要新事件类型。
 
 ## 验证方式
 
