@@ -223,6 +223,7 @@ export const runSchema = z.object({
   id: z.string(),
   tenant_id: z.string(),
   issue_id: z.string(),
+  parent_run_id: z.string().nullable(),
   agent_id: z.string(),
   status: z.string(),
   queue_position: z.number().nullable().optional(),

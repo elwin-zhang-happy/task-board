@@ -151,6 +151,14 @@ pub enum WorktreeError {
     /// A directory already exists at the target path.
     #[error("worktree {0} already exists")]
     AlreadyExists(PathBuf),
+    /// An existing worktree cannot be restored safely.
+    #[error("cannot restore worktree {path}: {message}")]
+    ResumeUnavailable {
+        /// Path that could not be restored.
+        path: PathBuf,
+        /// Why the path is unusable.
+        message: String,
+    },
     /// A git command failed.
     #[error("git command failed: {message}")]
     Git { message: String },
@@ -289,6 +297,169 @@ impl WorktreeManager {
             repo,
             path,
             branch,
+            base_head,
+        })
+    }
+
+    /// Restores the worktree a resumed session ran in.
+    ///
+    /// An existing worktree at `path` is reused only when it belongs to `repo`
+    /// and is checked out on `branch`. A missing path is recreated from the
+    /// recorded branch at the same location. The path is never deleted,
+    /// checked out, or reset: any mismatch is reported as
+    /// [`WorktreeError::ResumeUnavailable`].
+    pub async fn restore(
+        &self,
+        repo: &Path,
+        tenant: TenantId,
+        path: &Path,
+        branch: &str,
+    ) -> Result<Worktree, WorktreeError> {
+        let repo = self.validate_repo(repo).await?;
+
+        tokio::fs::create_dir_all(&self.data_dir).await?;
+        let data_dir = tokio::fs::canonicalize(&self.data_dir)
+            .await
+            .unwrap_or_else(|_| self.data_dir.clone());
+        if data_dir.starts_with(&repo) {
+            return Err(WorktreeError::RootInsideRepo {
+                root: data_dir,
+                repo,
+            });
+        }
+
+        let root = self.worktrees_root(tenant);
+        create_private_dir(&root)?;
+        let root = tokio::fs::canonicalize(&root).await.unwrap_or(root);
+
+        if tokio::fs::try_exists(path).await? {
+            let canonical = tokio::fs::canonicalize(path).await?;
+            if !canonical.starts_with(&root) {
+                return Err(WorktreeError::ResumeUnavailable {
+                    path: path.to_path_buf(),
+                    message: format!("path is outside {}", root.display()),
+                });
+            }
+
+            let actual_repo = match worktree_repo(path).await {
+                Some(found) => tokio::fs::canonicalize(&found).await.ok(),
+                None => None,
+            };
+            if actual_repo.as_deref() != Some(repo.as_path()) {
+                return Err(WorktreeError::ResumeUnavailable {
+                    path: path.to_path_buf(),
+                    message: "path is not a git worktree of the configured repository".to_owned(),
+                });
+            }
+
+            let output = run_git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+            if !output.status.success() {
+                return Err(WorktreeError::ResumeUnavailable {
+                    path: path.to_path_buf(),
+                    message: "the worktree is not checked out on a branch".to_owned(),
+                });
+            }
+            let current = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if current != branch {
+                return Err(WorktreeError::ResumeUnavailable {
+                    path: path.to_path_buf(),
+                    message: format!("worktree is on branch {current}, expected {branch}"),
+                });
+            }
+
+            let base_head = match self.worktree_head(path).await {
+                Ok(head) => head,
+                Err(error) => {
+                    return Err(WorktreeError::ResumeUnavailable {
+                        path: path.to_path_buf(),
+                        message: error.to_string(),
+                    });
+                }
+            };
+
+            tracing::info!(
+                %tenant,
+                repo = %repo.display(),
+                worktree = %path.display(),
+                branch,
+                "reused the session worktree"
+            );
+
+            return Ok(Worktree {
+                repo,
+                path: path.to_path_buf(),
+                branch: branch.to_owned(),
+                base_head,
+            });
+        }
+
+        let parent = path
+            .parent()
+            .ok_or_else(|| WorktreeError::ResumeUnavailable {
+                path: path.to_path_buf(),
+                message: "worktree path has no parent directory".to_owned(),
+            })?;
+        // Validate containment before creating anything: a path outside the
+        // tenant root must not cause a directory (or permission change) there.
+        let Some(resolved) = resolve_with_missing_tail(path).await else {
+            return Err(WorktreeError::ResumeUnavailable {
+                path: path.to_path_buf(),
+                message: "cannot resolve the worktree path".to_owned(),
+            });
+        };
+        if !resolved.starts_with(&root) {
+            return Err(WorktreeError::ResumeUnavailable {
+                path: path.to_path_buf(),
+                message: format!("path is outside {}", root.display()),
+            });
+        }
+        create_private_dir(parent)?;
+
+        let _ = run_git(&repo, &["worktree", "prune"]).await;
+
+        let reference = format!("refs/heads/{branch}");
+        let verified = run_git(&repo, &["rev-parse", "--verify", "--quiet", &reference]).await?;
+        if !verified.status.success() {
+            return Err(WorktreeError::ResumeUnavailable {
+                path: path.to_path_buf(),
+                message: format!(
+                    "branch {branch} does not exist in repository {}",
+                    repo.display()
+                ),
+            });
+        }
+
+        let path_string = path.to_string_lossy().into_owned();
+        let output = run_git(&repo, &["worktree", "add", &path_string, branch]).await?;
+        if !output.status.success() {
+            return Err(WorktreeError::ResumeUnavailable {
+                path: path.to_path_buf(),
+                message: format!("git worktree add failed: {}", stderr_tail(&output)),
+            });
+        }
+        set_private_dir_permissions(path)?;
+        let base_head = match self.worktree_head(path).await {
+            Ok(head) => head,
+            Err(error) => {
+                return Err(WorktreeError::ResumeUnavailable {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        };
+
+        tracing::info!(
+            %tenant,
+            repo = %repo.display(),
+            worktree = %path.display(),
+            branch,
+            "recreated the session worktree from its branch"
+        );
+
+        Ok(Worktree {
+            repo,
+            path: path.to_path_buf(),
+            branch: branch.to_owned(),
             base_head,
         })
     }
@@ -732,6 +903,29 @@ async fn worktree_is_clean(path: &Path) -> Option<bool> {
         .then(|| output.stdout.iter().all(u8::is_ascii_whitespace))
 }
 
+/// Resolves a path whose final components may not exist yet.
+///
+/// The nearest existing ancestor is canonicalized (so symlinked data
+/// directories compare correctly), then the missing components are appended
+/// without touching the filesystem.
+async fn resolve_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut ancestor = path.to_path_buf();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if tokio::fs::symlink_metadata(&ancestor).await.is_ok() {
+            let mut resolved = tokio::fs::canonicalize(&ancestor).await.ok()?;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        missing.push(ancestor.file_name()?.to_os_string());
+        if !ancestor.pop() {
+            return None;
+        }
+    }
+}
+
 async fn worktree_repo(path: &Path) -> Option<PathBuf> {
     let mut output = run_git(
         path,
@@ -1095,6 +1289,184 @@ mod tests {
         );
         let list = git_ok(&fixture.repo, &["worktree", "list", "--porcelain"]);
         assert!(!list.contains(&worktree.path.to_string_lossy().into_owned()));
+    }
+
+    #[tokio::test]
+    async fn restore_reuses_an_existing_worktree() {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let worktree = manager
+            .create(&fixture.repo, LOCAL_TENANT_ID, "run-reuse", 11)
+            .await
+            .expect("worktree should be created");
+        fs::write(worktree.path.join("changed.txt"), "changed\n").expect("file should be written");
+
+        let restored = manager
+            .restore(
+                &fixture.repo,
+                LOCAL_TENANT_ID,
+                &worktree.path,
+                &worktree.branch,
+            )
+            .await
+            .expect("existing worktree should be reused");
+
+        assert_eq!(restored.path, worktree.path);
+        assert_eq!(restored.branch, worktree.branch);
+        assert_eq!(
+            restored.base_head,
+            git_ok(&restored.path, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            fs::read_to_string(restored.path.join("changed.txt")).expect("file should survive"),
+            "changed\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_recreates_a_missing_worktree_from_the_branch() {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let worktree = manager
+            .create(&fixture.repo, LOCAL_TENANT_ID, "run-restore", 12)
+            .await
+            .expect("worktree should be created");
+        fs::write(worktree.path.join("restored.txt"), "kept\n").expect("file should be written");
+        git_ok(&worktree.path, &["add", "."]);
+        git_ok(&worktree.path, &["commit", "-q", "-m", "keep me"]);
+        let head = git_ok(&worktree.path, &["rev-parse", "HEAD"]);
+
+        manager.remove(&worktree).await.expect("remove should work");
+        assert!(!worktree.path.exists());
+
+        let restored = manager
+            .restore(
+                &fixture.repo,
+                LOCAL_TENANT_ID,
+                &worktree.path,
+                &worktree.branch,
+            )
+            .await
+            .expect("worktree should be recreated from its branch");
+
+        assert_eq!(restored.path, worktree.path);
+        assert_eq!(restored.branch, worktree.branch);
+        assert_eq!(restored.base_head, head);
+        assert_eq!(
+            fs::read_to_string(restored.path.join("restored.txt")).expect("file should survive"),
+            "kept\n"
+        );
+        assert_eq!(git_ok(&restored.path, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_mismatched_branch() {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let worktree = manager
+            .create(&fixture.repo, LOCAL_TENANT_ID, "run-mismatch", 13)
+            .await
+            .expect("worktree should be created");
+        git_ok(&worktree.path, &["checkout", "-q", "-b", "other-branch"]);
+
+        let error = manager
+            .restore(
+                &fixture.repo,
+                LOCAL_TENANT_ID,
+                &worktree.path,
+                &worktree.branch,
+            )
+            .await
+            .expect_err("a different branch must not be restored");
+
+        assert!(
+            matches!(error, WorktreeError::ResumeUnavailable { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            git_ok(
+                &worktree.path,
+                &["symbolic-ref", "--quiet", "--short", "HEAD"]
+            ),
+            "other-branch",
+            "a refused restore must not touch the worktree"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_path_outside_the_tenant_root() {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let outside = fixture._temp.path().join("outside");
+
+        let error = manager
+            .restore(
+                &fixture.repo,
+                LOCAL_TENANT_ID,
+                &outside,
+                "agent/TASK-1-outside",
+            )
+            .await
+            .expect_err("a path outside the tenant root must be refused");
+
+        assert!(
+            matches!(error, WorktreeError::ResumeUnavailable { .. }),
+            "{error:?}"
+        );
+        assert!(!outside.exists(), "a refused path must not be created");
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_missing_branch_and_names_it() {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let path = manager
+            .worktrees_root(LOCAL_TENANT_ID)
+            .join("run-missing-branch");
+        let branch = "agent/TASK-404-missing";
+
+        let error = manager
+            .restore(&fixture.repo, LOCAL_TENANT_ID, &path, branch)
+            .await
+            .expect_err("a missing branch must be refused");
+
+        match error {
+            WorktreeError::ResumeUnavailable { message, .. } => {
+                assert!(message.contains(branch), "{message}");
+                assert!(
+                    message.contains(
+                        &fixture
+                            .repo
+                            .canonicalize()
+                            .expect("repo")
+                            .display()
+                            .to_string()
+                    ),
+                    "the message must name the repository: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(!path.exists(), "a failed restore must not leave a worktree");
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_plain_directory() {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let path = manager.worktrees_root(LOCAL_TENANT_ID).join("run-plain");
+        fs::create_dir_all(&path).expect("plain directory should be created");
+
+        let error = manager
+            .restore(&fixture.repo, LOCAL_TENANT_ID, &path, "agent/TASK-1-plain")
+            .await
+            .expect_err("a plain directory must not be treated as a worktree");
+
+        assert!(
+            matches!(error, WorktreeError::ResumeUnavailable { .. }),
+            "{error:?}"
+        );
+        assert!(path.exists(), "a refused path must never be deleted");
     }
 
     #[test]

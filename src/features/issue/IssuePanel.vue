@@ -84,6 +84,8 @@ const props = defineProps<{
   startRun: (agentId: string) => void;
   /** Cancels one active run. */
   cancelRun: (runId: string) => Promise<void>;
+  /** Queues a follow-up message on a finished run's session. */
+  followUpRun: (runId: string, message: string) => Promise<void>;
   /** Opens the settings page from the run dialog. */
   openSettings?: () => void;
   /** Closes the panel after saving anything still pending. */
@@ -229,6 +231,7 @@ onBeforeUnmount(() => {
         :load-events="loadRunEvents"
         :start="startRun"
         :cancel="cancelRun"
+        :follow-up="followUpRun"
         :read-only="readOnly"
         :open-settings="openSettings"
       />

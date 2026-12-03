@@ -137,6 +137,10 @@ python3 scripts/tb GET "runs/<run-id>/events?after_seq=0"
 实时更新用 `python3 scripts/tb stream`（SSE）。运行会让已配置的 CLI agent 在
 隔离 worktree 里处理卡片。
 
+需要让 agent 继续某张卡上一次运行已有会话时，用 `api` 调用
+`POST runs/<id>/follow-up`（body `{"message":"..."}`），不要用 curl 直连 HTTP；
+它只能接在已结束的运行后面，不能向正在运行的会话插话。
+
 ## 硬规则
 
 1. **只通过 MCP 工具或 `scripts/tb` 调用。** 不要直连 HTTP，也不要自己拼 URL 和请求头。

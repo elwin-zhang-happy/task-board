@@ -47,6 +47,7 @@ function makeRun(overrides: Partial<Run> = {}): Run {
     id: "run-1",
     tenant_id: ISSUE.tenant_id,
     issue_id: ISSUE.id,
+    parent_run_id: null,
     agent_id: AGENT.id,
     status: "running",
     prompt: "Fix login",
@@ -87,6 +88,7 @@ type PanelProps = {
   loadEvents: (runId: string) => Promise<void>;
   start: (agentId: string) => void;
   cancel: (runId: string) => Promise<void>;
+  followUp: (runId: string, message: string) => Promise<void>;
   readOnly?: boolean;
   openSettings?: () => void;
 };
@@ -95,6 +97,7 @@ function mountPanel(overrides: Partial<PanelProps> = {}) {
   const loadEvents = vi.fn().mockResolvedValue(undefined);
   const start = vi.fn();
   const cancel = vi.fn().mockResolvedValue(undefined);
+  const followUp = vi.fn().mockResolvedValue(undefined);
   const runs = overrides.runs ?? [makeRun()];
   const currentRun = "currentRun" in overrides ? overrides.currentRun : runs[0];
   const wrapper = mount(RunPanel, {
@@ -110,11 +113,12 @@ function mountPanel(overrides: Partial<PanelProps> = {}) {
       loadEvents,
       start,
       cancel,
+      followUp,
       ...overrides,
     },
     global: { stubs: { teleport: true } },
   });
-  return { wrapper, loadEvents, start, cancel };
+  return { wrapper, loadEvents, start, cancel, followUp };
 }
 
 describe("RunPanel", () => {
@@ -198,5 +202,122 @@ describe("RunPanel", () => {
     const { wrapper } = mountPanel({ runs: [], currentRun: undefined });
     expect(wrapper.text()).toContain("还没有运行记录");
     expect(wrapper.text()).toContain("点击「运行」");
+  });
+
+  it("continues a finished run's session with the composer", async () => {
+    const finished = makeRun({
+      status: "succeeded",
+      session_id: "sess-1",
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const { wrapper, followUp } = mountPanel({ runs: [finished], currentRun: undefined });
+
+    const input = wrapper.get('[data-test="run-follow-up-input"]');
+    await input.setValue("  把测试补上  ");
+    await wrapper.get('[data-test="run-follow-up"]').trigger("click");
+    await flushPromises();
+
+    expect(followUp).toHaveBeenCalledWith("run-1", "把测试补上");
+    expect((input.element as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("does not send an empty follow-up message", async () => {
+    const finished = makeRun({
+      status: "succeeded",
+      session_id: "sess-1",
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const { wrapper, followUp } = mountPanel({ runs: [finished], currentRun: undefined });
+
+    const button = wrapper.get('[data-test="run-follow-up"]');
+    expect(button.attributes("disabled")).toBeDefined();
+    await wrapper.get('[data-test="run-follow-up-input"]').setValue("   ");
+    await button.trigger("click");
+
+    expect(followUp).not.toHaveBeenCalled();
+  });
+
+  it("sends with Cmd/Ctrl+Enter and keeps plain Enter for newlines", async () => {
+    const finished = makeRun({
+      status: "succeeded",
+      session_id: "sess-1",
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const { wrapper, followUp } = mountPanel({ runs: [finished], currentRun: undefined });
+
+    const input = wrapper.get('[data-test="run-follow-up-input"]');
+    await input.setValue("继续");
+    await input.trigger("keydown", { key: "Enter" });
+    expect(followUp).not.toHaveBeenCalled();
+
+    await input.trigger("keydown", { key: "Enter", metaKey: true });
+    await flushPromises();
+    expect(followUp).toHaveBeenCalledWith("run-1", "继续");
+  });
+
+  it("hides the composer while a run is active", async () => {
+    const active = makeRun({ id: "run-active", status: "running" });
+    const finished = makeRun({
+      id: "run-old",
+      status: "succeeded",
+      session_id: "sess-1",
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const { wrapper } = mountPanel({ runs: [active, finished], currentRun: active });
+
+    expect(wrapper.find('[data-test="run-composer"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain("运行中，结束后可继续会话");
+  });
+
+  it("hides the composer for a run without a session", () => {
+    const failed = makeRun({
+      status: "failed",
+      session_id: null,
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const { wrapper } = mountPanel({ runs: [failed], currentRun: undefined });
+
+    expect(wrapper.find('[data-test="run-composer"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain("这次运行没有产生可续接的会话");
+  });
+
+  it("hides the composer in read-only mode", () => {
+    const finished = makeRun({
+      status: "succeeded",
+      session_id: "sess-1",
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const { wrapper } = mountPanel({
+      runs: [finished],
+      currentRun: undefined,
+      readOnly: true,
+    });
+
+    expect(wrapper.find('[data-test="run-composer"]').exists()).toBe(false);
+  });
+
+  it("shows the follow-up prompt and marks follow-up runs in history", () => {
+    const parent = makeRun({
+      id: "run-parent",
+      status: "succeeded",
+      session_id: "sess-1",
+      ended_at: "2026-11-29T00:01:00Z",
+    });
+    const follow = makeRun({
+      id: "run-follow",
+      status: "succeeded",
+      session_id: "sess-1",
+      parent_run_id: "run-parent",
+      prompt: "把测试补上，再跑一遍",
+      created_at: "2026-11-29T00:02:00Z",
+      updated_at: "2026-11-29T00:02:00Z",
+      ended_at: "2026-11-29T00:03:00Z",
+    });
+    const { wrapper } = mountPanel({ runs: [follow, parent], currentRun: undefined });
+
+    expect(wrapper.get('[data-test="run-follow-up-bubble"]').text()).toContain(
+      "把测试补上，再跑一遍",
+    );
+    expect(wrapper.get('[data-test="run-follow-up-mark"]').text()).toBe("跟进");
   });
 });

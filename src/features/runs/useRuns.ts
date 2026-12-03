@@ -10,6 +10,7 @@ import { keys } from "../../api/keys";
 import {
   ACTIVE_RUN_STATUSES,
   cancelRun as cancelRunApi,
+  followUpRun as followUpRunApi,
   listRunEvents,
   listRuns,
   triggerRun as triggerRunApi,
@@ -39,6 +40,35 @@ function triggerErrorMessage(value: unknown): string {
         return "智能体已停用";
       case "issue_archived":
         return "已归档的任务不能运行";
+      default:
+        break;
+    }
+  }
+  return errorMessage(value);
+}
+
+/** User-facing text for the follow-up endpoint's documented failures. */
+function followUpErrorMessage(value: unknown): string {
+  if (isApiError(value)) {
+    switch (value.code) {
+      case "run_already_active":
+        return "这张卡正在运行，结束后再继续";
+      case "parent_run_not_terminal":
+        return "上一次运行还没结束，等它结束后再继续";
+      case "parent_run_missing_session":
+        return "这次运行没有可续接的会话，请改「重跑」开新会话";
+      case "resume_unavailable":
+        return "工作目录无法恢复，无法接续这次会话";
+      case "resume_mismatch":
+        return "会话接续失败：CLI 换了一条会话";
+      case "agent_cli_unavailable":
+        return "智能体 CLI 不可用，请先在设置中探测并重试";
+      case "agent_disabled":
+        return "智能体已停用";
+      case "issue_archived":
+        return "已归档的任务不能运行";
+      case "validation_failed":
+        return "跟进消息不能为空，且不能超过 20000 字符";
       default:
         break;
     }
@@ -467,6 +497,22 @@ export function useRuns(
     }
   }
 
+  async function followUp(runId: string, message: string): Promise<Run> {
+    error.value = "";
+    try {
+      const run = await followUpRunApi(runId, message);
+      updateActiveRun(run);
+      updateIssueRunCache(run);
+      void queryClient.invalidateQueries({
+        queryKey: keys.activeRuns(tenantId.value),
+      });
+      return run;
+    } catch (cause) {
+      error.value = `发送失败：${followUpErrorMessage(cause)}`;
+      throw cause;
+    }
+  }
+
   watch(
     [enabled, tenantId],
     ([isEnabled]) => {
@@ -500,6 +546,7 @@ export function useRuns(
     loadEvents,
     start,
     cancel,
+    followUp,
   };
 }
 

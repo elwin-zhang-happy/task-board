@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
+import { errorMessage } from "../../api/errors";
 import type { Agent, Issue, Run, RunEvent } from "../../api/schemas";
 import RunBadge from "./RunBadge.vue";
 import RunButton from "./RunButton.vue";
@@ -18,6 +19,8 @@ const props = defineProps<{
   loadEvents: (runId: string) => Promise<void>;
   start: (agentId: string) => void;
   cancel: (runId: string) => Promise<void>;
+  /** Queues a follow-up message on the selected run's session. */
+  followUp: (runId: string, message: string) => Promise<void>;
   readOnly?: boolean;
   openSettings?: () => void;
 }>();
@@ -25,6 +28,9 @@ const props = defineProps<{
 const selectedRunId = ref<string | null>(null);
 const confirmingCancel = ref(false);
 const cancelling = ref(false);
+const message = ref("");
+const sending = ref(false);
+const composerError = ref("");
 
 const activeRun = computed<Run | undefined>(() => {
   if (props.currentRun && isActiveRun(props.currentRun)) {
@@ -47,6 +53,17 @@ const events = computed<readonly RunEvent[]>(() => {
 
 const history = computed(() => props.runs.slice(0, 10));
 
+const canFollowUp = computed(() => {
+  const run = selectedRun.value;
+  return Boolean(
+    run &&
+      !isActiveRun(run) &&
+      run.session_id &&
+      !activeRun.value &&
+      !props.readOnly,
+  );
+});
+
 watch(
   () => props.currentRun?.id,
   (id) => {
@@ -61,6 +78,7 @@ watch(
   () => selectedRun.value?.id,
   (id) => {
     confirmingCancel.value = false;
+    composerError.value = "";
     if (id) {
       void props.loadEvents(id);
     }
@@ -85,6 +103,31 @@ async function confirmCancel(): Promise<void> {
     confirmingCancel.value = false;
   } finally {
     cancelling.value = false;
+  }
+}
+
+async function submitFollowUp(): Promise<void> {
+  const run = selectedRun.value;
+  const trimmed = message.value.trim();
+  if (!run || !trimmed || sending.value || !canFollowUp.value) {
+    return;
+  }
+  sending.value = true;
+  composerError.value = "";
+  try {
+    await props.followUp(run.id, trimmed);
+    message.value = "";
+  } catch (failure) {
+    composerError.value = `发送失败：${errorMessage(failure)}`;
+  } finally {
+    sending.value = false;
+  }
+}
+
+function onComposerKeydown(event: KeyboardEvent): void {
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    void submitFollowUp();
   }
 }
 
@@ -182,7 +225,42 @@ function createdText(run: Run): string {
         </template>
       </div>
 
+      <div v-if="selectedRun.parent_run_id" class="follow-up-message" data-test="run-follow-up-bubble">
+        <span class="follow-up-author">用户消息</span>
+        <p>{{ selectedRun.prompt }}</p>
+      </div>
+
       <RunTimeline :events="events" />
+
+      <div v-if="canFollowUp" class="run-composer" data-test="run-composer">
+        <textarea
+          v-model="message"
+          data-test="run-follow-up-input"
+          aria-label="继续会话消息"
+          maxlength="20000"
+          placeholder="继续这次会话，补充要求…"
+          :disabled="sending"
+          @keydown="onComposerKeydown"
+        />
+        <p v-if="composerError" class="composer-error" role="alert">{{ composerError }}</p>
+        <div class="composer-actions">
+          <span class="composer-hint">「重跑」会开新会话；「继续会话」沿用当前会话</span>
+          <button
+            type="button"
+            data-test="run-follow-up"
+            :disabled="!message.trim() || sending"
+            @click="submitFollowUp"
+          >
+            {{ sending ? "发送中…" : "继续会话" }}
+          </button>
+        </div>
+      </div>
+      <p v-else-if="!readOnly && activeRun" class="composer-note">
+        运行中，结束后可继续会话
+      </p>
+      <p v-else-if="!readOnly && selectedRun && !selectedRun.session_id" class="composer-note">
+        这次运行没有产生可续接的会话
+      </p>
 
       <div v-if="history.length > 0" class="history">
         <h4>历史</h4>
@@ -196,6 +274,9 @@ function createdText(run: Run): string {
               @click="selectRun(run.id)"
             >
               <RunBadge :run="run" />
+              <span v-if="run.parent_run_id" class="history-follow-up" data-test="run-follow-up-mark">
+                跟进
+              </span>
               <span class="history-time">{{ createdText(run) }}</span>
               <span v-if="run.cost_usd !== null" class="history-cost">
                 {{ costText(run) }}
@@ -323,6 +404,99 @@ h4 {
 .cancel-area button:disabled {
   cursor: wait;
   opacity: 0.5;
+}
+
+.follow-up-message {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+.follow-up-author {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.follow-up-message p {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.run-composer {
+  display: grid;
+  gap: 6px;
+}
+
+.run-composer textarea {
+  min-height: 72px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface);
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+
+.run-composer textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.composer-actions button {
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface-soft);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+
+.composer-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.composer-hint {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.composer-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.composer-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.history-follow-up {
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--accent-strong);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  font-size: 10px;
 }
 
 .history ul {

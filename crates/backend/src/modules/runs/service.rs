@@ -27,7 +27,8 @@ use crate::{
             dto::{ListRunsQuery, Run, RunEventList, RunEventRecord, RunList, is_run_status},
             event_repo,
             executor::{
-                HoldExecutor, RunContext, RunExecutor, RunFuture, RunOutcome, RunOutcomeKind,
+                HoldExecutor, ResumeTarget, RunContext, RunExecutor, RunFuture, RunOutcome,
+                RunOutcomeKind,
             },
             repo::{self, FinishRun, NewRun, RunIssue, RunRow},
             stream::EventBus,
@@ -218,6 +219,10 @@ impl RunService {
                         id: &id,
                         issue_id: &issue_id,
                         agent_id: &agent_id,
+                        session_id: None,
+                        worktree_path: None,
+                        branch: None,
+                        parent_run_id: None,
                         prompt: &prompt,
                         previous_status: &issue.status,
                         issue_revision: issue.revision,
@@ -235,28 +240,137 @@ impl RunService {
                         Err(error) => return Err(error.into()),
                     }
 
-                    let row = repo::get_in(conn, tenant, &id).await?.ok_or_else(|| {
-                        AppError::Unexpected(anyhow::anyhow!("created run is missing"))
-                    })?;
-                    let mut run = repo::row_to_run(row);
-                    run.queue_position = Some(
-                        repo::queued_ahead_in(
-                            conn,
-                            tenant,
-                            &run.agent_id,
-                            &run.created_at,
-                            &run.id,
-                        )
-                        .await?
-                            + 1,
-                    );
-                    Ok(run)
+                    load_created_run(conn, tenant, &id).await
                 })
             })
             .await?;
 
         // Publish before waking the worker so a queued snapshot cannot arrive
         // after the running one.
+        self.publish_run(tenant, &run);
+        self.start();
+        self.wake.notify_one();
+        Ok(run)
+    }
+
+    /// Queues a follow-up run that resumes a finished run's Claude session.
+    ///
+    /// The new run copies the parent's agent, session, worktree, and branch;
+    /// everything else (queueing, concurrency, cancellation, recovery) reuses
+    /// the normal trigger path.
+    pub async fn follow_up(
+        self: &Arc<Self>,
+        tenant: TenantId,
+        parent_run_id: &str,
+        message: Option<String>,
+    ) -> Result<Run, AppError> {
+        let parent_run_id = parent_run_id.to_owned();
+
+        let run = self
+            .with_write_tx(|tx| {
+                Box::pin(async move {
+                    let conn = &mut **tx;
+                    let message = validate_follow_up_message(message)?;
+
+                    let Some(parent) = repo::get_in(conn, tenant, &parent_run_id).await? else {
+                        return Err(AppError::NotFound { resource: "run" });
+                    };
+                    if !matches!(parent.status.as_str(), "succeeded" | "failed" | "cancelled") {
+                        return Err(AppError::Conflict {
+                            code: "parent_run_not_terminal",
+                            message: "The parent run has not finished yet",
+                        });
+                    }
+
+                    let (Some(session_id), Some(worktree_path), Some(branch)) = (
+                        parent.session_id.as_deref(),
+                        parent.worktree_path.as_deref(),
+                        parent.branch.as_deref(),
+                    ) else {
+                        return Err(AppError::Conflict {
+                            code: "parent_run_missing_session",
+                            message: "The parent run has no session to resume",
+                        });
+                    };
+
+                    let Some(issue) =
+                        repo::get_active_issue(conn, tenant, &parent.issue_id).await?
+                    else {
+                        let archived = repo::get_issue_any(conn, tenant, &parent.issue_id)
+                            .await?
+                            .is_some();
+                        return Err(if archived {
+                            AppError::Conflict {
+                                code: "issue_archived",
+                                message: "Archived issues cannot be run",
+                            }
+                        } else {
+                            AppError::NotFound { resource: "issue" }
+                        });
+                    };
+
+                    let Some(agent) = agent_repo::get_in(conn, tenant, &parent.agent_id).await?
+                    else {
+                        return Err(AppError::NotFound { resource: "agent" });
+                    };
+                    if !agent.enabled {
+                        return Err(AppError::Conflict {
+                            code: "agent_disabled",
+                            message: "Agent is disabled",
+                        });
+                    }
+                    let cli_available = match agent.cli_path.as_deref() {
+                        Some(path) => cli::existing_binary(&cli::expand_path(path))
+                            .await
+                            .is_some(),
+                        None => false,
+                    };
+                    if !cli_available {
+                        return Err(AppError::Conflict {
+                            code: "agent_cli_unavailable",
+                            message: "Agent CLI is not available; probe it in settings and retry",
+                        });
+                    }
+
+                    if repo::active_for_issue(conn, tenant, &issue.id).await? {
+                        return Err(AppError::Conflict {
+                            code: "run_already_active",
+                            message: "This issue already has an active run",
+                        });
+                    }
+
+                    let now = now_rfc3339()?;
+                    let id = Uuid::now_v7().to_string();
+                    let new = NewRun {
+                        id: &id,
+                        issue_id: &issue.id,
+                        agent_id: &parent.agent_id,
+                        session_id: Some(session_id),
+                        worktree_path: Some(worktree_path),
+                        branch: Some(branch),
+                        parent_run_id: Some(&parent.id),
+                        prompt: &message,
+                        previous_status: &issue.status,
+                        issue_revision: issue.revision,
+                        now: &now,
+                    };
+
+                    match repo::insert(conn, tenant, &new).await {
+                        Ok(()) => {}
+                        Err(error) if is_unique_violation(&error) => {
+                            return Err(AppError::Conflict {
+                                code: "run_already_active",
+                                message: "This issue already has an active run",
+                            });
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+
+                    load_created_run(conn, tenant, &id).await
+                })
+            })
+            .await?;
+
         self.publish_run(tenant, &run);
         self.start();
         self.wake.notify_one();
@@ -780,6 +894,26 @@ impl RunService {
         cancel_rx: watch::Receiver<bool>,
     ) -> RunOutcome {
         let run = &started.run;
+        let resume = match run.parent_run_id.as_deref() {
+            None => None,
+            Some(_) => {
+                let (Some(session_id), Some(worktree_path), Some(branch)) = (
+                    run.session_id.clone(),
+                    run.worktree_path.clone(),
+                    run.branch.clone(),
+                ) else {
+                    return RunOutcome::failed(
+                        "resume_unavailable",
+                        "the follow-up run is missing its session, worktree, or branch",
+                    );
+                };
+                Some(ResumeTarget {
+                    session_id,
+                    worktree_path,
+                    branch,
+                })
+            }
+        };
         let context = RunContext {
             run_id: run.id.clone(),
             tenant_id: tenant,
@@ -794,6 +928,7 @@ impl RunService {
             model: agent.model.clone(),
             max_turns: agent.max_turns,
             max_budget_usd: agent.max_budget_usd,
+            resume,
             cancel: cancel_rx.clone(),
         };
 
@@ -1238,12 +1373,47 @@ fn build_prompt(issue: &RunIssue) -> String {
     }
 }
 
+/// Reads a just-created run and fills its per-agent queue position.
+async fn load_created_run(
+    conn: &mut sqlx_sqlite::SqliteConnection,
+    tenant: TenantId,
+    id: &str,
+) -> Result<Run, AppError> {
+    let row = repo::get_in(conn, tenant, id)
+        .await?
+        .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("created run is missing")))?;
+    let mut run = repo::row_to_run(row);
+    run.queue_position = Some(
+        repo::queued_ahead_in(conn, tenant, &run.agent_id, &run.created_at, &run.id).await? + 1,
+    );
+    Ok(run)
+}
+
 fn validate_agent_id(raw: Option<String>) -> Result<String, AppError> {
     let value = raw.unwrap_or_default();
     let trimmed = value.trim();
     if trimmed.is_empty() {
         let mut fields = BTreeMap::new();
         fields.insert("agent_id".to_owned(), "required".to_owned());
+        return Err(AppError::Validation { fields });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Longest follow-up message accepted, in characters.
+const FOLLOW_UP_MESSAGE_MAX_CHARS: usize = 20_000;
+
+fn validate_follow_up_message(raw: Option<String>) -> Result<String, AppError> {
+    let value = raw.unwrap_or_default();
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        let mut fields = BTreeMap::new();
+        fields.insert("message".to_owned(), "required".to_owned());
+        return Err(AppError::Validation { fields });
+    }
+    if trimmed.chars().count() > FOLLOW_UP_MESSAGE_MAX_CHARS {
+        let mut fields = BTreeMap::new();
+        fields.insert("message".to_owned(), "too_long".to_owned());
         return Err(AppError::Validation { fields });
     }
     Ok(trimmed.to_owned())

@@ -76,6 +76,15 @@ export function cancelRun(id: string): Promise<Run> {
   });
 }
 
+/** Queues a follow-up run that resumes the parent run's Claude session. */
+export function followUpRun(runId: string, message: string): Promise<Run> {
+  return apiFetch(`/api/runs/${encodeURIComponent(runId)}/follow-up`, {
+    method: "POST",
+    body: { message },
+    schema: runSchema,
+  });
+}
+
 /** Replays persisted events after `afterSeq`. */
 export function listRunEvents(
   runId: string,

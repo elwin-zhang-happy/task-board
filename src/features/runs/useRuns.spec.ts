@@ -5,6 +5,7 @@ import { createPinia } from "pinia";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
 import { isActiveRun, reconnectDelay, useRuns } from "./useRuns";
+import { ApiError } from "../../api/errors";
 import type { StreamEvent } from "../../api/events";
 import type { Run } from "../../api/schemas";
 
@@ -13,6 +14,7 @@ const apiMock = vi.hoisted(() => ({
   listRunEvents: vi.fn(),
   triggerRun: vi.fn(),
   cancelRun: vi.fn(),
+  followUpRun: vi.fn(),
   listAgents: vi.fn(),
   streamEvents: vi.fn(),
 }));
@@ -25,6 +27,7 @@ vi.mock("../../api/runs", async (importOriginal) => {
     listRunEvents: apiMock.listRunEvents,
     triggerRun: apiMock.triggerRun,
     cancelRun: apiMock.cancelRun,
+    followUpRun: apiMock.followUpRun,
   };
 });
 
@@ -45,6 +48,7 @@ function makeRun(overrides: Partial<Run> = {}): Run {
     id: "run-1",
     tenant_id: "tenant-1",
     issue_id: "issue-1",
+    parent_run_id: null,
     agent_id: "agent-1",
     status: "running",
     queue_position: null,
@@ -68,10 +72,13 @@ function makeRun(overrides: Partial<Run> = {}): Run {
 }
 
 const Harness = defineComponent({
-  setup() {
+  props: {
+    issue: { type: String, default: null },
+  },
+  setup(props) {
     const tenant = ref("tenant-1");
     const enabled = ref(true);
-    const openIssue = ref<string | null>(null);
+    const openIssue = ref<string | null>(props.issue);
     const runs = useRuns(tenant, enabled, openIssue);
     api = runs;
     return { runs };
@@ -82,12 +89,13 @@ const Harness = defineComponent({
 let wrapper: VueWrapper | undefined;
 let queryClientRef: QueryClient | undefined;
 
-function mountHarness(): VueWrapper {
+function mountHarness(issue: string | null = null): VueWrapper {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
   });
   queryClientRef = queryClient;
   wrapper = mount(Harness, {
+    props: issue === null ? {} : { issue },
     global: {
       plugins: [createPinia(), [VueQueryPlugin, { queryClient }]],
     },
@@ -99,6 +107,7 @@ beforeEach(() => {
   apiMock.listRuns.mockResolvedValue({ items: [], total: 0 });
   apiMock.listRunEvents.mockResolvedValue({ items: [], total: 0 });
   apiMock.listAgents.mockResolvedValue({ items: [], total: 0 });
+  apiMock.followUpRun.mockResolvedValue(makeRun());
   apiMock.streamEvents.mockImplementation(() => new Promise(() => undefined));
 });
 
@@ -214,6 +223,48 @@ describe("run event history", () => {
     await flushPromises();
 
     expect(api?.activeRuns.value).toHaveLength(0);
+  });
+});
+
+describe("follow-up runs", () => {
+  it("posts the message and updates the run caches", async () => {
+    mountHarness("issue-1");
+    await flushPromises();
+
+    const queued = makeRun({
+      id: "run-2",
+      status: "queued",
+      parent_run_id: "run-1",
+      created_at: "2026-11-29T00:00:05Z",
+      updated_at: "2026-11-29T00:00:05Z",
+    });
+    apiMock.followUpRun.mockResolvedValue(queued);
+    apiMock.listRuns.mockResolvedValue({ items: [queued], total: 1 });
+
+    const run = await api?.followUp("run-1", "把测试补上");
+    await flushPromises();
+
+    expect(apiMock.followUpRun).toHaveBeenCalledWith("run-1", "把测试补上");
+    expect(run).toEqual(queued);
+    expect(api?.activeRuns.value.map((item) => item.id)).toContain("run-2");
+    expect(api?.issueRuns.value.map((item) => item.id)).toContain("run-2");
+    expect(api?.currentRun.value?.id).toBe("run-2");
+  });
+
+  it("reports run_already_active with a dedicated message", async () => {
+    mountHarness();
+    await flushPromises();
+
+    apiMock.followUpRun.mockRejectedValue(
+      new ApiError({
+        status: 409,
+        code: "run_already_active",
+        message: "This issue already has an active run",
+      }),
+    );
+
+    await expect(api?.followUp("run-1", "继续")).rejects.toThrow();
+    expect(api?.error.value).toContain("这张卡正在运行");
   });
 });
 

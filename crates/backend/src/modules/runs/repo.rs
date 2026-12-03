@@ -17,6 +17,8 @@ pub struct RunRow {
     pub tenant_id: String,
     /// Issue the run belongs to.
     pub issue_id: String,
+    /// Run whose session this run resumes, when it is a follow-up.
+    pub parent_run_id: Option<String>,
     /// Agent configured for the run.
     pub agent_id: String,
     /// Current status.
@@ -61,6 +63,7 @@ impl<'r> sqlx::from_row::FromRow<'r, SqliteRow> for RunRow {
             id: row.try_get("id")?,
             tenant_id: row.try_get("tenant_id")?,
             issue_id: row.try_get("issue_id")?,
+            parent_run_id: row.try_get("parent_run_id")?,
             agent_id: row.try_get("agent_id")?,
             status: row.try_get("status")?,
             queue_position: row.try_get("queue_position").unwrap_or(None),
@@ -89,6 +92,7 @@ pub fn row_to_run(row: RunRow) -> Run {
         id: row.id,
         tenant_id: row.tenant_id,
         issue_id: row.issue_id,
+        parent_run_id: row.parent_run_id,
         agent_id: row.agent_id,
         status: row.status,
         queue_position: row.queue_position,
@@ -137,6 +141,14 @@ pub struct NewRun<'a> {
     pub issue_id: &'a str,
     /// Agent configured for the run.
     pub agent_id: &'a str,
+    /// Session to resume, copied from the parent run for a follow-up.
+    pub session_id: Option<&'a str>,
+    /// Worktree to reuse, copied from the parent run for a follow-up.
+    pub worktree_path: Option<&'a str>,
+    /// Branch to reuse, copied from the parent run for a follow-up.
+    pub branch: Option<&'a str>,
+    /// Parent run when this run continues an existing session.
+    pub parent_run_id: Option<&'a str>,
     /// Issue snapshot used as the prompt.
     pub prompt: &'a str,
     /// Issue status captured at trigger time.
@@ -170,24 +182,24 @@ pub struct FinishRun<'a> {
 }
 
 const SELECT_RUN: &str = "\
-SELECT id, tenant_id, issue_id, agent_id, status, prompt, previous_status, issue_revision, \
+SELECT id, tenant_id, issue_id, parent_run_id, agent_id, status, prompt, previous_status, issue_revision, \
        session_id, worktree_path, branch, exit_code, error_code, error_message, cost_usd, \
        cancel_requested_at, started_at, ended_at, created_at, updated_at \
 FROM run WHERE tenant_id = ? AND id = ?";
 
 const RETURNING_RUN: &str = "\
-RETURNING id, tenant_id, issue_id, agent_id, status, prompt, previous_status, issue_revision, \
+RETURNING id, tenant_id, issue_id, parent_run_id, agent_id, status, prompt, previous_status, issue_revision, \
           session_id, worktree_path, branch, exit_code, error_code, error_message, cost_usd, \
           cancel_requested_at, started_at, ended_at, created_at, updated_at";
 
 const SELECT_QUEUED: &str = "\
-SELECT id, tenant_id, issue_id, agent_id, status, prompt, previous_status, issue_revision, \
+SELECT id, tenant_id, issue_id, parent_run_id, agent_id, status, prompt, previous_status, issue_revision, \
        session_id, worktree_path, branch, exit_code, error_code, error_message, cost_usd, \
        cancel_requested_at, started_at, ended_at, created_at, updated_at \
 FROM run WHERE status = 'queued' ORDER BY created_at ASC, id ASC";
 
 const SELECT_RUNNING: &str = "\
-SELECT id, tenant_id, issue_id, agent_id, status, prompt, previous_status, issue_revision, \
+SELECT id, tenant_id, issue_id, parent_run_id, agent_id, status, prompt, previous_status, issue_revision, \
        session_id, worktree_path, branch, exit_code, error_code, error_message, cost_usd, \
        cancel_requested_at, started_at, ended_at, created_at, updated_at \
 FROM run WHERE status = 'running' ORDER BY created_at ASC, id ASC";
@@ -200,19 +212,23 @@ pub async fn insert(
 ) -> Result<(), sqlx::Error> {
     query(
         "INSERT INTO run \
-         (id, tenant_id, issue_id, agent_id, status, prompt, previous_status, issue_revision, \
-          session_id, worktree_path, branch, exit_code, error_code, error_message, cost_usd, \
-          cancel_requested_at, started_at, ended_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
+         (id, tenant_id, issue_id, parent_run_id, agent_id, status, prompt, previous_status, \
+          issue_revision, session_id, worktree_path, branch, exit_code, error_code, error_message, \
+          cost_usd, cancel_requested_at, started_at, ended_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, \
                  NULL, NULL, NULL, ?, ?)",
     )
     .bind(new.id)
     .bind(tenant.to_string())
     .bind(new.issue_id)
+    .bind(new.parent_run_id)
     .bind(new.agent_id)
     .bind(new.prompt)
     .bind(new.previous_status)
     .bind(new.issue_revision)
+    .bind(new.session_id)
+    .bind(new.worktree_path)
+    .bind(new.branch)
     .bind(new.now)
     .bind(new.now)
     .execute(&mut *conn)
@@ -255,7 +271,7 @@ pub async fn list(
     statuses: &[String],
 ) -> Result<Vec<RunRow>, sqlx::Error> {
     let mut sql = String::from(
-        "SELECT id, tenant_id, issue_id, agent_id, status, prompt, previous_status, \
+        "SELECT id, tenant_id, issue_id, parent_run_id, agent_id, status, prompt, previous_status, \
          issue_revision, session_id, worktree_path, branch, exit_code, error_code, \
          error_message, cost_usd, cancel_requested_at, started_at, ended_at, created_at, \
          updated_at FROM run WHERE tenant_id = ?",
@@ -289,7 +305,7 @@ pub async fn list_queued_for_tenant(
     tenant: TenantId,
 ) -> Result<Vec<RunRow>, sqlx::Error> {
     query_as::<_, RunRow>(
-        "SELECT id, tenant_id, issue_id, agent_id, status, prompt, previous_status, \
+        "SELECT id, tenant_id, issue_id, parent_run_id, agent_id, status, prompt, previous_status, \
          issue_revision, session_id, worktree_path, branch, exit_code, error_code, \
          error_message, cost_usd, cancel_requested_at, started_at, ended_at, created_at, \
          updated_at FROM run \
@@ -472,7 +488,7 @@ pub async fn finish(
 ) -> Result<Option<RunRow>, sqlx::Error> {
     query_as::<_, RunRow>(&format!(
         "UPDATE run SET status = ?, exit_code = ?, error_code = ?, error_message = ?, \
-         cost_usd = ?, session_id = ?, worktree_path = COALESCE(?, worktree_path), \
+         cost_usd = ?, session_id = COALESCE(?, session_id), worktree_path = COALESCE(?, worktree_path), \
          branch = COALESCE(?, branch), ended_at = ?, updated_at = ? \
          WHERE tenant_id = ? AND id = ? AND status = 'running' {RETURNING_RUN}"
     ))

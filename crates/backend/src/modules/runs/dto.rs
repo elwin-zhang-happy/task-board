@@ -33,6 +33,17 @@ pub struct TriggerRun {
     pub agent_id: Option<String>,
 }
 
+/// Body accepted by `POST /api/runs/{id}/follow-up`.
+///
+/// `message` is optional so a missing value becomes a `422` field error
+/// instead of a serde `400`.
+#[derive(Debug, Default, Deserialize)]
+pub struct FollowUpRun {
+    /// Message sent into the parent run's existing session.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 /// Query string accepted by `GET /api/runs`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ListRunsQuery {
@@ -85,6 +96,8 @@ pub struct Run {
     pub tenant_id: String,
     /// Issue the run belongs to.
     pub issue_id: String,
+    /// Run whose session this run resumes; `null` for a fresh run.
+    pub parent_run_id: Option<String>,
     /// Agent configured for the run.
     pub agent_id: String,
     /// `queued`, `running`, `succeeded`, `failed`, or `cancelled`.

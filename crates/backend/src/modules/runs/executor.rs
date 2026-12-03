@@ -48,8 +48,22 @@ pub struct RunContext {
     pub max_turns: Option<i64>,
     /// Optional per-run budget cap.
     pub max_budget_usd: Option<f64>,
+    /// Session to resume and the worktree it belongs to; `None` for a fresh
+    /// run.
+    pub resume: Option<ResumeTarget>,
     /// Becomes `true` when a cancel or timeout asks the executor to stop.
     pub cancel: watch::Receiver<bool>,
+}
+
+/// A finished run whose Claude session and checkout a follow-up resumes.
+#[derive(Clone, Debug)]
+pub struct ResumeTarget {
+    /// CLI session identifier to pass to `--resume`.
+    pub session_id: String,
+    /// Worktree the session ran in.
+    pub worktree_path: String,
+    /// Branch that worktree is checked out on.
+    pub branch: String,
 }
 
 /// How a run ended from the executor's point of view.
