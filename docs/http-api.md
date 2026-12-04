@@ -139,6 +139,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | POST | `/api/agents/{id}/probe` | 探测 CLI |
 | POST | `/api/agents/{id}/test` | 最小连通性测试（产生费用） |
 | POST | `/api/issues/{id}/run` | 触发运行（202） |
+| POST | `/api/runs/{id}/follow-up` | 继续已有会话（202） |
 | GET | `/api/runs` | 运行历史 |
 | GET | `/api/runs/{id}` | 运行详情 |
 | POST | `/api/runs/{id}/cancel` | 取消运行 |
@@ -522,6 +523,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
   "id": "...",
   "tenant_id": "...",
   "issue_id": "...",
+  "parent_run_id": null,
   "agent_id": "...",
   "status": "queued",
   "queue_position": 1,
@@ -546,10 +548,14 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | 方法 | 路径 | 请求体 / 查询 | 说明 |
 | --- | --- | --- | --- |
 | POST | `/api/issues/{id}/run` | `{"agent_id":"..."}` | `202`，返回排队中的运行 |
+| POST | `/api/runs/{id}/follow-up` | `{"message":"..."}` | `202`，在同一会话中排队一次续聊运行 |
 | GET | `/api/runs` | `?issue_id=&status=queued,running` | `{items, total}`，最新在前 |
 | GET | `/api/runs/{id}` | — | 单个运行 |
 | POST | `/api/runs/{id}/cancel` | — | 终态运行原样返回；排队中立即取消，运行中请求取消 |
 | GET | `/api/runs/{id}/events` | `?after_seq=<n>` | `{items, total}`，返回 `after_seq` 之后最新的 2000 条，按序号升序 |
+
+`parent_run_id` 指向本次运行续接的父运行；普通运行为 `null`。续聊运行的
+`agent_id`、`session_id`、`worktree_path`、`branch` 全部复制自父运行。
 
 `queue_position` 只在 `status = queued` 时有值，是同一智能体 FIFO 队列中的 1-based 位置；
 其他状态为 `null`。
@@ -569,6 +575,61 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 - 成功 → 任务进入 `in_review`；失败 → 进入 `blocked`；取消 → 恢复 `previous_status`
   （若原本就是 `in_progress` 则保持不变）。
 - 上述状态迁移只在任务仍处于 `in_progress` 且未归档时生效；否则保留当前状态，并写入一条说明评论。
+
+### 续聊（Follow-up）
+
+对已经结束（`succeeded` / `failed` / `cancelled`）的运行继续发送一条消息，会在同一个
+Claude Code 会话和同一个 worktree 中排队一次新的运行：
+
+```http
+POST /api/runs/{id}/follow-up
+Content-Type: application/json
+
+{"message": "把测试补上，再跑一遍"}
+```
+
+成功返回 `202` 与排队中的运行对象。新运行：
+
+- `parent_run_id` 指向被续聊的运行；
+- `agent_id`、`session_id`、`worktree_path`、`branch` 继承父运行；
+- `prompt` 是消息 trim 后的文本；
+- `previous_status` 是发起续聊时任务的状态；
+- 与普通运行共用同一队列、并发、取消、超时和启动恢复逻辑。
+
+限制与错误：
+
+| 场景 | 状态码 | `code` |
+| --- | --- | --- |
+| 请求体不是合法 JSON、缺少 `Content-Type` 或超过 1 MiB | 400 | `bad_request` |
+| 合法 JSON，但 `message` 缺失、空白或超过 20,000 字符 | 422 | `validation_failed`（`fields.message` 为 `required` / `too_long`） |
+| 父运行不存在或属于其他租户 | 404 | `not_found` |
+| 父运行仍在 `queued` / `running` | 409 | `parent_run_not_terminal` |
+| 父运行缺少 `session_id` / `worktree_path` / `branch` | 409 | `parent_run_missing_session` |
+| 任务已归档 | 409 | `issue_archived` |
+| 任务已有排队或运行中的运行 | 409 | `run_already_active` |
+| 智能体停用 | 409 | `agent_disabled` |
+| CLI 不可用 | 409 | `agent_cli_unavailable` |
+
+运行期失败记录在运行对象的 `error_code` 里，不是 HTTP 错误：
+
+- `resume_unavailable`：父 worktree 无法按记录的 branch 在原路径恢复（目录被占用、
+  branch 已删除、智能体的仓库路径已变更等），任务进入 `blocked`。
+- `resume_mismatch`：CLI 回报的 session id 与父会话不一致；运行失败，且不会把新 id
+  写回该运行，避免后续续聊悄悄接到另一条会话。
+
+worktree 已被清理时，会按记录的 `branch` 在原路径重新创建；branch 也不存在时不覆盖
+任何目录，运行直接失败。同一任务同一时间仍只允许一个排队/运行中的运行。
+
+状态语义不变：续聊成功 → `in_review`，失败 → `blocked`，取消 → 恢复
+`previous_status`。对 `done` 卡片续聊成功后同样回到 `in_review`（等于退回待验收），
+取消则回到 `done`。
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
+  -H 'Content-Type: application/json' \
+  "$BASE/api/runs/$RUN_ID/follow-up" \
+  -d '{"message":"把测试补上，再跑一遍"}'
+```
 
 运行事件记录：
 
@@ -650,6 +711,7 @@ data: {"skipped":12}
 | 409 | `revision_conflict` | 乐观并发校验失败 |
 | 409 | `position_conflict` | 移动锚点过期或不相邻 |
 | 409 | `issue_archived`、`agent_disabled`、`agent_cli_unavailable`、`run_already_active` | 运行前置条件不满足 |
+| 409 | `parent_run_not_terminal`、`parent_run_missing_session` | 续聊的父运行尚未结束或没有可续接的会话 |
 | 409 | `agent_has_active_runs`、`agent_has_runs` | 智能体仍被运行引用 |
 | 422 | `validation_failed` | 字段校验失败，见 `fields` |
 | 500 | `internal` | 未预期错误，请附 `request_id` |

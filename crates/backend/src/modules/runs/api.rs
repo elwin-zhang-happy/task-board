@@ -10,7 +10,9 @@ use axum::{
 use crate::{
     AppState,
     modules::runs::{
-        dto::{ListRunEventsQuery, ListRunsQuery, Run, RunEventList, RunList, TriggerRun},
+        dto::{
+            FollowUpRun, ListRunEventsQuery, ListRunsQuery, Run, RunEventList, RunList, TriggerRun,
+        },
         stream,
     },
     platform::{
@@ -27,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/runs", get(list))
         .route("/api/runs/{id}", get(get_one))
         .route("/api/runs/{id}/cancel", post(cancel))
+        .route("/api/runs/{id}/follow-up", post(follow_up))
         .route("/api/runs/{id}/events", get(list_events))
         .route("/api/events/stream", get(stream::events_stream))
 }
@@ -63,6 +66,16 @@ async fn cancel(
     Path(id): Path<String>,
 ) -> Result<Json<Run>, AppError> {
     Ok(Json(state.runs.cancel(tenant, &id).await?))
+}
+
+async fn follow_up(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<FollowUpRun>,
+) -> Result<(StatusCode, Json<Run>), AppError> {
+    let run = state.runs.follow_up(tenant, &id, input.message).await?;
+    Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
 async fn list_events(
@@ -278,6 +291,82 @@ mod tests {
         }
     }
 
+    /// What every run after the first one does.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FollowUpBehavior {
+        Succeed,
+        SucceedOmitted,
+        Fail,
+        Hold,
+    }
+
+    /// Executor that reports a resumable session on its first run, then
+    /// behaves as configured, so a terminal parent exists before a follow-up
+    /// is queued.
+    struct SessionExecutor {
+        behavior: FollowUpBehavior,
+        calls: Mutex<usize>,
+    }
+
+    impl SessionExecutor {
+        fn new(behavior: FollowUpBehavior) -> Self {
+            Self {
+                behavior,
+                calls: Mutex::new(0),
+            }
+        }
+    }
+
+    impl RunExecutor for SessionExecutor {
+        fn execute(&self, mut context: RunContext) -> RunFuture {
+            let call = {
+                let mut calls = self.calls.lock().expect("call log should lock");
+                let call = *calls;
+                *calls += 1;
+                call
+            };
+
+            let succeeded = || RunOutcome {
+                kind: RunOutcomeKind::Succeeded,
+                exit_code: Some(0),
+                error_code: None,
+                error_message: None,
+                stderr_tail: Vec::new(),
+                cost_usd: None,
+                session_id: Some("sess-parent".to_owned()),
+                worktree_path: Some("/tmp/session-worktree".to_owned()),
+                branch: Some("agent/TASK-1-sessione".to_owned()),
+                artifacts: None,
+            };
+
+            if call == 0 {
+                return Box::pin(async move { succeeded() });
+            }
+
+            match self.behavior {
+                FollowUpBehavior::Succeed => Box::pin(async move { succeeded() }),
+                FollowUpBehavior::SucceedOmitted => {
+                    Box::pin(async move { RunOutcome::succeeded() })
+                }
+                FollowUpBehavior::Fail => {
+                    Box::pin(
+                        async move { RunOutcome::failed("exit_nonzero", "the follow-up failed") },
+                    )
+                }
+                FollowUpBehavior::Hold => Box::pin(async move {
+                    loop {
+                        if *context.cancel.borrow() {
+                            return RunOutcome::cancelled();
+                        }
+                        if context.cancel.changed().await.is_err() {
+                            return RunOutcome::cancelled();
+                        }
+                    }
+                }),
+            }
+        }
+    }
+
     async fn add_tenant(state: &AppState, tenant: TenantId) {
         query(
             "INSERT OR IGNORE INTO tenant (id, name, created_at) \
@@ -384,6 +473,24 @@ mod tests {
                 &format!("/api/runs/{id}/cancel"),
                 tenant,
                 None,
+            ),
+        )
+        .await
+    }
+
+    async fn follow_up(
+        app: &Router,
+        tenant: TenantId,
+        parent_run_id: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            request(
+                Method::POST,
+                &format!("/api/runs/{parent_run_id}/follow-up"),
+                tenant,
+                body,
             ),
         )
         .await
@@ -1065,6 +1172,388 @@ mod tests {
         let (code, payload) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
         assert_eq!(code, StatusCode::CONFLICT);
         assert_eq!(payload["error"]["code"], "issue_archived");
+    }
+
+    #[tokio::test]
+    async fn follow_up_queues_a_run_that_inherits_the_parent_session() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::Hold,
+        )))
+        .await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Resume", Some("todo")).await;
+
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        let parent = wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+        assert_eq!(parent["session_id"], "sess-parent");
+        assert!(parent["parent_run_id"].is_null());
+
+        let (code, follow) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &parent_id,
+            Some(json!({ "message": "  把测试补上  " })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{follow}");
+        assert_eq!(follow["status"], "queued");
+        assert_eq!(follow["parent_run_id"], parent_id);
+        assert_eq!(follow["issue_id"], issue);
+        assert_eq!(follow["agent_id"], agent);
+        assert_eq!(follow["session_id"], "sess-parent");
+        assert_eq!(follow["worktree_path"], "/tmp/session-worktree");
+        assert_eq!(follow["branch"], "agent/TASK-1-sessione");
+        assert_eq!(follow["prompt"], "把测试补上");
+        assert_eq!(follow["previous_status"], "in_review");
+
+        let follow_id = run_id(&follow);
+        wait_for_run(&app, LOCAL_TENANT_ID, &follow_id, &["running"]).await;
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "in_progress"
+        );
+
+        // While the follow-up is active, a fresh trigger must be rejected the
+        // same way a second follow-up is.
+        let (code, payload) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(payload["error"]["code"], "run_already_active");
+    }
+
+    #[tokio::test]
+    async fn follow_up_rejects_a_parent_that_is_not_terminal() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) =
+            test_support::state_with_executor(Arc::new(RecordingExecutor::default())).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Busy").await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["running"]).await;
+
+        let (code, payload) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &run_id,
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(payload["error"]["code"], "parent_run_not_terminal");
+    }
+
+    #[tokio::test]
+    async fn follow_up_rejects_a_parent_without_a_session() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(FailingExecutor)).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "No session").await;
+        let (_, run) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let run_id = run_id(&run);
+        wait_for_run(&app, LOCAL_TENANT_ID, &run_id, &["failed"]).await;
+
+        let (code, payload) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &run_id,
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(payload["error"]["code"], "parent_run_missing_session");
+    }
+
+    #[tokio::test]
+    async fn concurrent_follow_ups_queue_exactly_one_run() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::Hold,
+        )))
+        .await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Race", Some("todo")).await;
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let app = app.clone();
+            let parent_id = parent_id.clone();
+            tasks.push(tokio::spawn(async move {
+                follow_up(
+                    &app,
+                    LOCAL_TENANT_ID,
+                    &parent_id,
+                    Some(json!({ "message": "继续" })),
+                )
+                .await
+                .0
+            }));
+        }
+
+        let mut accepted = 0;
+        let mut conflicts = 0;
+        for task in tasks {
+            match task.await.expect("follow-up task should finish") {
+                StatusCode::ACCEPTED => accepted += 1,
+                StatusCode::CONFLICT => conflicts += 1,
+                other => panic!("unexpected follow-up status {other}"),
+            }
+        }
+        assert_eq!(accepted, 1, "only one follow-up may queue a run");
+        assert_eq!(conflicts, 2, "the other follow-ups must conflict");
+
+        let (_, list) = list_runs(&app, LOCAL_TENANT_ID, "").await;
+        assert_eq!(list["total"], 2, "parent plus one follow-up: {list}");
+    }
+
+    #[tokio::test]
+    async fn follow_up_validates_the_message() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::Hold,
+        )))
+        .await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Validate").await;
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+
+        for body in [
+            json!({}),
+            json!({ "message": "" }),
+            json!({ "message": "   " }),
+            json!({ "message": "x".repeat(20_001) }),
+        ] {
+            let (code, payload) = follow_up(&app, LOCAL_TENANT_ID, &parent_id, Some(body)).await;
+            assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{payload}");
+            assert_eq!(payload["error"]["code"], "validation_failed");
+            assert!(
+                payload["error"]["fields"]["message"].is_string(),
+                "{payload}"
+            );
+        }
+
+        let (code, payload) = follow_up(&app, LOCAL_TENANT_ID, &parent_id, None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(payload["error"]["code"], "bad_request");
+
+        let (code, _) = send(
+            app.clone(),
+            test_support::request_raw(
+                Method::POST,
+                &format!("/api/runs/{parent_id}/follow-up"),
+                Some(LOCAL_TENANT_ID),
+                Some("application/json"),
+                b"{not json".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let message = "字".repeat(20_000);
+        let (code, payload) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &parent_id,
+            Some(json!({ "message": message })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{payload}");
+        assert_eq!(
+            payload["prompt"]
+                .as_str()
+                .map(|prompt| prompt.chars().count()),
+            Some(20_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn follow_up_is_tenant_scoped_and_rejects_archived_issues() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::Succeed,
+        )))
+        .await;
+        add_tenant(&state, TENANT2).await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Private").await;
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+
+        let (code, _) = follow_up(
+            &app,
+            TENANT2,
+            &parent_id,
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        let (code, _) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            "missing-run",
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        let (code, _) = send(
+            app.clone(),
+            request(
+                Method::DELETE,
+                &format!("/api/issues/{issue}"),
+                LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+
+        let (code, payload) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &parent_id,
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(payload["error"]["code"], "issue_archived");
+    }
+
+    #[tokio::test]
+    async fn follow_up_keeps_prefilled_fields_when_the_outcome_omits_them() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::SucceedOmitted,
+        )))
+        .await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Keep fields").await;
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+
+        let (code, follow) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &parent_id,
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{follow}");
+        let follow_id = run_id(&follow);
+        let finished = wait_for_run(&app, LOCAL_TENANT_ID, &follow_id, &["succeeded"]).await;
+
+        assert_eq!(finished["session_id"], "sess-parent");
+        assert_eq!(finished["worktree_path"], "/tmp/session-worktree");
+        assert_eq!(finished["branch"], "agent/TASK-1-sessione");
+    }
+
+    #[tokio::test]
+    async fn follow_up_on_a_done_issue_returns_it_to_review() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::Succeed,
+        )))
+        .await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue_in_status(&app, LOCAL_TENANT_ID, "Done card", Some("done")).await;
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+        move_issue(&app, LOCAL_TENANT_ID, &issue, "done").await;
+
+        let (code, follow) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &parent_id,
+            Some(json!({ "message": "再检查一遍" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{follow}");
+        assert_eq!(follow["previous_status"], "done");
+
+        let follow_id = run_id(&follow);
+        wait_for_run(&app, LOCAL_TENANT_ID, &follow_id, &["succeeded"]).await;
+        assert_eq!(
+            issue_status(&app, LOCAL_TENANT_ID, &issue).await,
+            "in_review"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_follow_up_blocks_the_issue() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::Fail,
+        )))
+        .await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Fails").await;
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+
+        let (code, follow) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &parent_id,
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        let follow_id = run_id(&follow);
+        let failed = wait_for_run(&app, LOCAL_TENANT_ID, &follow_id, &["failed"]).await;
+        assert_eq!(failed["error_code"], "exit_nonzero");
+        assert_eq!(issue_status(&app, LOCAL_TENANT_ID, &issue).await, "blocked");
+    }
+
+    #[tokio::test]
+    async fn cancelled_follow_up_restores_the_previous_status() {
+        let fixture = Fixture::new();
+        let (_temp_dir, state) = test_support::state_with_executor(Arc::new(SessionExecutor::new(
+            FollowUpBehavior::Hold,
+        )))
+        .await;
+        let app = crate::router(state);
+        let agent = create_agent(&app, LOCAL_TENANT_ID, &fixture, 1, 1800).await;
+        let issue = create_issue(&app, LOCAL_TENANT_ID, "Cancel me").await;
+        let (_, parent) = trigger(&app, LOCAL_TENANT_ID, &issue, &agent).await;
+        let parent_id = run_id(&parent);
+        wait_for_run(&app, LOCAL_TENANT_ID, &parent_id, &["succeeded"]).await;
+        move_issue(&app, LOCAL_TENANT_ID, &issue, "done").await;
+
+        let (code, follow) = follow_up(
+            &app,
+            LOCAL_TENANT_ID,
+            &parent_id,
+            Some(json!({ "message": "继续" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        let follow_id = run_id(&follow);
+        wait_for_run(&app, LOCAL_TENANT_ID, &follow_id, &["running"]).await;
+
+        let (code, _) = cancel_run(&app, LOCAL_TENANT_ID, &follow_id).await;
+        assert_eq!(code, StatusCode::OK);
+        wait_for_run(&app, LOCAL_TENANT_ID, &follow_id, &["cancelled"]).await;
+        assert_eq!(issue_status(&app, LOCAL_TENANT_ID, &issue).await, "done");
     }
 
     #[tokio::test]

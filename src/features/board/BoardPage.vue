@@ -108,6 +108,7 @@ const {
   loadEvents: loadRunEvents,
   start: startRunWithAgent,
   cancel: cancelRunById,
+  followUp: followUpRunWithMessage,
   error: runError,
   clearError: clearRunError,
 } = useRuns(tenantId, computed(() => tenantId.value !== ""), openIssueId);
@@ -128,6 +129,16 @@ function startRunForOpenIssue(agentId: string): void {
 /** Cancels a run; the backend reports the terminal state through the queue. */
 async function cancelRun(runId: string): Promise<void> {
   await cancelRunById(runId).catch(() => undefined);
+}
+
+/**
+ * Queues a follow-up message on a finished run.
+ *
+ * The rejection reaches the panel's composer, which keeps the typed message
+ * and shows the reason inline; the composable also fills the board banner.
+ */
+function followUpRun(runId: string, message: string): Promise<void> {
+  return followUpRunWithMessage(runId, message).then(() => undefined);
 }
 
 /** Opens the settings page from a run dialog. */
@@ -482,6 +493,7 @@ onBeforeUnmount(() => {
       :load-run-events="loadRunEvents"
       :start-run="startRunForOpenIssue"
       :cancel-run="cancelRun"
+      :follow-up-run="followUpRun"
       :open-settings="openSettingsPage"
       :request-close="requestClose"
     />

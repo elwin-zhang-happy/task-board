@@ -114,15 +114,34 @@ impl ClaudeRuntime {
 
         let tenant = context.tenant_id;
         let repo = PathBuf::from(&context.repo_path);
-        let worktree = match self
-            .worktrees
-            .create(&repo, tenant, &context.run_id, context.issue_number)
-            .await
-        {
-            Ok(worktree) => worktree,
-            Err(error) => {
-                tracing::warn!(run_id = %context.run_id, %error, "failed to prepare a worktree");
-                return RunOutcome::failed("worktree_failed", error.to_string());
+        let worktree = if let Some(resume) = context.resume.as_ref() {
+            let path = PathBuf::from(&resume.worktree_path);
+            match self
+                .worktrees
+                .restore(&repo, tenant, &path, &resume.branch)
+                .await
+            {
+                Ok(worktree) => worktree,
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %context.run_id,
+                        %error,
+                        "failed to restore the session worktree"
+                    );
+                    return RunOutcome::failed("resume_unavailable", error.to_string());
+                }
+            }
+        } else {
+            match self
+                .worktrees
+                .create(&repo, tenant, &context.run_id, context.issue_number)
+                .await
+            {
+                Ok(worktree) => worktree,
+                Err(error) => {
+                    tracing::warn!(run_id = %context.run_id, %error, "failed to prepare a worktree");
+                    return RunOutcome::failed("worktree_failed", error.to_string());
+                }
             }
         };
 
@@ -142,11 +161,19 @@ impl ClaudeRuntime {
             Ok(mode) => mode,
             Err(message) => return RunOutcome::failed("spawn_failed", message),
         };
-        let prompt = build_prompt(&context, &worktree.path);
+        let prompt = if context.resume.is_some() {
+            build_follow_up_prompt(&context, &worktree.path)
+        } else {
+            build_prompt(&context, &worktree.path)
+        };
         let delivery = PromptDelivery::for_len(prompt.len());
-        let session_id = Uuid::now_v7().to_string();
+        let new_session_id = Uuid::now_v7().to_string();
+        let session = match context.resume.as_ref() {
+            Some(resume) => SessionMode::Resume(&resume.session_id),
+            None => SessionMode::New(&new_session_id),
+        };
 
-        let mut command = self.command(&context, &worktree, mode, &session_id, &prompt, delivery);
+        let mut command = self.command(&context, &worktree, mode, session, &prompt, delivery);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -209,10 +236,15 @@ impl ClaudeRuntime {
             .as_ref()
             .and_then(|result| result.as_ref().ok())
             .is_some_and(std::process::ExitStatus::success);
-        let session_id = stdout_summary
-            .session_id
-            .clone()
-            .unwrap_or_else(|| session_id.clone());
+        let reported_session = stdout_summary.session_id.clone();
+        let session_id = match session {
+            SessionMode::New(fallback) => reported_session
+                .clone()
+                .unwrap_or_else(|| fallback.to_owned()),
+            // A resumed run must keep its parent's id even if the CLI did not
+            // report one.
+            SessionMode::Resume(expected) => expected.to_owned(),
+        };
 
         if cancelled {
             self.write_metadata(
@@ -233,6 +265,41 @@ impl ClaudeRuntime {
                 stdout_summary.cost_usd,
                 Some(session_id),
             );
+        }
+
+        if let SessionMode::Resume(expected) = session
+            && let Some(reported) = reported_session.as_deref()
+            && reported != expected
+        {
+            let message = format!(
+                "claude resumed session {reported} instead of {expected}; the session chain is broken"
+            );
+            self.write_metadata(
+                &context,
+                &worktree,
+                None,
+                exit_code,
+                false,
+                Some("resume_mismatch"),
+                expected,
+                stdout_summary.cost_usd,
+                stdout_summary.events,
+            )
+            .await;
+            return RunOutcome {
+                kind: RunOutcomeKind::Failed,
+                exit_code,
+                error_code: Some("resume_mismatch".to_owned()),
+                error_message: Some(message),
+                stderr_tail: stderr_summary.tail.clone(),
+                cost_usd: stdout_summary.cost_usd,
+                // Never write the unexpected id back to the run: the next
+                // follow-up would silently continue the wrong session.
+                session_id: None,
+                worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
+                branch: Some(worktree.branch.clone()),
+                artifacts: None,
+            };
         }
 
         let stderr_text = stderr_summary.tail.join("\n");
@@ -371,7 +438,7 @@ impl ClaudeRuntime {
         context: &RunContext,
         worktree: &Worktree,
         mode: &str,
-        session_id: &str,
+        session: SessionMode<'_>,
         prompt: &str,
         delivery: PromptDelivery,
     ) -> Command {
@@ -382,9 +449,16 @@ impl ClaudeRuntime {
             .arg("stream-json")
             .arg("--verbose")
             .arg("--permission-mode")
-            .arg(mode)
-            .arg("--session-id")
-            .arg(session_id)
+            .arg(mode);
+        match session {
+            SessionMode::New(id) => {
+                command.arg("--session-id").arg(id);
+            }
+            SessionMode::Resume(id) => {
+                command.arg("--resume").arg(id);
+            }
+        }
+        command
             .current_dir(&worktree.path)
             .env("PWD", &worktree.path)
             .stdin(match delivery {
@@ -519,6 +593,18 @@ impl PromptDelivery {
     }
 }
 
+/// Which session the CLI is asked to use.
+///
+/// `--resume` and `--session-id` are mutually exclusive: a resumed run must
+/// never be handed a new id, or the conversation silently forks.
+#[derive(Clone, Copy, Debug)]
+enum SessionMode<'a> {
+    /// Start a new session with the generated id.
+    New(&'a str),
+    /// Continue the parent run's existing session.
+    Resume(&'a str),
+}
+
 /// Builds the task prompt handed to the CLI.
 fn build_prompt(context: &RunContext, worktree: &Path) -> String {
     format!(
@@ -526,6 +612,28 @@ fn build_prompt(context: &RunContext, worktree: &Path) -> String {
          工作目录是一个独立的 git worktree：{}\n\n\
          # 任务\n{}\n\n\
          # 规则\n\
+         - 只修改当前工作目录（worktree）内的文件，不要修改主工作区或其他目录。\n\
+         - 不要执行 git push、不要切换分支、不要 rebase、不要修改远端。\n\
+         - 运行器会在结束后保存你的改动，请不要自行 commit。\n\
+         - 结束时用简短段落总结：改了什么、如何验证、还有什么未完成。\n",
+        context.issue_number,
+        context.issue_title,
+        worktree.display(),
+        context.prompt.trim()
+    )
+}
+
+/// Builds a prompt that only carries the follow-up message, not the task again.
+///
+/// The resumed session already holds the original issue snapshot; repeating it
+/// would spend context and invite the model to redo finished work.
+fn build_follow_up_prompt(context: &RunContext, worktree: &Path) -> String {
+    format!(
+        "你正在为任务看板继续任务 TASK-{}：{}\n\n\
+         工作目录沿用上一轮的 git worktree：{}\n\n\
+         # 同一会话的跟进消息\n{}\n\n\
+         # 规则\n\
+         - 延续上一轮的上下文，只处理这条跟进消息。\n\
          - 只修改当前工作目录（worktree）内的文件，不要修改主工作区或其他目录。\n\
          - 不要执行 git push、不要切换分支、不要 rebase、不要修改远端。\n\
          - 运行器会在结束后保存你的改动，请不要自行 commit。\n\
@@ -979,7 +1087,30 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{modules::runs::executor::RunContext, platform::tenant::LOCAL_TENANT_ID};
+    use crate::{
+        modules::runs::executor::{ResumeTarget, RunContext},
+        platform::tenant::LOCAL_TENANT_ID,
+    };
+
+    /// Fake CLI that records its cwd and arguments, then reports success.
+    const SESSION_SCRIPT: &str = "#!/bin/sh\n\
+        {\n\
+          printf 'CALL\\n'\n\
+          printf 'PWD=%s\\n' \"$PWD\"\n\
+          printf 'ARGS=%s\\n' \"$*\"\n\
+        } >> call.log\n\
+        printf 'agent output\\n' > agent-output.txt\n\
+        printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"sess-fixed\"}'\n";
+
+    /// Fake CLI that reports a different session id than the resumed one.
+    const MISMATCH_SCRIPT: &str = "#!/bin/sh\n\
+        printf 'agent output\\n' > agent-output.txt\n\
+        printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"sess-other\"}'\n";
+
+    /// Fake CLI that keeps its stdin prompt for inspection.
+    const STDIN_SCRIPT: &str = "#!/bin/sh\n\
+        cat > prompt.txt\n\
+        printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"sess-fixed\"}'\n";
 
     struct Fixture {
         _temp: TempDir,
@@ -1045,6 +1176,7 @@ mod tests {
                 model: None,
                 max_turns: None,
                 max_budget_usd: None,
+                resume: None,
                 cancel,
             }
         }
@@ -1354,7 +1486,7 @@ mod tests {
             &context,
             &worktree,
             "plan",
-            "session-id",
+            SessionMode::New("session-id"),
             "prompt",
             PromptDelivery::Arg,
         );
@@ -1426,6 +1558,7 @@ mod tests {
             model: None,
             max_turns: None,
             max_budget_usd: None,
+            resume: None,
             cancel: rx,
         };
 
@@ -1455,6 +1588,203 @@ mod tests {
             &fixture.repo,
             &["rev-parse", "--verify", "refs/heads/agent/TASK-42-runclean"],
         );
+    }
+
+    #[tokio::test]
+    async fn normal_run_still_passes_session_id() {
+        let fixture = Fixture::new(SESSION_SCRIPT);
+        let (runtime, _sink) = fixture.runtime(CleanupPolicy::Never);
+        let (_tx, rx) = cancel_channel();
+
+        let outcome = run_ok(&runtime, fixture.context("run-normal-args", "实现功能", rx)).await;
+
+        assert_eq!(outcome.kind, RunOutcomeKind::Succeeded, "{outcome:?}");
+        let worktree = PathBuf::from(outcome.worktree_path.expect("worktree"));
+        let log = fs::read_to_string(worktree.join("call.log")).expect("call log");
+        assert!(log.contains("--session-id"), "{log}");
+        assert!(!log.contains("--resume"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn follow_up_reuses_the_session_worktree_and_passes_resume() {
+        let fixture = Fixture::new(SESSION_SCRIPT);
+        let (runtime, _sink) = fixture.runtime(CleanupPolicy::Never);
+        let (_tx, rx) = cancel_channel();
+
+        let first = run_ok(&runtime, fixture.context("run-follow-1", "实现功能", rx)).await;
+        assert_eq!(first.kind, RunOutcomeKind::Succeeded, "{first:?}");
+        assert_eq!(first.session_id.as_deref(), Some("sess-fixed"));
+        let path = first.worktree_path.clone().expect("worktree");
+        let branch = first.branch.clone().expect("branch");
+
+        let (_tx2, rx2) = cancel_channel();
+        let mut context = fixture.context("run-follow-2", "把测试补上，再跑一遍", rx2);
+        context.resume = Some(ResumeTarget {
+            session_id: "sess-fixed".to_owned(),
+            worktree_path: path.clone(),
+            branch: branch.clone(),
+        });
+        let second = run_ok(&runtime, context).await;
+
+        assert_eq!(second.kind, RunOutcomeKind::Succeeded, "{second:?}");
+        assert_eq!(second.session_id.as_deref(), Some("sess-fixed"));
+        assert_eq!(second.worktree_path.as_deref(), Some(path.as_str()));
+        assert_eq!(second.branch.as_deref(), Some(branch.as_str()));
+        assert_eq!(
+            fs::read_to_string(Path::new(&path).join("agent-output.txt")).expect("agent output"),
+            "agent output\n"
+        );
+
+        let log = fs::read_to_string(Path::new(&path).join("call.log")).expect("call log");
+        let calls = log
+            .split("CALL\n")
+            .filter(|call| !call.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2, "{log}");
+        assert!(calls[0].contains("--session-id"), "{}", calls[0]);
+        assert!(!calls[0].contains("--resume"), "{}", calls[0]);
+        assert!(calls[1].contains("--resume sess-fixed"), "{}", calls[1]);
+        assert!(!calls[1].contains("--session-id"), "{}", calls[1]);
+        assert!(calls[1].contains(&format!("PWD={path}")), "{}", calls[1]);
+    }
+
+    #[tokio::test]
+    async fn follow_up_recreates_a_missing_worktree_from_the_branch() {
+        let fixture = Fixture::new(SESSION_SCRIPT);
+        let (runtime, _sink) = fixture.runtime(CleanupPolicy::Never);
+        let (_tx, rx) = cancel_channel();
+
+        let first = run_ok(&runtime, fixture.context("run-restore-1", "实现功能", rx)).await;
+        assert_eq!(first.kind, RunOutcomeKind::Succeeded, "{first:?}");
+        let path = first.worktree_path.clone().expect("worktree");
+        let branch = first.branch.clone().expect("branch");
+
+        fs::remove_dir_all(&path).expect("worktree should be removable");
+        git_ok(&fixture.repo, &["worktree", "prune"]);
+        assert!(!Path::new(&path).exists());
+
+        let (_tx2, rx2) = cancel_channel();
+        let mut context = fixture.context("run-restore-2", "继续", rx2);
+        context.resume = Some(ResumeTarget {
+            session_id: "sess-fixed".to_owned(),
+            worktree_path: path.clone(),
+            branch: branch.clone(),
+        });
+        let second = run_ok(&runtime, context).await;
+
+        assert_eq!(second.kind, RunOutcomeKind::Succeeded, "{second:?}");
+        assert_eq!(second.worktree_path.as_deref(), Some(path.as_str()));
+        assert_eq!(
+            fs::read_to_string(Path::new(&path).join("agent-output.txt"))
+                .expect("the previous commit should be restored"),
+            "agent output\n"
+        );
+        let log = fs::read_to_string(Path::new(&path).join("call.log")).expect("call log");
+        assert!(log.contains("--resume sess-fixed"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn resume_with_an_unrestorable_worktree_fails_with_resume_unavailable() {
+        let fixture = Fixture::new(SESSION_SCRIPT);
+        let (runtime, _sink) = fixture.runtime(CleanupPolicy::Never);
+        let (_tx, rx) = cancel_channel();
+        let branch = "agent/TASK-404-missing";
+        let path = fixture.worktree_path("run-ghost");
+
+        let mut context = fixture.context("run-ghost", "继续", rx);
+        context.resume = Some(ResumeTarget {
+            session_id: "sess-fixed".to_owned(),
+            worktree_path: path.to_string_lossy().into_owned(),
+            branch: branch.to_owned(),
+        });
+        let outcome = run_ok(&runtime, context).await;
+
+        assert_eq!(outcome.kind, RunOutcomeKind::Failed);
+        assert_eq!(outcome.error_code.as_deref(), Some("resume_unavailable"));
+        let message = outcome.error_message.expect("message");
+        assert!(message.contains(branch), "{message}");
+        assert!(
+            !path.exists(),
+            "a failed restore must not create a worktree"
+        );
+    }
+
+    #[tokio::test]
+    async fn large_follow_up_prompts_travel_over_stdin() {
+        let fixture = Fixture::new(STDIN_SCRIPT);
+        let (runtime, _sink) = fixture.runtime(CleanupPolicy::Never);
+        let (_tx, rx) = cancel_channel();
+
+        let first = run_ok(&runtime, fixture.context("run-large-1", "实现功能", rx)).await;
+        assert_eq!(first.kind, RunOutcomeKind::Succeeded, "{first:?}");
+        let path = first.worktree_path.clone().expect("worktree");
+        let branch = first.branch.clone().expect("branch");
+
+        let message = "字".repeat(12_000);
+        let (_tx2, rx2) = cancel_channel();
+        let mut context = fixture.context("run-large-2", &message, rx2);
+        context.resume = Some(ResumeTarget {
+            session_id: "sess-fixed".to_owned(),
+            worktree_path: path.clone(),
+            branch,
+        });
+        let second = run_ok(&runtime, context).await;
+
+        assert_eq!(second.kind, RunOutcomeKind::Succeeded, "{second:?}");
+        let received = fs::read_to_string(Path::new(&path).join("prompt.txt"))
+            .expect("stdin prompt should be saved");
+        assert!(received.contains("同一会话的跟进消息"), "{received}");
+        assert!(
+            received.contains(&message),
+            "the whole CJK message should arrive"
+        );
+        assert!(received.len() > PROMPT_STDIN_THRESHOLD);
+    }
+
+    #[tokio::test]
+    async fn resume_with_a_mismatched_session_fails_without_rewriting_the_id() {
+        let fixture = Fixture::new(MISMATCH_SCRIPT);
+        let (runtime, _sink) = fixture.runtime(CleanupPolicy::Never);
+        let (_tx, rx) = cancel_channel();
+
+        let first = run_ok(&runtime, fixture.context("run-mismatch-1", "实现功能", rx)).await;
+        assert_eq!(first.kind, RunOutcomeKind::Succeeded, "{first:?}");
+        let path = first.worktree_path.clone().expect("worktree");
+        let branch = first.branch.clone().expect("branch");
+
+        let (_tx2, rx2) = cancel_channel();
+        let mut context = fixture.context("run-mismatch-2", "继续", rx2);
+        context.resume = Some(ResumeTarget {
+            session_id: "sess-fixed".to_owned(),
+            worktree_path: path,
+            branch,
+        });
+        let second = run_ok(&runtime, context).await;
+
+        assert_eq!(second.kind, RunOutcomeKind::Failed);
+        assert_eq!(second.error_code.as_deref(), Some("resume_mismatch"));
+        assert!(
+            second.session_id.is_none(),
+            "the unexpected session id must not be written back"
+        );
+        assert!(second.worktree_path.is_some());
+    }
+
+    #[test]
+    fn follow_up_prompt_carries_only_the_message_and_rules() {
+        let fixture = Fixture::new("#!/bin/sh\nexit 0\n");
+        let (_tx, rx) = cancel_channel();
+        let mut context = fixture.context("run-prompt", "上一轮的完整任务描述", rx);
+        context.prompt = "把测试补上，再跑一遍".to_owned();
+
+        let prompt = build_follow_up_prompt(&context, Path::new("/tmp/worktree"));
+
+        assert!(prompt.contains("TASK-42"), "{prompt}");
+        assert!(prompt.contains("同一会话的跟进消息"), "{prompt}");
+        assert!(prompt.contains("把测试补上，再跑一遍"), "{prompt}");
+        assert!(prompt.contains("/tmp/worktree"), "{prompt}");
+        assert!(prompt.contains("不要自行 commit"), "{prompt}");
+        assert!(!prompt.contains("上一轮的完整任务描述"), "{prompt}");
     }
 
     async fn wait_until_dead(pid: i32) {

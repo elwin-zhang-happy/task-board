@@ -113,6 +113,7 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
 function makeRun(overrides: Partial<Run> & Pick<Run, "id" | "issue_id">): Run {
   return {
     tenant_id: TENANT,
+    parent_run_id: null,
     agent_id: "agent-1",
     status: "running",
     queue_position: null,

@@ -334,7 +334,8 @@ Run object:
 
 ```json
 {
-  "id": "...", "tenant_id": "...", "issue_id": "...", "agent_id": "...",
+  "id": "...", "tenant_id": "...", "issue_id": "...", "parent_run_id": null,
+  "agent_id": "...",
   "status": "queued",
   "prompt": "immutable issue snapshot used as the run prompt",
   "previous_status": "todo",
@@ -350,6 +351,7 @@ Run object:
 | Method | Path | Body / query | Notes |
 | --- | --- | --- | --- |
 | POST | `/api/issues/{id}/run` | `{agent_id}` | `202` with the queued Run |
+| POST | `/api/runs/{id}/follow-up` | `{message}` | `202`; resumes the parent run's session in the same worktree |
 | GET | `/api/runs` | `?issue_id=&status=csv` | `{items, total}`, newest first |
 | GET | `/api/runs/{id}` | — | one Run |
 | POST | `/api/runs/{id}/cancel` | — | terminal runs return unchanged; queued runs cancel immediately |
@@ -358,6 +360,24 @@ Run object:
 Trigger preconditions (`409`): `issue_archived`, `agent_disabled`,
 `agent_cli_unavailable`, `run_already_active`. An issue has at most one
 `queued`/`running` run.
+
+`parent_run_id` is `null` for a fresh run. A follow-up run copies the parent's
+`agent_id`, `session_id`, `worktree_path`, and `branch`; its `prompt` is the
+trimmed message (1–20,000 characters).
+
+Follow-up rules: the parent run must be `succeeded`, `failed`, or `cancelled`
+and must have a session; the issue must be active and have no queued/running
+run. Errors (`409`): `parent_run_not_terminal`, `parent_run_missing_session`,
+`issue_archived`, `run_already_active`, `agent_disabled`,
+`agent_cli_unavailable`; an unknown or cross-tenant run → `404`. A malformed
+body → `400 bad_request`; an empty or oversized `message` → `422
+validation_failed`. Runtime failures recorded on the run: `resume_unavailable`
+(the worktree cannot be restored) and `resume_mismatch` (the CLI reported a
+different session id; the run fails instead of silently switching sessions).
+
+This endpoint needs no dedicated MCP tool or `tb` subcommand: call it through
+the generic `api` tool (`api POST runs/<id>/follow-up`) or `tb POST`. There is
+no way to speak into a run that is still queued or running.
 
 Issue status side effects: when a queued run starts it moves the issue to
 `in_progress`. When the run finishes, a success moves it to `in_review`, a
