@@ -174,56 +174,81 @@ pub struct IssueFilters {
     pub offset: i64,
 }
 
-const SELECT_ANY: &str = "\
-SELECT id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
-       revision, archived_at, created_at, updated_at \
-FROM issue WHERE tenant_id = ? AND id = ?";
+/// The columns that make up one issue row, in [`IssueRow`] order.
+///
+/// Every projection of `issue` reads this list, so adding a column means
+/// editing here and in `IssueRow`, not restating fourteen names in eight
+/// separate SQL strings.
+pub(crate) const ISSUE_COLUMNS: &str = "id, tenant_id, number, title, description, status, \
+     priority, due_date, position, parent_id, revision, archived_at, created_at, updated_at";
 
-const SELECT_ACTIVE: &str = "\
-SELECT id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
-       revision, archived_at, created_at, updated_at \
-FROM issue WHERE tenant_id = ? AND id = ? AND archived_at IS NULL";
+/// The same projection qualified with `issue.`, for statements that join.
+pub(crate) fn qualified_issue_columns() -> String {
+    ISSUE_COLUMNS
+        .split(", ")
+        .map(|column| format!("issue.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
-const UPDATE_RETURNING: &str = "\
-UPDATE issue \
-SET title = ?, description = ?, priority = ?, due_date = ?, parent_id = ?, revision = revision + 1, \
-    updated_at = ? \
-WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
-RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
-          revision, archived_at, created_at, updated_at";
+fn select_any() -> String {
+    format!("SELECT {ISSUE_COLUMNS} FROM issue WHERE tenant_id = ? AND id = ?")
+}
 
-const ARCHIVE_RETURNING: &str = "\
-UPDATE issue \
-SET archived_at = ?, updated_at = ?, revision = revision + 1 \
-WHERE tenant_id = ? AND id = ? AND archived_at IS NULL \
-RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
-          revision, archived_at, created_at, updated_at";
+fn select_active() -> String {
+    format!(
+        "SELECT {ISSUE_COLUMNS} FROM issue WHERE tenant_id = ? AND id = ? AND archived_at IS NULL"
+    )
+}
 
-const MOVE_RETURNING: &str = "\
-UPDATE issue \
-SET status = ?, position = ?, revision = revision + 1, updated_at = ? \
-WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
-RETURNING id, tenant_id, number, title, description, status, priority, due_date, position, parent_id, \
-          revision, archived_at, created_at, updated_at";
+fn update_returning() -> String {
+    format!(
+        "UPDATE issue \
+         SET title = ?, description = ?, priority = ?, due_date = ?, parent_id = ?, revision = revision + 1, \
+             updated_at = ? \
+         WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
+         RETURNING {ISSUE_COLUMNS}"
+    )
+}
+
+fn archive_returning() -> String {
+    format!(
+        "UPDATE issue \
+         SET archived_at = ?, updated_at = ?, revision = revision + 1 \
+         WHERE tenant_id = ? AND id = ? AND archived_at IS NULL \
+         RETURNING {ISSUE_COLUMNS}"
+    )
+}
+
+fn move_returning() -> String {
+    format!(
+        "UPDATE issue \
+         SET status = ?, position = ?, revision = revision + 1, updated_at = ? \
+         WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
+         RETURNING {ISSUE_COLUMNS}"
+    )
+}
 
 const COLUMN_SELECT: &str = "\
 SELECT id, position FROM issue \
 WHERE tenant_id = ? AND status = ? AND archived_at IS NULL AND id <> ? \
 ORDER BY position ASC, id ASC";
 
-const ITEM_SELECT: &str = "\
-SELECT issue.id, issue.tenant_id, issue.number, issue.title, issue.description, issue.status, \
-       issue.priority, issue.due_date, issue.position, issue.parent_id, issue.revision, \
-       issue.archived_at, issue.created_at, issue.updated_at \
-FROM issue JOIN status_def ON status_def.key = issue.status";
+fn item_select() -> String {
+    format!(
+        "SELECT {} FROM issue JOIN status_def ON status_def.key = issue.status",
+        qualified_issue_columns()
+    )
+}
 
-const CHILDREN_SELECT: &str = "\
-SELECT issue.id, issue.tenant_id, issue.number, issue.title, issue.description, issue.status, \
-       issue.priority, issue.due_date, issue.position, issue.parent_id, issue.revision, \
-       issue.archived_at, issue.created_at, issue.updated_at \
-FROM issue JOIN status_def ON status_def.key = issue.status \
-WHERE issue.tenant_id = ? AND issue.parent_id = ? AND issue.archived_at IS NULL \
-ORDER BY status_def.position ASC, issue.position ASC, issue.id ASC";
+fn children_select() -> String {
+    format!(
+        "SELECT {} FROM issue JOIN status_def ON status_def.key = issue.status \
+         WHERE issue.tenant_id = ? AND issue.parent_id = ? AND issue.archived_at IS NULL \
+         ORDER BY status_def.position ASC, issue.position ASC, issue.id ASC",
+        qualified_issue_columns()
+    )
+}
 
 const COUNT_SELECT: &str =
     "SELECT COUNT(*) FROM issue JOIN status_def ON status_def.key = issue.status";
@@ -422,7 +447,7 @@ pub async fn list_children(
     tenant: TenantId,
     parent_id: &str,
 ) -> Result<Vec<IssueRow>, sqlx::Error> {
-    query_as::<_, IssueRow>(CHILDREN_SELECT)
+    query_as::<_, IssueRow>(&children_select())
         .bind(tenant.to_string())
         .bind(parent_id)
         .fetch_all(&mut *conn)
@@ -544,7 +569,7 @@ pub async fn get(
     tenant: TenantId,
     id: &str,
 ) -> Result<Option<IssueRow>, sqlx::Error> {
-    query_as::<_, IssueRow>(SELECT_ANY)
+    query_as::<_, IssueRow>(&select_any())
         .bind(tenant.to_string())
         .bind(id)
         .fetch_optional(pool)
@@ -557,7 +582,7 @@ pub async fn get_active(
     tenant: TenantId,
     id: &str,
 ) -> Result<Option<IssueRow>, sqlx::Error> {
-    query_as::<_, IssueRow>(SELECT_ACTIVE)
+    query_as::<_, IssueRow>(&select_active())
         .bind(tenant.to_string())
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -570,7 +595,7 @@ pub async fn get_any(
     tenant: TenantId,
     id: &str,
 ) -> Result<Option<IssueRow>, sqlx::Error> {
-    query_as::<_, IssueRow>(SELECT_ANY)
+    query_as::<_, IssueRow>(&select_any())
         .bind(tenant.to_string())
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -627,11 +652,9 @@ pub async fn insert(
     tenant: TenantId,
     new: &NewIssue<'_>,
 ) -> Result<(), sqlx::Error> {
-    query(
-        "INSERT INTO issue (id, tenant_id, number, title, description, status, priority, due_date, \
-         position, parent_id, revision, archived_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
-    )
+    query(&format!(
+        "INSERT INTO issue ({ISSUE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)"
+    ))
     .bind(new.id)
     .bind(tenant.to_string())
     .bind(new.number)
@@ -662,7 +685,7 @@ pub async fn update(
     changes: &IssueChanges<'_>,
     now: &str,
 ) -> Result<Option<IssueRow>, sqlx::Error> {
-    query_as::<_, IssueRow>(UPDATE_RETURNING)
+    query_as::<_, IssueRow>(&update_returning())
         .bind(changes.title)
         .bind(changes.description)
         .bind(changes.priority)
@@ -685,7 +708,7 @@ pub async fn archive(
     id: &str,
     now: &str,
 ) -> Result<Option<IssueRow>, sqlx::Error> {
-    query_as::<_, IssueRow>(ARCHIVE_RETURNING)
+    query_as::<_, IssueRow>(&archive_returning())
         .bind(now)
         .bind(now)
         .bind(tenant.to_string())
@@ -724,7 +747,7 @@ pub async fn apply_move(
     position: f64,
     now: &str,
 ) -> Result<Option<IssueRow>, sqlx::Error> {
-    query_as::<_, IssueRow>(MOVE_RETURNING)
+    query_as::<_, IssueRow>(&move_returning())
         .bind(status)
         .bind(position)
         .bind(now)
@@ -850,7 +873,7 @@ pub async fn list(
     tenant: TenantId,
     filters: &IssueFilters,
 ) -> Result<(Vec<IssueRow>, i64), sqlx::Error> {
-    let mut items: QueryBuilder<'_, Sqlite> = QueryBuilder::new(ITEM_SELECT);
+    let mut items: QueryBuilder<'_, Sqlite> = QueryBuilder::new(item_select());
     push_filters(&mut items, tenant, filters);
     push_order(&mut items, filters);
     items.push(" LIMIT ");
