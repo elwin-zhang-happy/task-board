@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { StatusDefinition } from "../../api/schemas";
+import type { StatusDefinition } from "../api/schemas";
 import { emptyFilter } from "./boardFilters";
 import {
   HIDDEN_COLUMNS_STORAGE_KEY,

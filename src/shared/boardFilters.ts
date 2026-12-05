@@ -4,7 +4,7 @@
 // AND. The URL is the source of truth for the session: the store restores from
 // it at startup and rewrites it on every change.
 
-import type { IssueFilters } from "../../api/issues";
+import type { IssueFilters } from "../api/issues";
 
 /** Current board filter. */
 export interface BoardFilter {

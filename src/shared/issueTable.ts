@@ -8,8 +8,8 @@ import type {
   BatchResult,
   Issue,
   StatusDefinition,
-} from "../../api/schemas";
-import type { IssueSortKey, SortOrder } from "../../api/issues";
+} from "../api/schemas";
+import type { IssueSortKey, SortOrder } from "../api/issues";
 
 /** Board or table layout. */
 export type BoardLayout = "board" | "table";

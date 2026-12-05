@@ -5,7 +5,7 @@ import type { Agent, Issue, Run } from "../../api/schemas";
 import RunBadge from "../runs/RunBadge.vue";
 import RunButton from "../runs/RunButton.vue";
 import { isOverdue } from "./boardGroups";
-import { priorityDisplay } from "./priority";
+import { priorityDisplay } from "../../shared/priority";
 
 const props = defineProps<{
   issue: Issue;

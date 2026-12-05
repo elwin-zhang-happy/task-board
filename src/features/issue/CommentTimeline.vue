@@ -13,7 +13,7 @@ import type {
   Comment,
   StatusDefinition,
 } from "../../api/schemas";
-import { priorityDisplay } from "../board/priority";
+import { priorityDisplay } from "../../shared/priority";
 import CommentCard from "./CommentCard.vue";
 
 const props = defineProps<{

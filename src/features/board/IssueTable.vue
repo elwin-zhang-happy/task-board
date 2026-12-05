@@ -18,8 +18,8 @@ import {
   type TableColumnKey,
   type TableGrouping,
   type TableSort,
-} from "./issueTable";
-import { priorityDisplay } from "./priority";
+} from "../../shared/issueTable";
+import { priorityDisplay } from "../../shared/priority";
 
 const props = defineProps<{
   /** Issues in the order the backend returned them. */

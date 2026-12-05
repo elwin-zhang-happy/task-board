@@ -49,14 +49,14 @@ import {
   normalizeFilter,
   toIssueFilters,
   type BoardFilter,
-} from "./boardFilters";
+} from "../../shared/boardFilters";
 import { buildColumns, sortByPosition } from "./boardGroups";
 import {
   builtinViews,
   findMatchingView,
   type SavedView,
   type ViewDisplay,
-} from "./boardViews";
+} from "../../shared/boardViews";
 import {
   batchSummary,
   flattenGroups,
@@ -65,7 +65,7 @@ import {
   type BoardLayout,
   type TableColumnKey,
   type TableGrouping,
-} from "./issueTable";
+} from "../../shared/issueTable";
 import {
   issueFromList,
   mirrorIssues,

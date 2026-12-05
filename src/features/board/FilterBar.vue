@@ -8,9 +8,9 @@ import {
   toggleFilterValue,
   type BoardFilter,
   type FilterListField,
-} from "./boardFilters";
-import { canHideColumn, MIN_VISIBLE_COLUMNS, type SavedView } from "./boardViews";
-import { priorityDisplay } from "./priority";
+} from "../../shared/boardFilters";
+import { canHideColumn, MIN_VISIBLE_COLUMNS, type SavedView } from "../../shared/boardViews";
+import { priorityDisplay } from "../../shared/priority";
 
 const props = defineProps<{
   /** Active filter. */

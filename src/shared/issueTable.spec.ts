@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { BatchResult, Issue, StatusDefinition } from "../../api/schemas";
+import type { BatchResult, Issue, StatusDefinition } from "../api/schemas";
 import {
   DEFAULT_TABLE_COLUMNS,
   batchCodeLabel,

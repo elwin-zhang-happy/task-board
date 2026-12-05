@@ -5,7 +5,7 @@ import {
   normalizeFilter,
   parseFilter,
   type BoardFilter,
-} from "../features/board/boardFilters";
+} from "../shared/boardFilters";
 import {
   readStoredHiddenColumns,
   readStoredViews,
@@ -14,7 +14,7 @@ import {
   writeStoredHiddenColumns,
   writeStoredViews,
   type SavedView,
-} from "../features/board/boardViews";
+} from "../shared/boardViews";
 import {
   readStoredLayout,
   readStoredTableColumns,
@@ -30,7 +30,7 @@ import {
   type TableColumnKey,
   type TableGrouping,
   type TableSort,
-} from "../features/board/issueTable";
+} from "../shared/issueTable";
 
 /** Restores the filter from the URL, where the last session left it. */
 function initialFilter(): BoardFilter {

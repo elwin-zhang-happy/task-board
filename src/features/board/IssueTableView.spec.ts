@@ -3,7 +3,7 @@ import { mount } from "@vue/test-utils";
 
 import type { Issue, Label, StatusDefinition } from "../../api/schemas";
 import IssueTable from "./IssueTable.vue";
-import { DEFAULT_TABLE_COLUMNS, defaultTableSort } from "./issueTable";
+import { DEFAULT_TABLE_COLUMNS, defaultTableSort } from "../../shared/issueTable";
 
 const STATUSES: StatusDefinition[] = [
   { key: "backlog", name: "待办池", color: "#94a3b8", category: "unstarted", position: 1, is_system: true },

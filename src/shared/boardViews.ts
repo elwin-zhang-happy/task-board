@@ -4,7 +4,7 @@
 // the current column visibility under `lighthouse-task-board.hiddenColumns`. Both are
 // read once at startup and written whenever they change.
 
-import type { StatusDefinition } from "../../api/schemas";
+import type { StatusDefinition } from "../api/schemas";
 import {
   emptyFilter,
   filtersEqual,

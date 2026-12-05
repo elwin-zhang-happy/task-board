@@ -3,7 +3,7 @@ import { computed } from "vue";
 
 import type { CreateLabelInput, UpdateLabelInput } from "../../api/labels";
 import type { Issue, Label, LabelRef } from "../../api/schemas";
-import { priorityDisplay } from "../board/priority";
+import { priorityDisplay } from "../../shared/priority";
 import LabelPicker from "./LabelPicker.vue";
 import type { IssueDraft } from "./useIssueDraft";
 
