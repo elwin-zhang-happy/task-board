@@ -113,59 +113,21 @@ impl ClaudeRuntime {
         }
 
         let tenant = context.tenant_id;
-        let repo = PathBuf::from(&context.repo_path);
-        let worktree = if let Some(resume) = context.resume.as_ref() {
-            let path = PathBuf::from(&resume.worktree_path);
-            match self
-                .worktrees
-                .restore(&repo, tenant, &path, &resume.branch)
-                .await
-            {
-                Ok(worktree) => worktree,
-                Err(error) => {
-                    tracing::warn!(
-                        run_id = %context.run_id,
-                        %error,
-                        "failed to restore the session worktree"
-                    );
-                    return RunOutcome::failed("resume_unavailable", error.to_string());
-                }
-            }
-        } else {
-            match self
-                .worktrees
-                .create(&repo, tenant, &context.run_id, context.issue_number)
-                .await
-            {
-                Ok(worktree) => worktree,
-                Err(error) => {
-                    tracing::warn!(run_id = %context.run_id, %error, "failed to prepare a worktree");
-                    return RunOutcome::failed("worktree_failed", error.to_string());
-                }
-            }
+        let worktree = match self.provision_worktree(&context).await {
+            Ok(worktree) => worktree,
+            Err((code, message)) => return RunOutcome::failed(code, message),
         };
 
         if *context.cancel.borrow() {
             return cancelled_with(&worktree, None, None, None);
         }
 
-        let log = match RunLog::create(self.worktrees.runs_dir(tenant, &context.run_id)) {
-            Ok(log) => Some(Arc::new(log)),
-            Err(error) => {
-                tracing::warn!(run_id = %context.run_id, %error, "failed to create run log files");
-                None
-            }
-        };
-
+        let log = self.open_run_log(&context);
         let mode = match validate_permission_mode(&context.permission_mode) {
             Ok(mode) => mode,
             Err(message) => return RunOutcome::failed("spawn_failed", message),
         };
-        let prompt = if context.resume.is_some() {
-            build_follow_up_prompt(&context, &worktree.path)
-        } else {
-            build_prompt(&context, &worktree.path)
-        };
+        let prompt = self.prompt_for(&context, &worktree);
         let delivery = PromptDelivery::for_len(prompt.len());
         let new_session_id = Uuid::now_v7().to_string();
         let session = match context.resume.as_ref() {
@@ -184,7 +146,7 @@ impl ClaudeRuntime {
                 );
             }
         };
-        let mut guard = ProcessGroup::new(child.id());
+        let guard = ProcessGroup::new(child.id());
 
         if delivery == PromptDelivery::Stdin
             && let Some(mut stdin) = child.stdin.take()
@@ -195,48 +157,9 @@ impl ClaudeRuntime {
             let _ = stdin.shutdown().await;
         }
 
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let stdout_task = tokio::spawn(read_stdout(
-            stdout,
-            Arc::clone(&self.sink),
-            log.clone(),
-            tenant,
-            context.run_id.clone(),
-        ));
-        let stderr_task = tokio::spawn(read_stderr(
-            stderr,
-            Arc::clone(&self.sink),
-            log.clone(),
-            tenant,
-            context.run_id.clone(),
-        ));
-
-        let mut cancel = context.cancel.clone();
-        let mut cancelled = false;
-        let mut status = None;
-        tokio::select! {
-            result = child.wait() => status = Some(result),
-            () = cancellation_requested(&mut cancel) => cancelled = true,
-        }
-
-        if status.is_none() {
-            status = Some(self.kill_and_wait(&mut child, &mut guard).await);
-        }
-        guard.disarm();
-
-        let stdout_summary = join_reader(stdout_task).await.unwrap_or_default();
-        let stderr_summary = join_reader(stderr_task).await.unwrap_or_default();
-        let exit_code = status
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .and_then(std::process::ExitStatus::code)
-            .map(i64::from);
-        let status_ok = status
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .is_some_and(std::process::ExitStatus::success);
-        let reported_session = stdout_summary.session_id.clone();
+        let child_run = self.supervise_child(&context, child, guard, log).await;
+        let exit_code = child_run.exit_code();
+        let reported_session = child_run.stdout.session_id.clone();
         let session_id = match session {
             SessionMode::New(fallback) => reported_session
                 .clone()
@@ -246,23 +169,25 @@ impl ClaudeRuntime {
             SessionMode::Resume(expected) => expected.to_owned(),
         };
 
-        if cancelled {
+        if child_run.cancelled {
             self.write_metadata(
                 &context,
                 &worktree,
-                None,
-                exit_code,
-                true,
-                Some("cancelled"),
-                &session_id,
-                stdout_summary.cost_usd,
-                stdout_summary.events,
+                RunMetadata {
+                    exit_code,
+                    cancelled: true,
+                    error_code: Some("cancelled"),
+                    session_id: &session_id,
+                    cost_usd: child_run.stdout.cost_usd,
+                    events: child_run.stdout.events,
+                    ..RunMetadata::default()
+                },
             )
             .await;
             return cancelled_with(
                 &worktree,
                 exit_code,
-                stdout_summary.cost_usd,
+                child_run.stdout.cost_usd,
                 Some(session_id),
             );
         }
@@ -277,13 +202,14 @@ impl ClaudeRuntime {
             self.write_metadata(
                 &context,
                 &worktree,
-                None,
-                exit_code,
-                false,
-                Some("resume_mismatch"),
-                expected,
-                stdout_summary.cost_usd,
-                stdout_summary.events,
+                RunMetadata {
+                    exit_code,
+                    error_code: Some("resume_mismatch"),
+                    session_id: expected,
+                    cost_usd: child_run.stdout.cost_usd,
+                    events: child_run.stdout.events,
+                    ..RunMetadata::default()
+                },
             )
             .await;
             return RunOutcome {
@@ -291,8 +217,8 @@ impl ClaudeRuntime {
                 exit_code,
                 error_code: Some("resume_mismatch".to_owned()),
                 error_message: Some(message),
-                stderr_tail: stderr_summary.tail.clone(),
-                cost_usd: stdout_summary.cost_usd,
+                stderr_tail: child_run.stderr.tail.clone(),
+                cost_usd: child_run.stdout.cost_usd,
                 // Never write the unexpected id back to the run: the next
                 // follow-up would silently continue the wrong session.
                 session_id: None,
@@ -302,61 +228,18 @@ impl ClaudeRuntime {
             };
         }
 
-        let stderr_text = stderr_summary.tail.join("\n");
-        let failure = if let Some(error) = status
-            .as_ref()
-            .and_then(|result| result.as_ref().err())
-            .map(ToString::to_string)
-        {
-            Some((
-                "spawn_failed",
-                format!("failed to wait for claude: {error}"),
-            ))
-        } else if !status_ok {
-            Some((
-                classify_failure(stdout_summary.result_message.as_deref(), &stderr_text),
-                failure_message(
-                    stdout_summary.result_message.as_deref(),
-                    &stderr_summary.tail,
-                    "claude exited with a non-zero status",
-                ),
-            ))
-        } else if stdout_summary.is_error {
-            Some((
-                classify_failure(stdout_summary.result_message.as_deref(), &stderr_text),
-                failure_message(
-                    stdout_summary.result_message.as_deref(),
-                    &stderr_summary.tail,
-                    "claude reported an error",
-                ),
-            ))
-        } else if !stdout_summary.saw_result {
-            Some((
-                "parse_error",
-                format!(
-                    "claude produced no result event{}",
-                    if stdout_summary.malformed > 0 {
-                        format!(" ({} malformed output lines)", stdout_summary.malformed)
-                    } else {
-                        String::new()
-                    }
-                ),
-            ))
-        } else {
-            None
-        };
-
-        if let Some((code, message)) = failure {
+        if let Some((code, message)) = classify_outcome(&child_run) {
             self.write_metadata(
                 &context,
                 &worktree,
-                None,
-                exit_code,
-                false,
-                Some(code),
-                &session_id,
-                stdout_summary.cost_usd,
-                stdout_summary.events,
+                RunMetadata {
+                    exit_code,
+                    error_code: Some(code),
+                    session_id: &session_id,
+                    cost_usd: child_run.stdout.cost_usd,
+                    events: child_run.stdout.events,
+                    ..RunMetadata::default()
+                },
             )
             .await;
             return RunOutcome {
@@ -364,8 +247,8 @@ impl ClaudeRuntime {
                 exit_code,
                 error_code: Some(code.to_owned()),
                 error_message: Some(message),
-                stderr_tail: stderr_summary.tail.clone(),
-                cost_usd: stdout_summary.cost_usd,
+                stderr_tail: child_run.stderr.tail.clone(),
+                cost_usd: child_run.stdout.cost_usd,
                 session_id: Some(session_id),
                 worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
                 branch: Some(worktree.branch.clone()),
@@ -381,13 +264,15 @@ impl ClaudeRuntime {
         self.write_metadata(
             &context,
             &worktree,
-            Some(&changes),
-            exit_code,
-            false,
-            (!changes.persisted).then_some("persist_failed"),
-            &session_id,
-            stdout_summary.cost_usd,
-            stdout_summary.events,
+            RunMetadata {
+                exit_code,
+                changes: Some(&changes),
+                error_code: (!changes.persisted).then_some("persist_failed"),
+                session_id: &session_id,
+                cost_usd: child_run.stdout.cost_usd,
+                events: child_run.stdout.events,
+                ..RunMetadata::default()
+            },
         )
         .await;
 
@@ -401,7 +286,7 @@ impl ClaudeRuntime {
                     changes.detail
                 )),
                 stderr_tail: Vec::new(),
-                cost_usd: stdout_summary.cost_usd,
+                cost_usd: child_run.stdout.cost_usd,
                 session_id: Some(session_id),
                 worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
                 branch: Some(worktree.branch.clone()),
@@ -425,11 +310,118 @@ impl ClaudeRuntime {
             error_code: None,
             error_message: None,
             stderr_tail: Vec::new(),
-            cost_usd: stdout_summary.cost_usd,
+            cost_usd: child_run.stdout.cost_usd,
             session_id: Some(session_id),
             worktree_path: Some(worktree.path.to_string_lossy().into_owned()),
             branch: Some(worktree.branch.clone()),
             artifacts: Some(artifacts_from(&changes)),
+        }
+    }
+
+    /// Creates the run's worktree, or restores the one a follow-up resumes.
+    async fn provision_worktree(
+        &self,
+        context: &RunContext,
+    ) -> Result<Worktree, (&'static str, String)> {
+        let repo = PathBuf::from(&context.repo_path);
+        let tenant = context.tenant_id;
+
+        if let Some(resume) = context.resume.as_ref() {
+            let path = PathBuf::from(&resume.worktree_path);
+            return match self
+                .worktrees
+                .restore(&repo, tenant, &path, &resume.branch)
+                .await
+            {
+                Ok(worktree) => Ok(worktree),
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %context.run_id,
+                        %error,
+                        "failed to restore the session worktree"
+                    );
+                    Err(("resume_unavailable", error.to_string()))
+                }
+            };
+        }
+
+        match self
+            .worktrees
+            .create(&repo, tenant, &context.run_id, context.issue_number)
+            .await
+        {
+            Ok(worktree) => Ok(worktree),
+            Err(error) => {
+                tracing::warn!(run_id = %context.run_id, %error, "failed to prepare a worktree");
+                Err(("worktree_failed", error.to_string()))
+            }
+        }
+    }
+
+    /// Opens the run's output log; losing it degrades diagnostics, not the run.
+    fn open_run_log(&self, context: &RunContext) -> Option<Arc<RunLog>> {
+        match RunLog::create(self.worktrees.runs_dir(context.tenant_id, &context.run_id)) {
+            Ok(log) => Some(Arc::new(log)),
+            Err(error) => {
+                tracing::warn!(run_id = %context.run_id, %error, "failed to create run log files");
+                None
+            }
+        }
+    }
+
+    /// Picks the prompt variant this run sends.
+    fn prompt_for(&self, context: &RunContext, worktree: &Worktree) -> String {
+        if context.resume.is_some() {
+            build_follow_up_prompt(context, &worktree.path)
+        } else {
+            build_prompt(context, &worktree.path)
+        }
+    }
+
+    /// Waits for a child that is already running, racing its exit against
+    /// cancellation, and collects both output streams.
+    async fn supervise_child(
+        &self,
+        context: &RunContext,
+        mut child: Child,
+        mut guard: ProcessGroup,
+        log: Option<Arc<RunLog>>,
+    ) -> ChildRun {
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let stdout_task = tokio::spawn(read_stdout(
+            stdout,
+            Arc::clone(&self.sink),
+            log.clone(),
+            context.tenant_id,
+            context.run_id.clone(),
+        ));
+        let stderr_task = tokio::spawn(read_stderr(
+            stderr,
+            Arc::clone(&self.sink),
+            log,
+            context.tenant_id,
+            context.run_id.clone(),
+        ));
+
+        let mut cancel = context.cancel.clone();
+        let mut cancelled = false;
+        let mut status = None;
+        tokio::select! {
+            result = child.wait() => status = Some(result),
+            () = cancellation_requested(&mut cancel) => cancelled = true,
+        }
+
+        if status.is_none() {
+            status = Some(self.kill_and_wait(&mut child, &mut guard).await);
+        }
+        guard.disarm();
+
+        ChildRun {
+            status,
+            cancelled,
+            stdout: join_reader(stdout_task).await.unwrap_or_default(),
+            stderr: join_reader(stderr_task).await.unwrap_or_default(),
         }
     }
 
@@ -522,18 +514,11 @@ impl ClaudeRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn write_metadata(
         &self,
         context: &RunContext,
         worktree: &Worktree,
-        changes: Option<&PersistedChanges>,
-        exit_code: Option<i64>,
-        cancelled: bool,
-        error_code: Option<&str>,
-        session_id: &str,
-        cost_usd: Option<f64>,
-        events: usize,
+        metadata: RunMetadata<'_>,
     ) {
         let dir = self.worktrees.runs_dir(context.tenant_id, &context.run_id);
         if let Err(error) = create_private_dir(&dir) {
@@ -551,13 +536,13 @@ impl ClaudeRuntime {
             "worktree": worktree.path.display().to_string(),
             "branch": worktree.branch,
             "base_head": worktree.base_head,
-            "exit_code": exit_code,
-            "cancelled": cancelled,
-            "error_code": error_code,
-            "session_id": session_id,
-            "cost_usd": cost_usd,
-            "events": events,
-            "changes": changes,
+            "exit_code": metadata.exit_code,
+            "cancelled": metadata.cancelled,
+            "error_code": metadata.error_code,
+            "session_id": metadata.session_id,
+            "cost_usd": metadata.cost_usd,
+            "events": metadata.events,
+            "changes": metadata.changes,
             "finished_at": finished_at,
         });
         let bytes = serde_json::to_vec_pretty(&value).unwrap_or_default();
@@ -670,6 +655,18 @@ fn cancelled_with(
         branch: Some(worktree.branch.clone()),
         artifacts: None,
     }
+}
+
+/// The run state written to `run.json`, gathered from the exit path.
+#[derive(Default)]
+struct RunMetadata<'a> {
+    changes: Option<&'a PersistedChanges>,
+    exit_code: Option<i64>,
+    cancelled: bool,
+    error_code: Option<&'a str>,
+    session_id: &'a str,
+    cost_usd: Option<f64>,
+    events: usize,
 }
 
 fn artifacts_from(changes: &PersistedChanges) -> RunArtifacts {
@@ -827,6 +824,81 @@ struct StdoutSummary {
 struct StderrSummary {
     tail: Vec<String>,
     lines: usize,
+}
+
+/// What the child process produced, before the run is classified.
+struct ChildRun {
+    status: Option<std::io::Result<std::process::ExitStatus>>,
+    cancelled: bool,
+    stdout: StdoutSummary,
+    stderr: StderrSummary,
+}
+
+impl ChildRun {
+    fn exit_code(&self) -> Option<i64> {
+        self.status
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(std::process::ExitStatus::code)
+            .map(i64::from)
+    }
+
+    fn succeeded(&self) -> bool {
+        self.status
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(std::process::ExitStatus::success)
+    }
+}
+
+/// Picks the failure to report for a child that ran to completion.
+fn classify_outcome(child: &ChildRun) -> Option<(&'static str, String)> {
+    let stderr_text = child.stderr.tail.join("\n");
+    if let Some(error) = child
+        .status
+        .as_ref()
+        .and_then(|result| result.as_ref().err())
+        .map(ToString::to_string)
+    {
+        return Some((
+            "spawn_failed",
+            format!("failed to wait for claude: {error}"),
+        ));
+    }
+    if !child.succeeded() {
+        return Some((
+            classify_failure(child.stdout.result_message.as_deref(), &stderr_text),
+            failure_message(
+                child.stdout.result_message.as_deref(),
+                &child.stderr.tail,
+                "claude exited with a non-zero status",
+            ),
+        ));
+    }
+    if child.stdout.is_error {
+        return Some((
+            classify_failure(child.stdout.result_message.as_deref(), &stderr_text),
+            failure_message(
+                child.stdout.result_message.as_deref(),
+                &child.stderr.tail,
+                "claude reported an error",
+            ),
+        ));
+    }
+    if !child.stdout.saw_result {
+        return Some((
+            "parse_error",
+            format!(
+                "claude produced no result event{}",
+                if child.stdout.malformed > 0 {
+                    format!(" ({} malformed output lines)", child.stdout.malformed)
+                } else {
+                    String::new()
+                }
+            ),
+        ));
+    }
+    None
 }
 
 async fn read_stdout(
