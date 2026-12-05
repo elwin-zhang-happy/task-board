@@ -1,7 +1,5 @@
 //! Validation and hydration for full-text search.
 
-use std::collections::BTreeMap;
-
 use crate::{
     AppState,
     modules::{
@@ -11,7 +9,7 @@ use crate::{
             repo,
         },
     },
-    platform::{error::AppError, tenant::TenantId},
+    platform::{error::AppError, tenant::TenantId, validation::field_error},
 };
 
 const DEFAULT_LIMIT: u32 = 20;
@@ -24,12 +22,6 @@ const MAX_QUERY_CHARS: usize = 200;
 /// or description that contains markup cannot inject any.
 const SNIPPET_START: char = '\u{e000}';
 const SNIPPET_END: char = '\u{e001}';
-
-fn field_error(field: &str, code: &str) -> AppError {
-    let mut fields = BTreeMap::new();
-    fields.insert(field.to_owned(), code.to_owned());
-    AppError::Validation { fields }
-}
 
 /// Searches the tenant's issues, returning ranked hits with excerpts.
 pub async fn search(

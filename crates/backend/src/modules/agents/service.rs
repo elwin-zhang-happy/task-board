@@ -1,8 +1,5 @@
 //! Business rules for agents: validation, path checks, and probe/test calls.
 
-use std::collections::BTreeMap;
-
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
@@ -12,7 +9,12 @@ use crate::{
         dto::{Agent, AgentList, CreateAgent, ProbeResult, TestResult, UpdateAgent},
         repo,
     },
-    platform::{error::AppError, tenant::TenantId},
+    platform::{
+        clock::now_rfc3339,
+        error::AppError,
+        tenant::TenantId,
+        validation::{FieldErrors, missing_field},
+    },
 };
 
 const MAX_NAME_CHARS: usize = 80;
@@ -26,38 +28,6 @@ const DEFAULT_CONCURRENCY: i64 = 1;
 const DEFAULT_PERMISSION_MODE: &str = "acceptEdits";
 const RUNTIME_CLAUDE_CODE: &str = "claude-code";
 const PERMISSION_MODES: [&str; 3] = ["plan", "acceptEdits", "dontAsk"];
-
-/// Accumulates field-level validation errors into a single 422 response.
-#[derive(Default)]
-struct FieldErrors(BTreeMap<String, String>);
-
-impl FieldErrors {
-    fn add(&mut self, field: &str, code: &str) {
-        self.0
-            .entry(field.to_owned())
-            .or_insert_with(|| code.to_owned());
-    }
-
-    fn finish(self) -> Result<(), AppError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(AppError::Validation { fields: self.0 })
-        }
-    }
-}
-
-fn missing_field(field: &str) -> AppError {
-    AppError::Unexpected(anyhow::anyhow!(
-        "validated field `{field}` was unexpectedly missing"
-    ))
-}
-
-fn now_rfc3339() -> Result<String, AppError> {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))
-}
 
 fn validate_name(raw: Option<&str>, errors: &mut FieldErrors) -> Option<String> {
     match raw {

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use sqlx::query::query;
 use sqlx_sqlite::SqliteConnection;
-use time::{Date, Month, OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{Date, Month};
 use uuid::Uuid;
 
 use crate::{
@@ -22,9 +22,11 @@ use crate::{
         meta::PRIORITIES,
     },
     platform::{
+        clock::now_rfc3339,
         error::AppError,
         position::{position_between, rebalanced_position},
         tenant::TenantId,
+        validation::{FieldErrors, field_error, missing_field},
     },
 };
 
@@ -39,32 +41,6 @@ const MAX_LIMIT: u32 = 2000;
 /// transaction" rule.
 const MAX_BATCH_ISSUES: usize = 200;
 
-/// Accumulates field-level validation errors into a single 422 response.
-#[derive(Default)]
-struct FieldErrors(BTreeMap<String, String>);
-
-impl FieldErrors {
-    fn add(&mut self, field: &str, code: &str) {
-        self.0
-            .entry(field.to_owned())
-            .or_insert_with(|| code.to_owned());
-    }
-
-    fn finish(self) -> Result<(), AppError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(AppError::Validation { fields: self.0 })
-        }
-    }
-}
-
-fn missing_field(field: &str) -> AppError {
-    AppError::Unexpected(anyhow::anyhow!(
-        "validated field `{field}` was unexpectedly missing"
-    ))
-}
-
 /// Publishes an issue snapshot to SSE subscribers.
 ///
 /// Called after the write transaction commits, so a client that reacts by
@@ -75,12 +51,6 @@ fn publish_issue(state: &AppState, tenant: TenantId, issue: &Issue) {
         "issue.updated",
         serde_json::json!({ "issue": issue }),
     );
-}
-
-fn now_rfc3339() -> Result<String, AppError> {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))
 }
 
 fn validate_title(raw: Option<&str>, errors: &mut FieldErrors) -> Option<String> {
@@ -227,13 +197,6 @@ async fn hydrate_one(
         .await?
         .pop()
         .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("hydrated issue disappeared")))
-}
-
-/// Builds a single-field validation error.
-fn field_error(field: &str, code: &str) -> AppError {
-    let mut fields = BTreeMap::new();
-    fields.insert(field.to_owned(), code.to_owned());
-    AppError::Validation { fields }
 }
 
 /// Parses a parent id into a canonical UUID.

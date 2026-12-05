@@ -12,7 +12,6 @@ use std::{
 
 use serde_json::json;
 use sqlx_sqlite::SqliteTransaction;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     runtime::Handle,
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch},
@@ -35,6 +34,7 @@ use crate::{
         },
     },
     platform::{
+        clock::now_rfc3339,
         db::{DatabasePool, WriteTransactionFuture},
         error::AppError,
         tenant::TenantId,
@@ -1443,12 +1443,6 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
         .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
-}
-
-fn now_rfc3339() -> Result<String, AppError> {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))
 }
 
 /// Inserts a system comment about a run into the issue timeline.

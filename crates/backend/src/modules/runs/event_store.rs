@@ -15,7 +15,6 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     sync::mpsc,
     time::{Instant, timeout_at},
@@ -27,7 +26,7 @@ use crate::{
         events::{RunEvent, RunEventSink},
         stream::EventBus,
     },
-    platform::{db::DatabasePool, tenant::TenantId},
+    platform::{clock::now_rfc3339, db::DatabasePool, tenant::TenantId},
 };
 
 /// Events per database batch.
@@ -197,7 +196,12 @@ async fn flush(
 
         *next_seq += 1;
         let seq = *next_seq;
-        let created_at = now_rfc3339();
+        // Formatting only fails outside RFC 3339's year range; keep the batch
+        // flowing and make the anomaly visible instead of dropping it silently.
+        let created_at = now_rfc3339().unwrap_or_else(|error| {
+            tracing::warn!(%error, "run event timestamp formatting failed");
+            "1970-01-01T00:00:00Z".to_owned()
+        });
         let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_owned());
 
         let group_key = pending.tenant.to_string();
@@ -236,12 +240,6 @@ async fn flush(
 
 fn keeps_event_after_cap(kind: &str) -> bool {
     matches!(kind, "result" | "warning")
-}
-
-fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
 #[cfg(test)]

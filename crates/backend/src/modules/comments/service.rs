@@ -1,8 +1,5 @@
 //! Business rules for comments: validation, one-level replies, and cleanup.
 
-use std::collections::BTreeMap;
-
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
@@ -11,42 +8,15 @@ use crate::{
         dto::{Comment, CommentList, CreateComment, UpdateComment},
         repo::{self, NewComment},
     },
-    platform::{error::AppError, tenant::TenantId},
+    platform::{
+        clock::now_rfc3339,
+        error::AppError,
+        tenant::TenantId,
+        validation::{FieldErrors, field_error, missing_field},
+    },
 };
 
 const MAX_BODY_CHARS: usize = 20_000;
-
-/// Accumulates field-level validation errors into a single 422 response.
-#[derive(Default)]
-struct FieldErrors(BTreeMap<String, String>);
-
-impl FieldErrors {
-    fn add(&mut self, field: &str, code: &str) {
-        self.0
-            .entry(field.to_owned())
-            .or_insert_with(|| code.to_owned());
-    }
-
-    fn finish(self) -> Result<(), AppError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(AppError::Validation { fields: self.0 })
-        }
-    }
-}
-
-fn missing_field(field: &str) -> AppError {
-    AppError::Unexpected(anyhow::anyhow!(
-        "validated field `{field}` was unexpectedly missing"
-    ))
-}
-
-fn field_error(field: &str, code: &str) -> AppError {
-    let mut fields = BTreeMap::new();
-    fields.insert(field.to_owned(), code.to_owned());
-    AppError::Validation { fields }
-}
 
 /// Publishes a comment change so open timelines reload.
 ///
@@ -58,12 +28,6 @@ fn publish_comment(state: &AppState, tenant: TenantId, comment: &Comment) {
         "comment.updated",
         serde_json::json!({ "issue_id": comment.issue_id, "comment": comment }),
     );
-}
-
-fn now_rfc3339() -> Result<String, AppError> {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))
 }
 
 /// Trims and validates a comment body.
