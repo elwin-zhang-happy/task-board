@@ -396,6 +396,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_list_query_parameter_is_rejected() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (status, body) = send(
+            app,
+            request(
+                Method::GET,
+                "/api/issues?q=login&querystring=login",
+                LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "bad_request");
+    }
+
+    #[tokio::test]
     async fn rejected_create_does_not_consume_number() {
         let (_temp_dir, state) = state().await;
         let app = crate::router(state);

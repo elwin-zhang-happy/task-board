@@ -239,6 +239,7 @@ pub struct IssueList {
 /// List filters are comma-separated and combine with `AND`; values inside one
 /// filter match any of the listed values (`status=backlog,todo`).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListIssuesQuery {
     /// Include archived issues; defaults to `false`.
     pub include_archived: Option<bool>,
