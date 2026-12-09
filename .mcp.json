@@ -2,7 +2,7 @@
   "mcpServers": {
     "lighthouse-task-board": {
       "type": "stdio",
-      "command": "python3",
+      "command": "python",
       "args": ["skills/lighthouse-task-board/scripts/board_mcp.py"]
     }
   }
