@@ -262,7 +262,7 @@ async fn start_api(app: &AppHandle, config: AppConfig) -> Result<ApiConfig, Stri
         .map_err(|error| format!("failed to load or create API token: {error}"))?;
     let backend_state = AppState::initialize_with_token(config, token)
         .await
-        .map_err(|error| format!("failed to initialize backend: {error}"))?;
+        .map_err(|error| format!("failed to initialize backend: {error:#}"))?;
     let token = backend_state.api_token().expose().to_owned();
     app.manage(Arc::clone(&backend_state.runs));
     let port = httpd::start(app, backend::router(backend_state)).await?;

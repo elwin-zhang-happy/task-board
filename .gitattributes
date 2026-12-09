@@ -1,0 +1,5 @@
+# sqlx hashes migration files byte-for-byte at build time and compares those
+# hashes with the ones recorded in each database. Pin the checkout bytes so a
+# database created by one build keeps validating against the next one,
+# regardless of platform or core.autocrlf.
+crates/backend/migrations/*.sql text eol=crlf
