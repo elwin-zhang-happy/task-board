@@ -1,8 +1,8 @@
 # Lighthouse Task Board HTTP API reference
 
 > This file is field-level reference material for reading and troubleshooting. Agents
-> call the board through the MCP tools or `scripts/tb`; do not use the HTTP
-> conventions below to send requests with curl, fetch, or another HTTP client.
+> call the board through the `tb` CLI (`crates/tb`); do not use the HTTP conventions
+> below to send requests with curl, fetch, or another HTTP client.
 
 Base URL: `http://127.0.0.1:<port>` — the desktop app binds the first free port
 in `17820–17839`; the standalone server defaults to `17820`.
@@ -398,9 +398,9 @@ validation_failed`. Runtime failures recorded on the run: `resume_unavailable`
 (the worktree cannot be restored) and `resume_mismatch` (the CLI reported a
 different session id; the run fails instead of silently switching sessions).
 
-This endpoint needs no dedicated MCP tool or `tb` subcommand: call it through
-the generic `api` tool (`api POST runs/<id>/follow-up`) or `tb POST`. There is
-no way to speak into a run that is still queued or running.
+This endpoint needs no dedicated `tb` subcommand: call it through
+`tb POST runs/<id>/follow-up`. There is no way to speak into a run that is still
+queued or running.
 
 Issue status side effects: when a queued run starts it moves the issue to
 `in_progress`. When the run finishes, a success moves it to `in_review`, a
@@ -455,4 +455,4 @@ data: {"skipped": 12}
 
 `resync` means the client fell behind and should refetch state; then continue
 reading. `EventSource` cannot attach the bearer token, so agents must use
-`scripts/tb stream`; do not call the endpoint with `fetch`/curl.
+`tb stream`; do not call the endpoint with `fetch`/curl.

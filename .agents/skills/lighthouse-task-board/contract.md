@@ -1,8 +1,8 @@
 # tb 调用契约
 
 本文件是 agent 与看板客户端之间的契约：`SKILL.md` 说“做什么”，本文件说
-“输入输出、失败语义、资源与权限边界”。客户端有两个等价入口：MCP 工具
-（`scripts/board_mcp.py`）和 CLI `python3 scripts/tb`；MCP 层只做转发，规则都在
+“输入输出、失败语义、资源与权限边界”。客户端只有一个入口：Rust CLI `tb`
+（源码在 `crates/tb`，`cargo install --path crates/tb` 安装）。业务规则全部实现在
 `tb` 里。
 
 agent 不直接请求 HTTP。不要用 curl、fetch 或任何 HTTP 客户端直接请求 API；
@@ -14,16 +14,20 @@ agent 的调用方式。
 | 层 | 职责 | 本实现 |
 | --- | --- | --- |
 | 技能 | 能力描述、参数与返回、错误语义 | `SKILL.md`、本文件、`reference.md` |
-| MCP 适配层 | 把同一组能力暴露为 MCP 工具；在客户端命令沙箱之外运行 | `scripts/board_mcp.py`（Python 3 stdlib，stdio） |
-| 脚本 | 一次性执行，执行完退出；业务约束的唯一实现 | `scripts/tb`（Python 3 stdlib） |
+| 脚本 | 一次性执行，执行完退出；业务约束的唯一实现 | `crates/tb` → `tb`（Rust，无运行时依赖） |
 | HTTP 服务 | 常驻、共享状态、并发与持久化 | `crates/backend`（Axum + SQLite） |
 
-MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不缓存业务状态，也不实现
-任何规则。`tb` 不派生子进程、不写临时文件。
+本 skill 不提供 MCP 适配层：能力只通过 `tb` 暴露，调用方式由 `SKILL.md` 说明。
+这样不向 agent 上下文注入工具定义，任何能跑 shell 的客户端都能直接使用。如果某个
+客户端确实需要 MCP，应把它当作客户端侧的薄包装（转发到 `tb`），不要复制业务规则；
+不要在仓库里恢复 MCP server。
+
+`tb` 每次调用启动一个短命进程：不驻留、不缓存业务状态、不派生子进程、不写临时文件。
 
 ## 命令契约
 
-以下命令都指 `python3 scripts/tb <子命令>`。
+以下命令都指 `tb <子命令>`。没有安装时，从仓库根目录用
+`cargo run -q -p lighthouse-task-board-tb -- <子命令>`，参数完全相同。
 
 ### 通用调用
 
@@ -42,7 +46,7 @@ MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不�
 
 需要让 agent 继续某张卡已有会话时，用通用调用 `POST runs/<id>/follow-up`
 （body `{"message":"..."}`）；它和触发运行一样只是排队，同一张卡同一时间只允许
-一个活动运行，不能向正在运行的会话插话。`tb` 没有专用子命令，MCP 用 `api` 工具调用。
+一个活动运行，不能向正在运行的会话插话。`tb` 没有专用子命令。
 
 ### 卡片工作流
 
@@ -60,42 +64,17 @@ MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不�
 | `find <query>` | 关键词、`--fts`、`--limit`、`--full` | 卡片行/片段；`--full` 为完整内容 | 无 | 是 |
 
 `<card>` 接受 UUID、`#12`、`12`（编号），或标题片段。标题片段按大小写、空格、
-标点不敏感的子串匹配；子串无命中时再按词序无关匹配。唯一匹配（或唯一最高分的
-前缀匹配）自动解析；多张命中在 stderr 列出候选（编号、状态、标题）并以退出码 `2`
-结束；无命中退出 `1`。标题匹配只作用于标题，描述搜索用 `find`。
+标点不敏感的子串匹配（含全角/半角归一）；子串无命中时再按词序无关匹配。唯一匹配
+（或唯一最高分的前缀匹配）自动解析；多张命中在 stderr 列出候选（编号、状态、标题）
+并以退出码 `2` 结束；无命中退出 `1`。标题匹配只作用于标题，描述搜索用 `find`。
 
 解析编号或标题时，脚本会取 `GET /api/issues`（含完整描述；标题片段在 `q` 无
 命中时再全量扫描一次），因此 `show` / `edit` 可以直接复用该结果，不再额外请求
 单卡详情；`show --comments` 仍需一次评论请求。
 
 所有 `--json` 输出直接透传服务端 JSON（字段见 `reference.md`），不额外包信封；
-文本输出是人类可读摘要，受 1 MiB 上限约束。
-
-## MCP 适配层
-
-`scripts/board_mcp.py` 是 stdio MCP server，把同一组能力暴露为工具。它不实现
-业务规则：每个工具调用转发到 `scripts/tb`，因此建卡规范、归档限制、标题片段解析
-和错误语义与 CLI 完全一致。
-
-| 工具 | 转发到 |
-| --- | --- |
-| `show` | `tb show <card> [--comments]` |
-| `ls` | `tb ls [status] [--project P] [--limit N] [--all]` |
-| `find` | `tb find <query> [--limit N] [--full] [--fts]` |
-| `add` | `tb add --title … --desc-file -`（描述走 stdin） |
-| `move` | `tb move <card> <status>` |
-| `comment` | `tb comment <card> --file -`（正文走 stdin） |
-| `edit` | `tb edit <card> …`（描述走 stdin） |
-| `api` | `tb GET/POST/PATCH/DELETE <path> [body]` |
-| `doctor` | `tb doctor` |
-
-成功时工具返回 `tb` 的 stdout（受 1 MiB 上限约束）；失败时返回
-`{"isError": true}`，正文是 `tb` 的 stderr（含 HTTP 错误码和 `request_id`）。
-工具的退出码不会暴露给 agent，失败信息以正文为准。
-
-MCP 进程由客户端在命令沙箱之外拉起，所以回环 HTTP 不受沙箱网络限制；这是它相对
-CLI 的主要价值。仓库根目录的 `.mcp.json` 注册该 server；其他客户端按各自的 MCP
-配置方式登记 `scripts/board_mcp.py` 即可。
+文本输出是人类可读摘要，受 1 MiB 上限约束，并固定以 UTF-8 写出。换行符统一为
+`\n`（Windows 上也是如此）。
 
 ## 退出码
 
@@ -112,7 +91,7 @@ CLI 的主要价值。仓库根目录的 `.mcp.json` 注册该 server；其他�
 | 场景 | 行为 |
 | --- | --- |
 | 缺 API token | 退出 2，提示桌面应用/独立服务器的 `api-token` 位置和 token 来源 |
-| `LIGHTHOUSE_TASK_BOARD_API_URL` 非回环 | 退出 2，除非 `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1` |
+| `LIGHTHOUSE_TASK_BOARD_API_URL` 不是回环 `http://` | 退出 2（CLI 未启用 TLS，https 也会被拒绝）；除非 `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1` 放行非回环主机 |
 | 读文件越界 | 退出 2，除非 `LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH=1` |
 | 描述缺必需小节（背景/目标/实现步骤/基线/验收标准）或 `- [ ]` 条目 | 退出 2，打印模板，除非 `--allow-missing-acceptance` |
 | 标题片段匹配多张卡片 | 退出 2，列出候选编号、状态和标题；用编号或更完整片段重试 |
@@ -128,14 +107,15 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 
 ## 超时与资源
 
-- 单次 HTTP 请求：`20s`（`api()` 的 `timeout`）。
+- 单次 HTTP 请求：`20s`。
 - 端口探测：健康检查 `0.5s`、鉴权探测 `1s`，端口范围 `17820–17839`；找到能通过
   `/api/meta` 的「端口 + token」组合即停止。
-- 整体硬超时：`60s`，由守护线程 watchdog + `os._exit(4)` 实现，可用
+- 整体硬超时：`60s`，由守护线程 watchdog + `process::exit(4)` 实现，可用
   `LIGHTHOUSE_TASK_BOARD_TIMEOUT` 调到 `1–600s`。阻塞在 stdin/FIFO 或网络读上也能终止。
   `stream` 是长连接，不安装硬超时。
 - 输出上限：默认 `1 MiB`，可用 `LIGHTHOUSE_TASK_BOARD_MAX_OUTPUT_BYTES`
-  调到 `1 KiB–64 MiB`；超出部分截断并提示。`stream` 不受此上限约束。
+  调到 `1 KiB–64 MiB`；超出部分截断并提示，截断点不会切开 UTF-8 字符。
+  `stream` 不受此上限约束。
 - 没有子进程，所以不需要进程组 kill / `PR_SET_PDEATHSIG` / cgroup。
   如果纳入平台执行器，执行器层应另外补进程组清理、CPU/内存配额、并发配额
   和临时目录配额。
@@ -143,18 +123,21 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 
 ## 网络与权限
 
-- **只允许回环地址**：`127.0.0.1`、`localhost`、`::1`。token 不应该发给远端。
-  确需远程时显式设 `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1`。
+- **只允许回环 `http://`**：`127.0.0.1`、`localhost`、`::1`。token 不应该发给
+  远端。CLI 未编译 TLS，`https://` 会被拒绝；确需远程时显式设
+  `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1`（仍需与已放行的客户端配合）。
 - **拒绝重定向**：HTTP 3xx 不会跟随，避免 token 被转发到别的主机。
-- **读路径限制**：`@file`、`--desc-file`、`--file` 只能读当前目录、skill 目录、
-  `TMPDIR` 或 `/tmp` 下的文件；符号链接按解析后的真实路径判断。确需其他路径
-  时显式设 `LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH=1`。
+- **读路径限制**：`@file`、`--desc-file`、`--file` 只能读当前目录、可执行文件所在
+  目录、`TMPDIR`/`TEMP`/`TMP` 或系统临时目录下的文件；符号链接按解析后的真实路径
+  判断。确需其他路径时显式设 `LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH=1`。
 - **归档由人手动完成**：`DELETE /api/issues/{id}`、batch 的 `archive: true`、写
   非空 `archived_at` 默认都拒绝；只有人明确要求并使用
   `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1` 时才放行。删除标签/评论/agent 不受此限制。
-- **不调用 shell**：脚本没有 `subprocess`、`os.system`、`eval`、`exec`，
-  不存在命令拼接面。
+- **不调用 shell**：CLI 不执行外部命令，只发起固定的 HTTP 请求，不存在命令拼接面。
 - token 只在请求头里出现；`doctor` / `config` 只显示前 4 位。
+- **命令行沙箱**：部分客户端会阻止 Bash/命令工具连本机回环端口。此时在客户端
+  放行回环（Claude Code：`sandbox.network.allowLocalBinding: true`），否则 `tb`
+  无法访问看板。这是 CLI 方案唯一的运行前提。
 
 ## 幂等与并发
 
@@ -180,7 +163,7 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 
 ## 不在本 skill 范围
 
-- **其他 MCP 实现**：MCP 适配层已随 skill 提供（`scripts/board_mcp.py`，转发到
-  `scripts/tb`）；不要另写一套业务逻辑，也不要为了 MCP 去改 HTTP 接口。
+- **MCP 适配层**：不提供。客户端需要时自行包装 `tb`，不要在本仓库恢复 MCP server，
+  也不要为了接入去改 HTTP 接口。
 - **通用脚本执行器**：本 skill 不执行任意命令，只调用固定的 HTTP 接口。
-- **长驻与缓存**：脚本和 MCP 层都不驻留业务状态；需要缓存或连接复用时放到 HTTP 服务层。
+- **长驻与缓存**：CLI 不驻留业务状态；需要缓存或连接复用时放到 HTTP 服务层。

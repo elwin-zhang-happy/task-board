@@ -8,7 +8,7 @@ Each subdirectory is one self-contained package.
 
 | Package | Purpose |
 | --- | --- |
-| `lighthouse-task-board/` | Lighthouse Task Board over its local HTTP API. The MCP server (`scripts/board_mcp.py`) is the agent-facing entry; the `scripts/tb` CLI remains the shared implementation and the fallback for clients without MCP. It covers generic calls (issues, labels, subtasks, comments, search, activity, agent runs, SSE) and the guarded card workflow (complete acceptance criteria, 进行中 / 待验收 / 已完成 moves, evidence in comments, no archiving). Python 3 stdlib, no dependencies. |
+| `lighthouse-task-board/` | Lighthouse Task Board over its local HTTP API through the `tb` Rust CLI (built from `crates/tb`, no runtime dependency). It covers generic calls (issues, labels, subtasks, comments, search, activity, agent runs, SSE) and the guarded card workflow (complete acceptance criteria, 进行中 / 待验收 / 已完成 moves, evidence in comments, no archiving). There is no MCP adapter: the skill package and the CLI are the whole agent-facing entry. |
 
 ## Discovery
 

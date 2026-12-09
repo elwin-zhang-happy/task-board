@@ -784,16 +784,15 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
 
 ## 15. 与本地 agent 集成
 
-- agent 只能通过 skill 的 `scripts/tb` 脚本访问看板；本文的 curl 示例用于人工调试，
+- agent 只能通过 skill 的 `tb` CLI 访问看板；本文的 curl 示例用于人工调试，
   不要作为 agent 的调用方式。
-- 桌面应用的 token 无法被外部进程读取，agent 集成请使用独立服务器（或在浏览器调试模式下
-  使用 `VITE_API_TOKEN`）。
-- 独立服务器会在数据库旁写 `api-token`；agent 读取该文件即可。
+- 桌面应用把 token 保存在应用数据目录的 `api-token`；`tb` 会读取它并与端口配对。
+- 独立服务器会在数据库旁写 `api-token`；`tb` 同样会自动发现。
 - 项目内提供了配套 skill：`skills/lighthouse-task-board/`（`SKILL.md` 为操作规则与卡片工作流，
-  `reference.md` 为字段级参考，`contract.md` 为命令契约，`scripts/tb` 是自动解析
-  地址与凭据的单文件 Python 客户端）。用法示例：
+  `reference.md` 为字段级参考，`contract.md` 为命令契约，`tb` 是自动解析
+  地址与凭据的 Rust 客户端，源码在 `crates/tb`）。用法示例：
 
   ```sh
-  python3 skills/lighthouse-task-board/scripts/tb GET "issues?status=todo"
-  python3 skills/lighthouse-task-board/scripts/tb POST issues '{"title":"..."}'
+  tb GET "issues?status=todo"
+  tb POST issues '{"title":"..."}'
   ```

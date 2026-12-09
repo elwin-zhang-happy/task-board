@@ -2,16 +2,15 @@
 
 给本地 AI agent 用的任务看板。项目的核心交付物是 `lighthouse-task-board` skill：
 
-- agent 通过 MCP 工具（或 `scripts/tb add`）把需求拆成一张张可独立验收的卡片
-  （背景、目标、实现步骤、基线、验收标准），需要时用 `parent` 建子任务；
+- agent 通过 `lighthouse-task-board` skill 的 `tb` CLI 把需求拆成一张张可独立验收的
+  卡片（背景、目标、实现步骤、基线、验收标准），需要时用 `parent` 建子任务；
 - 用 `show` 一条命令读取任务（支持编号、UUID 或标题片段直接定位），用
   `move`/`start`/`test`/`done` 推进状态，并把验证证据写进评论；
 - 人通过桌面看板查看进度、处理阻塞并完成最终验收。
 
 底层是 Tauri 2 + Vue 3 前端与 Axum + SQLite 后端，所有业务通过本地回环 HTTP API 完成。
-skill 提供 MCP 适配层（`scripts/board_mcp.py`）和 CLI（`scripts/tb`），都是这套接口的
-受约束封装：agent 不直接发 HTTP，也无需接触 GUI。MCP 层在客户端命令沙箱之外运行，
-不受回环访问限制。
+skill 提供 Rust CLI（`crates/tb`）作为这套接口的受约束封装：agent 不直接发 HTTP，
+也无需接触 GUI，也不依赖 Python/Node 运行时。
 
 ## 文档
 
@@ -19,29 +18,37 @@ skill 提供 MCP 适配层（`scripts/board_mcp.py`）和 CLI（`scripts/tb`）�
 - 功能说明：[docs/features.md](docs/features.md)
 - HTTP 接口文档：[docs/http-api.md](docs/http-api.md)
 
-## MCP 接入
+## Skill 与 CLI 接入
 
-仓库根目录的 `.mcp.json` 注册了 `lighthouse-task-board` MCP server
-（`scripts/board_mcp.py`）。Claude Code 首次使用时会请求批准。在其他目录使用时，
-按绝对路径注册到用户级：
+项目通过 [`skills/lighthouse-task-board`](skills/lighthouse-task-board/SKILL.md) 接入
+agent。`.claude/skills` 与 `.agents/skills` 是指向 `skills/` 的符号链接，Claude Code
+和 Codex 会自动发现该技能；其他客户端按自己的 skills 目录安装，或直接引用
+`SKILL.md`。
+
+skill 只暴露 Rust CLI，不注册 MCP server，也不向 agent 注入工具定义。先在仓库根目录
+安装一次：
 
 ```sh
-claude mcp add --scope user lighthouse-task-board -- python3 /path/to/task-board/skills/lighthouse-task-board/scripts/board_mcp.py
+cargo install --path crates/tb
 ```
 
-工具：`show`、`ls`、`find`、`add`、`move`、`comment`、`edit`、`api`、`doctor`。
-每个工具转发到 `scripts/tb`，建卡规范和归档限制与 CLI 完全一致。MCP 进程由客户端
-在命令沙箱之外拉起，所以不受「Bash 沙箱禁止回环」的限制。
+之后直接调用（Windows / macOS / Linux 相同）：
 
-首次使用需要批准项目级 server：终端运行 `claude` 并批准，或在客户端的 MCP 面板里
-允许；`claude mcp list` 显示 `Pending approval` 即尚未批准。批准后重启会话，工具会
-以 `mcp__lighthouse-task-board__show` 等名字出现。
+```sh
+tb show 12 --comments
+tb add --title "登录失败后保留原页面" --desc-file -
+```
+
+没有安装时可以用 `cargo run -q -p lighthouse-task-board-tb -- show 12 --comments`。
+`tb` 会自动发现本地服务端口与 token，`doctor` 可做连接自检。
+
+命令工具若被客户端沙箱限制访问本机回环端口，需要在客户端放行（Claude Code：
+`sandbox.network.allowLocalBinding: true`）。此前仓库根目录的 `.mcp.json` 已删除；
+如果曾在用户级单独注册过 `lighthouse-task-board` MCP server，用
+`claude mcp remove lighthouse-task-board` 移除。
 
 更新到本版本后需要重启桌面应用一次，让它改用持久化 token；在此之前，agent 访问
 正在运行的旧实例会得到 401。
-
-如果客户端只能跑 shell（没有 MCP），需要允许它连本机回环端口；Claude Code 在
-settings 里设 `sandbox.network.allowLocalBinding: true`。
 
 ## 架构
 
@@ -75,7 +82,7 @@ Vite 固定端口 `1420`（`strictPort`），不要修改。Rust 检查包括 `c
 
 桌面模式无需额外配置：`api_config` 会返回本地 API 地址、token 与租户。浏览器调试（`npm run dev`）需要先启动独立 `server`，再设置 `VITE_API_URL`、`VITE_API_TOKEN`、`VITE_TENANT_ID`（例如 `VITE_API_URL=http://127.0.0.1:17820 VITE_API_TOKEN=<api-token 文件内容> VITE_TENANT_ID=00000000-0000-0000-0000-000000000001 npm run dev`）；缺少 `VITE_API_URL` 时页面会直接显示配置缺失横幅，而不是白屏。
 
-独立运行时，`server` 通过 `API_TOKEN` 环境变量或 `--token` 参数接收 Bearer token（建议使用环境变量，避免 token 留在 shell 历史）；两者都未提供时，会在数据库同目录创建 `api-token`（Unix 权限 0600）并复用，不会把 token 写入日志。桌面应用也把 token 保存在应用数据目录的 `api-token`（与数据库同目录，0600）并注入 WebView；本机 agent 通过这个文件访问同一个看板，`scripts/tb` 会自动发现并配对。
+独立运行时，`server` 通过 `API_TOKEN` 环境变量或 `--token` 参数接收 Bearer token（建议使用环境变量，避免 token 留在 shell 历史）；两者都未提供时，会在数据库同目录创建 `api-token`（Unix 权限 0600）并复用，不会把 token 写入日志。桌面应用也把 token 保存在应用数据目录的 `api-token`（与数据库同目录，0600）并注入 WebView；本机 agent 通过 `tb` 读取该文件并与端口自动配对，访问同一个看板。
 
 ## 内存分配器
 

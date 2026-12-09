@@ -16,20 +16,24 @@ The Axum/SQLite backend lives in `crates/backend`; the desktop app and the stand
 
 ## Agent Workflow (Lighthouse Task Board skill)
 
-Agents (Claude Code, Codex, other CLIs) drive the board through the skill's MCP
-tools or `scripts/tb` client, never by calling the local HTTP API directly. The
-skill lives in `skills/lighthouse-task-board/`:
+Agents (Claude Code, Codex, other CLIs) drive the board through the skill's CLI
+`tb` (Rust, built from `crates/tb`), never by calling the local HTTP API
+directly. The skill lives in `skills/lighthouse-task-board/`:
 
-- `SKILL.md` — when to create/read/move a card, the general API rules, and the hard rules.
-- `contract.md` — tool/command inputs/outputs, exit codes, timeouts, permissions.
+- `SKILL.md` — when to create/read/move a card, the CLI invocation, the general API rules, and the hard rules.
+- `contract.md` — command inputs/outputs, exit codes, timeouts, permissions.
 - `reference.md` — the full endpoint and field reference.
-- `scripts/board_mcp.py` — stdio MCP adapter; forwards each tool call to `scripts/tb`.
-  The repository root `.mcp.json` registers it, so MCP runs outside the Bash sandbox.
-- `scripts/tb` — single-file Python 3 stdlib client. General calls (`GET`/`POST`/
-  `PATCH`/`DELETE`, `health`, `config`, `stream`) and card commands (`doctor`,
-  `add`, `show`, `ls`, `find`, `move`, `start`/`test`/`done`, `comment`, `edit`).
+- `crates/tb` — the Rust CLI source. General calls (`GET`/`POST`/`PATCH`/
+  `DELETE`, `health`, `config`, `stream`) and card commands (`doctor`, `add`,
+  `show`, `ls`, `find`, `move`, `start`/`test`/`done`, `comment`, `edit`).
 - `templates/card.md` — description template with the required sections (background,
   goal, implementation steps, baseline, acceptance criteria).
+
+There is no MCP adapter: the CLI is the only agent-facing entry, so no tool
+definitions are injected into agent context. Install it once from the repository
+root with `cargo install --path crates/tb`, then run `tb ...`; without an install,
+use `cargo run -q -p lighthouse-task-board-tb -- ...`. If a command sandbox blocks
+loopback connections, allow local binding; otherwise the CLI cannot reach the board.
 
 Read that `SKILL.md` before creating or moving a card. Cards must carry complete
 background, goal, implementation steps, baseline, and acceptance criteria. Never archive or delete cards — a human archives manually
