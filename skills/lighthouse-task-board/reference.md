@@ -253,6 +253,7 @@ tenant's default project (`is_default: true`) receives issues created without
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
 | GET | `/api/projects` | — | `{items, total}`, default first |
+| GET | `/api/projects/{id}` | — | Project; `404` otherwise |
 | POST | `/api/projects` | `{name, color?}` | `201` Project; first project of a tenant becomes default |
 | PATCH | `/api/projects/{id}` | `{name?, color?}` | Project; `null` → `not_nullable`, duplicate name → `422 {"name":"duplicate"}` |
 | DELETE | `/api/projects/{id}` | — | the deleted Project; `409 project_default` for the default, `409 project_in_use` while any issue (archived included) references it |

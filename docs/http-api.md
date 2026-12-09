@@ -123,6 +123,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | GET | `/api/issues/{id}/children` | 直接子任务 |
 | POST | `/api/issues/batch` | 批量修改 / 归档 |
 | GET | `/api/projects` | 项目列表 |
+| GET | `/api/projects/{id}` | 项目详情 |
 | POST | `/api/projects` | 创建项目 |
 | PATCH | `/api/projects/{id}` | 修改项目 |
 | DELETE | `/api/projects/{id}` | 删除空项目 |
@@ -375,6 +376,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | 方法 | 路径 | 请求体 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/api/projects` | — | `{items, total}`，默认项目在前 |
+| GET | `/api/projects/{id}` | — | 单个项目；不存在 → `404 not_found` |
 | POST | `/api/projects` | `{name, color?}` | `201`；名称租户内唯一；省略颜色时从调色板分配；租户的第一个项目自动成为默认项目 |
 | PATCH | `/api/projects/{id}` | `{name?, color?}` | 只改出现的字段；`null` → `not_nullable` |
 | DELETE | `/api/projects/{id}` | — | 返回被删除的项目；默认项目 → `409 project_default`；仍有任务（含已归档）→ `409 project_in_use` |

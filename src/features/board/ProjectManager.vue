@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onMounted, ref } from "vue";
 
 import { errorMessage, isApiError } from "../../api/errors";
 import type { CreateProjectInput, UpdateProjectInput } from "../../api/projects";
@@ -16,6 +16,12 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ close: [] }>();
+
+const panel = ref<HTMLElement | null>(null);
+
+onMounted(() => {
+  panel.value?.focus();
+});
 
 const DEFAULT_COLOR = "#3b82f6";
 
@@ -157,6 +163,7 @@ function onKeydown(event: KeyboardEvent): void {
   <div class="manager-layer">
     <div class="manager-backdrop" aria-hidden="true" @click="emit('close')" />
     <section
+      ref="panel"
       class="manager"
       role="dialog"
       aria-modal="true"

@@ -209,7 +209,12 @@ const projectManagerOpen = ref(false);
  */
 const createProjectId = computed(() => {
   if (filter.value.project_id.length === 1) {
-    return filter.value.project_id[0];
+    const selected = projects.value.find(
+      (project) => project.id === filter.value.project_id[0],
+    );
+    if (selected) {
+      return selected.id;
+    }
   }
   return defaultProject.value?.id ?? "";
 });
