@@ -30,10 +30,13 @@ directly. The skill lives in `skills/lighthouse-task-board/`:
   goal, implementation steps, baseline, acceptance criteria).
 
 There is no MCP adapter: the CLI is the only agent-facing entry, so no tool
-definitions are injected into agent context. Install it once from the repository
-root with `cargo install --path crates/tb`, then run `tb ...`; without an install,
-use `cargo run -q -p lighthouse-task-board-tb -- ...`. If a command sandbox blocks
-loopback connections, allow local binding; otherwise the CLI cannot reach the board.
+definitions are injected into agent context. The desktop app bundles the CLI as a
+sidecar and installs it on startup (Windows user PATH; macOS/Linux app-data
+`bin/` with `~/.local/bin` links), so `tb ...` works after one launch. For
+development without the app, use
+`cargo run -q -p lighthouse-task-board-tb -- ...` or
+`cargo install --path crates/tb`. If a command sandbox blocks loopback
+connections, allow local binding; otherwise the CLI cannot reach the board.
 
 Read that `SKILL.md` before creating or moving a card. Cards must carry complete
 background, goal, implementation steps, baseline, and acceptance criteria. Never archive or delete cards — a human archives manually

@@ -8,7 +8,8 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "tb:sidecar": "node scripts/build-tb-sidecar.mjs"
   },
   "dependencies": {
     "@tanstack/vue-query": "^5.108.4",

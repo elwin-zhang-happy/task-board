@@ -37,6 +37,9 @@ tikv-jemallocator = "0.7"
 # WebView2 suspension for the tray-resident lightweight mode.
 webview2-com = "0.39"
 windows-core = "0.62"
+# Registers the installed tb CLI directory on the user PATH.
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

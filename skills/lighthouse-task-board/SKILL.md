@@ -12,26 +12,44 @@ Lighthouse Task Board 是本地优先的 kanban 桌面应用（Tauri 2 + Axum + 
 ## 调用方式
 
 `tb` 是 Rust 原生 CLI（源码在仓库 `crates/tb`），没有 Python/Node 运行时依赖。
-在仓库根目录安装一次：
+桌面应用把 `tb` 作为 sidecar 打进安装包，并在启动时安装到用户目录：
 
-```sh
-cargo install --path crates/tb
-```
+- **Windows**：`%APPDATA%\com.lighthouse.taskboard\bin\tb.exe`，并把该目录加入
+  用户 PATH；新开终端后直接 `tb`。
+- **macOS**：`~/Library/Application Support/com.lighthouse.taskboard/bin/tb`，并在
+  `~/.local/bin/tb` 建链接（`/usr/local/bin`、`/opt/homebrew/bin` 可写时也会链接）。
+- **Linux**：`${XDG_DATA_HOME:-$HOME/.local/share}/com.lighthouse.taskboard/bin/tb`，
+  同样链接到 `~/.local/bin/tb`。
 
-之后直接调用：
+安装应用并启动一次后，先直接调用：
 
 ```sh
 tb show 12 --comments
 ```
 
-没有安装时，从仓库根目录用：
+如果当前 shell 找不到 `tb`，重开终端，或用绝对路径；路径含空格时要加引号：
+
+```sh
+# macOS
+"$HOME/Library/Application Support/com.lighthouse.taskboard/bin/tb" show 12
+# Linux
+"${XDG_DATA_HOME:-$HOME/.local/share}/com.lighthouse.taskboard/bin/tb" show 12
+```
+
+Windows PowerShell 在 PATH 刷新前可以这样调用：
+
+```powershell
+& "$env:APPDATA\com.lighthouse.taskboard\bin\tb.exe" show 12
+```
+
+开发环境没有安装桌面应用时，从仓库根目录运行：
 
 ```sh
 cargo run -q -p lighthouse-task-board-tb -- show 12 --comments
 ```
 
-在仓库外使用本 skill 时，先确保 `tb` 在 PATH（`cargo install` 默认装到
-`~/.cargo/bin`）。下面的示例都写 `tb`；未安装时替换为上面的 `cargo run` 形式。
+也可以 `cargo install --path crates/tb` 装到 `~/.cargo/bin`。下文示例都写 `tb`，
+按上面的回退方式替换。
 
 **只走 `tb`。** 不要用 curl、fetch、requests、urllib 或其他 HTTP 客户端直连 API：
 CLI 统一处理地址、token、租户、超时、输出上限和归档/建卡约束。输出为 UTF-8，
@@ -192,8 +210,8 @@ tb GET "runs/<run-id>/events?after_seq=0"
 - `tb` 在 `17820–17839` 探测服务，并用候选 token 逐个鉴权，自动选中能进的服务；
   多个看板进程并存时不会把 token 发给错误端口。
 - 取卡失败先跑 `tb doctor`，它会显示地址、打码 token、health 和状态列。
-- `tb: command not found`：在仓库根目录运行 `cargo install --path crates/tb`，或改用
-  `cargo run -q -p lighthouse-task-board-tb -- ...`。
+- `tb: command not found`：先确认桌面应用已经启动过一次；仍找不到就用上面的绝对
+  路径，或从仓库根目录运行 `cargo run -q -p lighthouse-task-board-tb -- ...`。
 - `tb` 输出固定为 UTF-8；如果仍看到乱码，检查调用方是否按 UTF-8 解码。
 
 完整命令契约见 [contract.md](contract.md)；逐接口字段见 [reference.md](reference.md)；

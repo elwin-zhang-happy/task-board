@@ -2,8 +2,10 @@
 
 本文件是 agent 与看板客户端之间的契约：`SKILL.md` 说“做什么”，本文件说
 “输入输出、失败语义、资源与权限边界”。客户端只有一个入口：Rust CLI `tb`
-（源码在 `crates/tb`，`cargo install --path crates/tb` 安装）。业务规则全部实现在
-`tb` 里。
+（源码在 `crates/tb`）。桌面应用把 `tb` 作为 sidecar 打包，启动时安装到用户目录：
+Windows 复制到 `%APPDATA%\com.lighthouse.taskboard\bin` 并加入用户 PATH；macOS/Linux
+复制到应用数据目录的 `bin/`，并链接到 `~/.local/bin/tb`（macOS 在可写时也链接
+`/usr/local/bin/tb`、`/opt/homebrew/bin/tb`）。业务规则全部实现在 `tb` 里。
 
 agent 不直接请求 HTTP。不要用 curl、fetch 或任何 HTTP 客户端直接请求 API；
 `reference.md` 和 `docs/http-api.md` 里的 HTTP 字段与示例用于阅读和排障，不是
@@ -26,8 +28,9 @@ agent 的调用方式。
 
 ## 命令契约
 
-以下命令都指 `tb <子命令>`。没有安装时，从仓库根目录用
-`cargo run -q -p lighthouse-task-board-tb -- <子命令>`，参数完全相同。
+以下命令都指 `tb <子命令>`。没有安装桌面应用时，从仓库根目录用
+`cargo run -q -p lighthouse-task-board-tb -- <子命令>`，参数完全相同；也可以用
+`cargo install --path crates/tb` 安装到 `~/.cargo/bin`。
 
 ### 通用调用
 

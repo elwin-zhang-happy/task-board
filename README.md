@@ -25,22 +25,25 @@ agent。`.claude/skills` 与 `.agents/skills` 是指向 `skills/` 的符号链�
 和 Codex 会自动发现该技能；其他客户端按自己的 skills 目录安装，或直接引用
 `SKILL.md`。
 
-skill 只暴露 Rust CLI，不注册 MCP server，也不向 agent 注入工具定义。先在仓库根目录
-安装一次：
+skill 只暴露 Rust CLI，不注册 MCP server，也不向 agent 注入工具定义。`tb` 作为
+sidecar 随安装包分发，桌面应用启动时安装到用户目录：
 
-```sh
-cargo install --path crates/tb
-```
+- **Windows**：`%APPDATA%\com.lighthouse.taskboard\bin\tb.exe`，并加入用户 PATH；
+- **macOS**：`~/Library/Application Support/com.lighthouse.taskboard/bin/tb`，并链接到
+  `~/.local/bin/tb`（`/usr/local/bin`、`/opt/homebrew/bin` 可写时也会链接）；
+- **Linux**：`${XDG_DATA_HOME:-~/.local/share}/com.lighthouse.taskboard/bin/tb`，同样
+  链接到 `~/.local/bin/tb`。
 
-之后直接调用（Windows / macOS / Linux 相同）：
+安装应用并启动一次后直接调用：
 
 ```sh
 tb show 12 --comments
 tb add --title "登录失败后保留原页面" --desc-file -
 ```
 
-没有安装时可以用 `cargo run -q -p lighthouse-task-board-tb -- show 12 --comments`。
-`tb` 会自动发现本地服务端口与 token，`doctor` 可做连接自检。
+如果当前终端找不到 `tb`，重开终端，或用上面的绝对路径（macOS 路径含空格，需加
+引号）。开发环境可以用 `cargo run -q -p lighthouse-task-board-tb -- ...`，或
+`cargo install --path crates/tb`。
 
 命令工具若被客户端沙箱限制访问本机回环端口，需要在客户端放行（Claude Code：
 `sandbox.network.allowLocalBinding: true`）。此前仓库根目录的 `.mcp.json` 已删除；
@@ -78,7 +81,7 @@ cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 cargo test
 ```
 
-Vite 固定端口 `1420`（`strictPort`），不要修改。Rust 检查包括 `cargo check`、`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`。
+Vite 固定端口 `1420`（`strictPort`），不要修改。Rust 检查包括 `cargo check`、`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`。`npm run tauri dev` / `npm run tauri build` 会先运行 `npm run tb:sidecar`，把 `crates/tb` 编译成当前目标的 sidecar 并放进安装包。
 
 桌面模式无需额外配置：`api_config` 会返回本地 API 地址、token 与租户。浏览器调试（`npm run dev`）需要先启动独立 `server`，再设置 `VITE_API_URL`、`VITE_API_TOKEN`、`VITE_TENANT_ID`（例如 `VITE_API_URL=http://127.0.0.1:17820 VITE_API_TOKEN=<api-token 文件内容> VITE_TENANT_ID=00000000-0000-0000-0000-000000000001 npm run dev`）；缺少 `VITE_API_URL` 时页面会直接显示配置缺失横幅，而不是白屏。
 

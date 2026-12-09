@@ -1,5 +1,7 @@
 mod api_config;
 mod autostart;
+#[cfg(desktop)]
+mod cli_install;
 mod httpd;
 mod lightweight;
 mod state;
@@ -136,6 +138,11 @@ pub fn run() {
                 eprintln!("failed to initialize file logging: {error}");
             }
             migrate_legacy_data(&app_data_dir);
+            #[cfg(desktop)]
+            match cli_install::install(&app_data_dir) {
+                Ok(path) => tracing::info!(cli = %path.display(), "installed the tb CLI"),
+                Err(error) => tracing::warn!(%error, "failed to install the tb CLI"),
+            }
             let database_url = format!(
                 "sqlite://{}?mode=rwc",
                 app_data_dir.join("lighthouse-task-board.db").display()
