@@ -1,6 +1,7 @@
 mod api_config;
 mod autostart;
 mod httpd;
+mod lightweight;
 mod state;
 #[cfg(desktop)]
 mod tray;
@@ -178,8 +179,8 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 // Close-to-tray: keep the process (and its agent runs) alive.
                 // Without a tray icon there would be no way back in, so only
                 // intercept the close when the tray exists.
@@ -187,13 +188,39 @@ pub fn run() {
                 if window.app_handle().tray_by_id(tray::TRAY_ID).is_some() {
                     api.prevent_close();
                     let _ = window.hide();
+                    if let Some(webview_window) =
+                        window.app_handle().get_webview_window(window.label())
+                    {
+                        lightweight::sleep(&webview_window);
+                    }
                 }
             }
+            WindowEvent::Resized(_) => {
+                let Some(webview_window) =
+                    window.app_handle().get_webview_window(window.label())
+                else {
+                    return;
+                };
+                if window.is_minimized().unwrap_or(false) {
+                    lightweight::sleep(&webview_window);
+                } else if window.is_visible().unwrap_or(false) {
+                    // A restore from the taskbar; no-op unless it was asleep.
+                    lightweight::wake(&webview_window);
+                }
+            }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building Lighthouse Task Board");
 
-    app.run(|app, event| match event {
+    app.run(move |app, event| match event {
+        RunEvent::Ready => {
+            // A login-item launch stays hidden; suspend its WebView until the
+            // tray asks for the board.
+            if start_background && let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                lightweight::sleep(&window);
+            }
+        }
         RunEvent::ExitRequested { .. } => {
             shutdown_runs(app);
             httpd::stop(app);
@@ -252,6 +279,7 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        lightweight::wake(&window);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();

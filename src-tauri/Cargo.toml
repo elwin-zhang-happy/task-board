@@ -33,6 +33,11 @@ tracing = "0.1"
 # jemalloc on Linux/macOS; Windows and mobile keep the system allocator.
 tikv-jemallocator = "0.7"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# WebView2 suspension for the tray-resident lightweight mode.
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"

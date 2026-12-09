@@ -2366,6 +2366,8 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tracing",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]
