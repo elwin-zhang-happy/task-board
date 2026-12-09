@@ -79,10 +79,10 @@ async fn test(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::{Path as FsPath, PathBuf},
-    };
+    use std::{fs, path::PathBuf};
+
+    #[cfg(unix)]
+    use std::path::Path as FsPath;
 
     use axum::http::{Method, StatusCode};
     use serde_json::{Value, json};

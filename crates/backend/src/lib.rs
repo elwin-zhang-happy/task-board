@@ -461,6 +461,7 @@ pub(crate) mod test_support {
 
     /// Creates an isolated temporary database with a caller-supplied run
     /// executor.
+    #[cfg(unix)]
     pub(crate) async fn state_with_executor(executor: Arc<dyn RunExecutor>) -> (TempDir, AppState) {
         let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
         let pool = initialize_database(&database_url(&temp_dir))

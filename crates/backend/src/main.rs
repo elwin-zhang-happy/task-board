@@ -6,9 +6,9 @@ use lighthouse_task_board_backend::{
     serve, serve_with_token,
 };
 
-// The standalone server is long-running, so use jemalloc to keep the heap from
-// fragmenting and to return free pages to the OS sooner.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+// The standalone server is long-running, so use jemalloc on Linux/macOS to
+// keep the heap from fragmenting and to return free pages to the OS sooner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

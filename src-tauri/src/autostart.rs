@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 /// Bundle identifier shared with `tauri.conf.json`.
+#[allow(dead_code)]
 const APP_ID: &str = "com.lighthouse.taskboard";
 /// Argument that tells a fresh process to start without showing the window.
 pub const BACKGROUND_ARG: &str = "--background";
@@ -64,11 +65,13 @@ fn current_exe_string() -> Result<String, String> {
         .map_err(|error| format!("无法定位当前可执行文件：{error}"))
 }
 
+#[allow(dead_code)]
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
 /// XML-escapes a value embedded in a plist string element.
+#[allow(dead_code)]
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -78,6 +81,7 @@ fn xml_escape(value: &str) -> String {
 }
 
 /// LaunchAgent that starts the app hidden at the next login.
+#[allow(dead_code)]
 fn plist_contents(program: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

@@ -1,4 +1,4 @@
-# Defaults baked into the jemalloc build used by the workspace.
+# Defaults baked into the Linux/macOS jemalloc build used by the workspace.
 # dirty_decay_ms/muzzy_decay_ms control how quickly free pages are purged;
 # the defaults here reclaim within ~1s instead of jemalloc's 10s.
 # Runtime override: _RJEM_MALLOC_CONF (e.g. "dirty_decay_ms:0,muzzy_decay_ms:0").
