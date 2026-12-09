@@ -73,6 +73,9 @@ pub struct CreateIssue {
     /// Parent issue to nest this issue under.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// Project the issue belongs to; defaults to the tenant's default project.
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 /// Body accepted by `POST /api/issues/{id}/move`.
@@ -142,6 +145,9 @@ pub struct UpdateIssue {
     /// New parent; `null` detaches the issue and makes it top-level.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub parent_id: Option<Option<String>>,
+    /// New project; `null` is rejected because every card belongs to a project.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub project_id: Option<Option<String>>,
     /// Rejected whenever present (including `null`).
     #[serde(default, deserialize_with = "deserialize_present")]
     pub status: Option<Value>,
@@ -172,6 +178,17 @@ pub struct ParentRef {
     pub title: String,
     /// Archival timestamp when the parent is archived.
     pub archived_at: Option<String>,
+}
+
+/// Project summary embedded in an issue.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProjectRef {
+    /// Project identifier.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Hex color.
+    pub color: String,
 }
 
 /// Completion of an issue's direct subtasks.
@@ -209,6 +226,10 @@ pub struct Issue {
     pub position: f64,
     /// Parent issue identifier when nested.
     pub parent_id: Option<String>,
+    /// Project the issue belongs to.
+    pub project_id: String,
+    /// Project summary, so cards can show their project without a second request.
+    pub project: ProjectRef,
     /// Parent summary when the issue is nested.
     pub parent: Option<ParentRef>,
     /// Direct-subtask completion.
@@ -252,6 +273,9 @@ pub struct ListIssuesQuery {
     /// Filter by label UUIDs.
     #[serde(default, deserialize_with = "deserialize_list")]
     pub label_id: Option<Vec<String>>,
+    /// Filter by project ids.
+    #[serde(default, deserialize_with = "deserialize_list")]
+    pub project_id: Option<Vec<String>>,
     /// Case-insensitive substring search over title and description.
     pub q: Option<String>,
     /// Sort column; one of `board` (default), `number`, `title`, `status`,

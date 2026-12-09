@@ -822,6 +822,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_defaults_to_the_default_project_and_list_filters_by_project() {
+        let (_temp_dir, state) = state().await;
+        let app = crate::router(state);
+
+        let (status, default_issue) =
+            create(&app, LOCAL_TENANT_ID, json!({ "title": "Default" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let default_id = format!("default-{LOCAL_TENANT_ID}");
+        assert_eq!(default_issue["project_id"], json!(default_id));
+        assert_eq!(default_issue["project"]["name"], "默认项目");
+
+        let (status, project) = send(
+            app.clone(),
+            request(
+                Method::POST,
+                "/api/projects",
+                LOCAL_TENANT_ID,
+                Some(json!({ "name": "Web" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let project_id = project["id"].as_str().expect("project id").to_owned();
+
+        let (status, explicit) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Web card", "project_id": project_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(explicit["project"]["name"], "Web");
+
+        let (status, payload) =
+            list_issues(&app, LOCAL_TENANT_ID, &format!("project_id={project_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["total"], json!(1));
+        assert_eq!(titles_of(&payload), ["Web card"]);
+
+        let (_, payload) = list_issues(
+            &app,
+            LOCAL_TENANT_ID,
+            &format!("project_id={default_id},{project_id}"),
+        )
+        .await;
+        assert_eq!(payload["total"], json!(2));
+
+        let (_, unknown) = list_issues(&app, LOCAL_TENANT_ID, "project_id=missing").await;
+        assert_eq!(unknown["error"]["code"], "validation_failed");
+
+        let explicit_id = explicit["id"].as_str().expect("issue id").to_owned();
+        let (status, patched) = patch_issue(
+            &app,
+            LOCAL_TENANT_ID,
+            &explicit_id,
+            json!({ "project_id": default_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(patched["project_id"], json!(default_id));
+        assert_eq!(patched["revision"], json!(1));
+
+        for body in [
+            json!({ "project_id": "missing" }),
+            json!({ "project_id": null }),
+        ] {
+            let (status, error) = patch_issue(&app, LOCAL_TENANT_ID, &explicit_id, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(error["error"]["fields"]["project_id"].is_string());
+        }
+
+        let (status, error) = create(
+            &app,
+            LOCAL_TENANT_ID,
+            json!({ "title": "Unknown", "project_id": "missing" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_field_error(&error, "project_id", "unknown");
+    }
+
+    #[tokio::test]
     async fn list_filters_by_multiple_statuses_and_priorities() {
         let (_temp_dir, state) = state().await;
         let app = crate::router(state);

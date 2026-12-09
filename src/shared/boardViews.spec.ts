@@ -35,7 +35,7 @@ const ALL_KEYS = STATUSES.map((status) => status.key);
 const SAVED: SavedView = {
   name: "我的进行中",
   layout: "board",
-  filter: { status: ["in_progress"], priority: ["high"], label_id: [], q: "" },
+  filter: { status: ["in_progress"], priority: ["high"], label_id: [], project_id: [], q: "" },
   display: { grouping: "status", showEmpty: false, hiddenColumns: ["backlog"] },
   builtin: false,
 };
@@ -52,7 +52,7 @@ describe("saved views", () => {
       {
         name: "我的进行中",
         layout: "board",
-        filter: { status: ["in_progress"], priority: ["high"], label_id: [], q: "" },
+        filter: { status: ["in_progress"], priority: ["high"], label_id: [], project_id: [], q: "" },
         display: { grouping: "status", showEmpty: false, hiddenColumns: ["backlog"] },
       },
     ]);

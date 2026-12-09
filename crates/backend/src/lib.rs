@@ -278,6 +278,7 @@ pub fn router(state: AppState) -> Router {
         .merge(modules::agents::api::routes())
         .merge(modules::issues::api::routes())
         .merge(modules::labels::api::routes())
+        .merge(modules::projects::api::routes())
         .merge(modules::comments::api::routes())
         .merge(modules::activity::api::routes())
         .merge(modules::runs::api::routes())

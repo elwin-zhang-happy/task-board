@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref, watch } from "vue";
 
+import type { Project } from "../../api/schemas";
+
 const props = defineProps<{
   /** Column key the new issue will start in. */
   status: string;
+  /** Projects the card can be filed under. */
+  projects: readonly Project[];
+  /** Project selected by the board when the creator opens. */
+  projectId?: string;
   /** Disables the form while the create request is in flight. */
   saving?: boolean;
   /** Field errors from a rejected create request. */
@@ -11,11 +17,12 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  create: [title: string];
+  create: [title: string, projectId: string];
   cancel: [];
 }>();
 
 const title = ref("");
+const project = ref(props.projectId ?? "");
 const input = ref<HTMLInputElement | null>(null);
 const localError = ref("");
 
@@ -28,8 +35,19 @@ watch(
   () => props.status,
   () => {
     title.value = "";
+    project.value = props.projectId ?? "";
     localError.value = "";
     void focusInput();
+  },
+);
+
+// The board can resolve the default project after the creator is already open.
+watch(
+  () => props.projectId,
+  (next) => {
+    if (!project.value && next) {
+      project.value = next;
+    }
   },
 );
 
@@ -49,7 +67,7 @@ function submit(): void {
     return;
   }
   localError.value = "";
-  emit("create", trimmed);
+  emit("create", trimmed, project.value);
 }
 
 function errorFor(field: string): string | undefined {
@@ -72,6 +90,17 @@ function errorFor(field: string): string | undefined {
       aria-label="新任务标题"
       @keydown.esc.prevent="emit('cancel')"
     />
+    <label v-if="projects.length > 0" class="project-field">
+      <span>项目</span>
+      <select v-model="project" :disabled="saving" aria-label="项目">
+        <option v-for="item in projects" :key="item.id" :value="item.id">
+          {{ item.name }}
+        </option>
+      </select>
+    </label>
+    <p v-if="errorFor('project_id')" class="error" role="alert">
+      {{ errorFor("project_id") }}
+    </p>
     <p v-if="errorFor('title')" class="error" role="alert">
       {{ errorFor("title") }}
     </p>
@@ -109,6 +138,26 @@ input {
 input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+.project-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.project-field select {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text);
+  background: var(--surface);
+  font: inherit;
+  font-size: 12px;
 }
 
 .error {

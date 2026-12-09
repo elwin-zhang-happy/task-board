@@ -44,6 +44,13 @@ export const parentRefSchema = z.object({
   archived_at: z.string().nullable(),
 });
 
+/** Project summary embedded in an issue. */
+export const projectRefSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  color: z.string(),
+});
+
 /** Completion of an issue's direct subtasks. */
 export const subtaskProgressSchema = z.object({
   total: z.number(),
@@ -65,6 +72,22 @@ export const labelListSchema = z.object({
   total: z.number(),
 });
 
+/** Full project returned by `/api/projects`. */
+export const projectSchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  name: z.string(),
+  color: z.string(),
+  is_default: z.boolean(),
+  created_at: z.string(),
+});
+
+/** Project list response. */
+export const projectListSchema = z.object({
+  items: z.array(projectSchema),
+  total: z.number(),
+});
+
 /** Full issue representation returned by the API. */
 export const issueSchema = z.object({
   id: z.string(),
@@ -80,6 +103,8 @@ export const issueSchema = z.object({
   // renders as a flat issue instead of blanking the panel.
   parent_id: z.string().nullable().default(null),
   parent: parentRefSchema.nullable().default(null),
+  project_id: z.string(),
+  project: projectRefSchema,
   subtask_progress: subtaskProgressSchema.default({ total: 0, completed: 0 }),
   revision: z.number(),
   labels: z.array(labelRefSchema),
@@ -274,6 +299,9 @@ export type ParentRef = z.infer<typeof parentRefSchema>;
 export type SubtaskProgress = z.infer<typeof subtaskProgressSchema>;
 export type Label = z.infer<typeof labelSchema>;
 export type LabelList = z.infer<typeof labelListSchema>;
+export type ProjectRef = z.infer<typeof projectRefSchema>;
+export type Project = z.infer<typeof projectSchema>;
+export type ProjectList = z.infer<typeof projectListSchema>;
 export type Issue = z.infer<typeof issueSchema>;
 export type IssueList = z.infer<typeof issueListSchema>;
 export type SiblingUpdate = z.infer<typeof siblingUpdateSchema>;

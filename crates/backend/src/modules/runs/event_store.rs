@@ -266,15 +266,17 @@ mod tests {
     async fn seed_run(pool: &DatabasePool, run_id: &str, number: i64) {
         let now = "2026-11-29T00:00:00Z";
         let issue_id = format!("issue-{run_id}");
+        let project_id = format!("default-{LOCAL_TENANT_ID}");
         sqlx::query::query(
             "INSERT INTO issue \
              (id, tenant_id, number, title, description, status, priority, position, revision, \
-              created_at, updated_at) \
-             VALUES (?, ?, ?, 'seed', '', 'backlog', 'none', 1, 0, ?, ?)",
+              project_id, created_at, updated_at) \
+             VALUES (?, ?, ?, 'seed', '', 'backlog', 'none', 1, 0, ?, ?, ?)",
         )
         .bind(&issue_id)
         .bind(LOCAL_TENANT_ID.to_string())
         .bind(number)
+        .bind(&project_id)
         .bind(now)
         .bind(now)
         .execute(pool)

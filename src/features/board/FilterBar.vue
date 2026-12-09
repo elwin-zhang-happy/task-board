@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
-import type { Label, StatusDefinition } from "../../api/schemas";
+import type { Label, Project, StatusDefinition } from "../../api/schemas";
 import {
   isFilterActive,
   MAX_KEYWORD_LENGTH,
@@ -21,6 +21,8 @@ const props = defineProps<{
   priorities: readonly string[];
   /** Labels available for filtering. */
   labels: readonly Label[];
+  /** Projects available for filtering. */
+  projects: readonly Project[];
   /** Built-in and user-saved views. */
   views: readonly SavedView[];
   /** Name of the view matching the current state, or `null` when custom. */
@@ -48,7 +50,10 @@ const saveError = ref("");
 /** Number of active conditions, shown on the bar. */
 const activeCount = computed(() => {
   const selected =
-    props.filter.status.length + props.filter.priority.length + props.filter.label_id.length;
+    props.filter.status.length +
+    props.filter.priority.length +
+    props.filter.label_id.length +
+    props.filter.project_id.length;
   return selected + (props.filter.q.trim() ? 1 : 0);
 });
 
@@ -97,10 +102,24 @@ const labelChips = computed(() =>
   })),
 );
 
+const projectNames = computed(
+  () => new Map(props.projects.map((project) => [project.id, project.name])),
+);
+
+const projectChips = computed(() =>
+  props.filter.project_id.map((id) => ({
+    field: "project_id" as const,
+    value: id,
+    label: projectNames.value.get(id) ?? id,
+    color: props.projects.find((project) => project.id === id)?.color,
+  })),
+);
+
 const chips = computed(() => [
   ...statusChips.value,
   ...priorityChips.value,
   ...labelChips.value,
+  ...projectChips.value,
 ]);
 
 function toggle(field: FilterListField, value: string): void {
@@ -123,7 +142,7 @@ function clearKeyword(): void {
 }
 
 function clearAll(): void {
-  emit("changeFilter", { status: [], priority: [], label_id: [], q: "" });
+  emit("changeFilter", { status: [], priority: [], label_id: [], project_id: [], q: "" });
 }
 
 function onViewChange(event: Event): void {
@@ -241,6 +260,27 @@ function closeOtherMenus(event: Event): void {
             <span class="dot" :style="{ background: priorityDisplay(priority).color }" />
             {{ priorityDisplay(priority).label }}
           </label>
+        </div>
+      </details>
+
+      <details class="filter-menu" @toggle="closeOtherMenus">
+        <summary>
+          项目
+          <span v-if="filter.project_id.length > 0" class="menu-count">{{ filter.project_id.length }}</span>
+        </summary>
+        <div class="menu">
+          <label v-for="project in projects" :key="project.id" class="option">
+            <input
+              type="checkbox"
+              :aria-label="`项目：${project.name}`"
+              :checked="filter.project_id.includes(project.id)"
+              @change="toggle('project_id', project.id)"
+            />
+            <span class="dot" :style="{ background: project.color }" />
+            {{ project.name }}
+            <span v-if="project.is_default" class="hint-badge">默认</span>
+          </label>
+          <p v-if="projects.length === 0" class="hint">还没有项目</p>
         </div>
       </details>
 
@@ -596,6 +636,14 @@ function closeOtherMenus(event: Event): void {
   margin: 4px 6px 2px;
   color: var(--muted);
   font-size: 11px;
+}
+
+.hint-badge {
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  font-size: 10px;
 }
 
 .chips {

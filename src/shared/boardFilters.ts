@@ -14,18 +14,20 @@ export interface BoardFilter {
   priority: string[];
   /** Selected label UUIDs. */
   label_id: string[];
+  /** Selected project ids. */
+  project_id: string[];
   /** Keyword matched against title and description. */
   q: string;
 }
 
 /** Field of a filter that holds a list of selected values. */
-export type FilterListField = "status" | "priority" | "label_id";
+export type FilterListField = "status" | "priority" | "label_id" | "project_id";
 
 /** Longest keyword the API accepts; longer values are rejected with `422`. */
 export const MAX_KEYWORD_LENGTH = 200;
 
 /** URL parameters owned by the filter. */
-const FILTER_PARAMS = ["status", "priority", "label_id", "q"] as const;
+const FILTER_PARAMS = ["status", "priority", "label_id", "project_id", "q"] as const;
 
 /** Truncates a keyword to the API's limit, counting code points. */
 function clampKeyword(value: string): string {
@@ -34,7 +36,7 @@ function clampKeyword(value: string): string {
 
 /** Returns a fresh, empty filter. */
 export function emptyFilter(): BoardFilter {
-  return { status: [], priority: [], label_id: [], q: "" };
+  return { status: [], priority: [], label_id: [], project_id: [], q: "" };
 }
 
 function unique(values: readonly string[]): string[] {
@@ -58,6 +60,7 @@ export function normalizeFilter(filter: Partial<BoardFilter>): BoardFilter {
     status: unique(filter.status ?? []),
     priority: unique(filter.priority ?? []),
     label_id: unique(filter.label_id ?? []),
+    project_id: unique(filter.project_id ?? []),
     q: filter.q ?? "",
   };
 }
@@ -79,6 +82,7 @@ export function parseFilter(search: string): BoardFilter {
     status: readValues(params, "status"),
     priority: readValues(params, "priority"),
     label_id: readValues(params, "label_id"),
+    project_id: readValues(params, "project_id"),
     q: clampKeyword((params.get("q") ?? "").trim()),
   };
 }
@@ -94,6 +98,9 @@ export function filterSearchParams(filter: BoardFilter): URLSearchParams {
   }
   if (filter.label_id.length > 0) {
     params.set("label_id", filter.label_id.join(","));
+  }
+  if (filter.project_id.length > 0) {
+    params.set("project_id", filter.project_id.join(","));
   }
   const q = clampKeyword(filter.q.trim());
   if (q) {
@@ -125,6 +132,7 @@ export function isFilterActive(filter: BoardFilter): boolean {
     filter.status.length > 0 ||
     filter.priority.length > 0 ||
     filter.label_id.length > 0 ||
+    filter.project_id.length > 0 ||
     filter.q.trim() !== ""
   );
 }
@@ -140,6 +148,9 @@ export function toIssueFilters(filter: BoardFilter): IssueFilters {
   }
   if (filter.label_id.length > 0) {
     filters.label_id = [...filter.label_id];
+  }
+  if (filter.project_id.length > 0) {
+    filters.project_id = [...filter.project_id];
   }
   const q = clampKeyword(filter.q.trim());
   if (q) {
@@ -178,6 +189,7 @@ export function filtersEqual(left: BoardFilter, right: BoardFilter): boolean {
     sameValues(left.status, right.status) &&
     sameValues(left.priority, right.priority) &&
     sameValues(left.label_id, right.label_id) &&
+    sameValues(left.project_id, right.project_id) &&
     left.q.trim() === right.q.trim()
   );
 }

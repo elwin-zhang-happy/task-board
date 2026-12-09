@@ -12,6 +12,7 @@ import type {
   Issue,
   Label,
   MetaResponse,
+  Project,
   Run,
 } from "../../api/schemas";
 import type { IssueFilters } from "../../api/issues";
@@ -33,6 +34,15 @@ const META: MetaResponse = {
   priorities: ["urgent", "high", "medium", "low", "none"],
 };
 
+const PROJECT: Project = {
+  id: "project-1",
+  tenant_id: TENANT,
+  name: "默认项目",
+  color: "#64748b",
+  is_default: true,
+  created_at: "2026-12-09T00:00:00Z",
+};
+
 function makeIssue(overrides: Partial<Issue> & Pick<Issue, "id" | "status">): Issue {
   return {
     tenant_id: TENANT,
@@ -44,6 +54,8 @@ function makeIssue(overrides: Partial<Issue> & Pick<Issue, "id" | "status">): Is
     position: 1024,
     parent_id: null,
     parent: null,
+    project_id: PROJECT.id,
+    project: { id: PROJECT.id, name: PROJECT.name, color: PROJECT.color },
     subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],
@@ -159,6 +171,10 @@ const apiMock = vi.hoisted(() => ({
   createLabel: vi.fn(),
   updateLabel: vi.fn(),
   deleteLabel: vi.fn(),
+  listProjects: vi.fn(),
+  createProject: vi.fn(),
+  updateProject: vi.fn(),
+  deleteProject: vi.fn(),
   searchIssues: vi.fn(),
   listRuns: vi.fn(),
   listRunEvents: vi.fn(),
@@ -199,6 +215,17 @@ vi.mock("../../api/labels", async (importOriginal) => {
     createLabel: apiMock.createLabel,
     updateLabel: apiMock.updateLabel,
     deleteLabel: apiMock.deleteLabel,
+  };
+});
+
+vi.mock("../../api/projects", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/projects")>();
+  return {
+    ...actual,
+    listProjects: apiMock.listProjects,
+    createProject: apiMock.createProject,
+    updateProject: apiMock.updateProject,
+    deleteProject: apiMock.deleteProject,
   };
 });
 
@@ -323,6 +350,13 @@ class FakeBackend {
       ) {
         return false;
       }
+      if (
+        filters.project_id &&
+        filters.project_id.length > 0 &&
+        !filters.project_id.includes(issue.project_id)
+      ) {
+        return false;
+      }
       if (filters.q) {
         const q = filters.q.toLowerCase();
         if (
@@ -357,6 +391,7 @@ class FakeBackend {
     status?: string;
     label_ids?: string[];
     parent_id?: string | null;
+    project_id?: string | null;
   }): Promise<Issue> {
     if (this.createError) {
       throw this.createError;
@@ -364,6 +399,10 @@ class FakeBackend {
     const parent = input.parent_id
       ? this.items.find((item) => item.id === input.parent_id)
       : undefined;
+    const projectId = input.project_id ?? PROJECT.id;
+    const project = projectId === PROJECT.id
+      ? { id: PROJECT.id, name: PROJECT.name, color: PROJECT.color }
+      : { id: projectId, name: projectId, color: "#3b82f6" };
     const status = input.status ?? "backlog";
     const columnPositions = this.items
       .filter((item) => item.status === status)
@@ -377,6 +416,8 @@ class FakeBackend {
       number: this.nextNumber,
       position,
       labels: this.labelRefs(input.label_ids ?? []),
+      project_id: projectId,
+      project,
       parent_id: parent?.id ?? null,
       parent: parent
         ? {
@@ -903,6 +944,7 @@ beforeEach(() => {
     (ids: string[], patch: Record<string, unknown>) => backend.batch(ids, patch),
   );
   apiMock.listLabels.mockImplementation(async () => backend.listLabels());
+  apiMock.listProjects.mockResolvedValue({ items: [PROJECT], total: 1 });
   apiMock.createLabel.mockImplementation((input: { name: string; color: string }) =>
     backend.createLabel(input),
   );
@@ -1067,7 +1109,11 @@ describe("BoardPage", () => {
     await todo.find("form.creator").trigger("submit");
     await flushPromises();
 
-    expect(apiMock.createIssue).toHaveBeenCalledWith({ title: "新任务", status: "todo" });
+    expect(apiMock.createIssue).toHaveBeenCalledWith({
+      title: "新任务",
+      status: "todo",
+      project_id: PROJECT.id,
+    });
     const after = wrapper.find('section[aria-label="待开始"]');
     expect(after.findAll("article.card")).toHaveLength(1);
     expect(after.text()).toContain("新任务");
@@ -2498,7 +2544,7 @@ describe("BoardPage filters and views", () => {
       {
         name: "我的进行中",
         layout: "board",
-        filter: { status: ["todo"], priority: [], label_id: [], q: "" },
+        filter: { status: ["todo"], priority: [], label_id: [], project_id: [], q: "" },
         display: { grouping: "status", showEmpty: true, hiddenColumns: [] },
       },
     ]);

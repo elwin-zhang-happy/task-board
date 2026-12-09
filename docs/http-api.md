@@ -122,6 +122,10 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | POST | `/api/issues/{id}/move` | 移动 / 改状态 |
 | GET | `/api/issues/{id}/children` | 直接子任务 |
 | POST | `/api/issues/batch` | 批量修改 / 归档 |
+| GET | `/api/projects` | 项目列表 |
+| POST | `/api/projects` | 创建项目 |
+| PATCH | `/api/projects/{id}` | 修改项目 |
+| DELETE | `/api/projects/{id}` | 删除空项目 |
 | GET | `/api/labels` | 标签列表 |
 | POST | `/api/labels` | 创建标签 |
 | PATCH | `/api/labels/{id}` | 修改标签 |
@@ -192,6 +196,8 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
   "position": 1024.0,
   "parent_id": null,
   "parent": null,
+  "project_id": "default-00000000-0000-0000-0000-000000000001",
+  "project": { "id": "default-...", "name": "默认项目", "color": "#64748b" },
   "subtask_progress": { "total": 0, "completed": 0 },
   "revision": 3,
   "labels": [{ "id": "...", "name": "bug", "color": "#ef4444" }],
@@ -204,6 +210,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 - `number`：租户内自增编号。
 - `position`：列内排序值，由服务端维护。
 - `parent`：嵌套时返回 `{id, number, title, archived_at}`。
+- `project`：每张任务都属于一个项目，随任务返回 `{id, name, color}`。
 - `subtask_progress`：只统计直接、未归档子任务。
 - `revision`：每次写入递增，用于乐观并发。
 
@@ -215,6 +222,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | `status` | 逗号分隔 | 命中任一状态即可 |
 | `priority` | 逗号分隔 | 命中任一优先级即可 |
 | `label_id` | 逗号分隔 UUID | 带任一标签即可 |
+| `project_id` | 逗号分隔 | 属于任一所列项目即可 |
 | `q` | string | 标题 + 描述的大小写不敏感子串，≤200 字符 |
 | `sort` | enum | `board`（默认）、`number`、`title`、`status`、`priority`、`due_date`、`created_at`、`updated_at` |
 | `order` | enum | `asc`（默认）、`desc` |
@@ -234,12 +242,13 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
   "priority": "可选，默认 none",
   "due_date": "可选，YYYY-MM-DD 或 null",
   "label_ids": ["可选，标签 UUID"],
-  "parent_id": "可选，父任务 UUID 或 null"
+  "parent_id": "可选，父任务 UUID 或 null",
+  "project_id": "可选，项目 ID；省略时归入默认项目"
 }
 ```
 
 成功返回 `201` 和任务对象。新任务插入目标列顶部。`label_ids` 中的未知标签、
-`parent_id` 的未知/成环引用返回 `422`。
+`parent_id` 的未知/成环引用、`project_id` 的未知项目返回 `422`。
 
 ### 5.4 详情 `GET /api/issues/{id}`
 
@@ -257,6 +266,7 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 | `due_date` | 是 | `YYYY-MM-DD`；`null` 清空 |
 | `label_ids` | 是 | 全量替换；`null` 或 `[]` 清空 |
 | `parent_id` | 是 | `null` 变为顶层任务 |
+| `project_id` | 否 | 项目 ID；`null` → `required`，未知项目 → `unknown` |
 | `status` | — | **不接受**，出现即 `422 {"status":"not_allowed"}`，改状态请用 `/move` |
 | `expected_revision` | — | 与当前值不符 → `409 revision_conflict` |
 
@@ -343,6 +353,33 @@ X-Tenant-ID: 00000000-0000-0000-0000-000000000001
 `outcome` 为 `updated` / `unchanged` / `skipped`。`skipped` 的 `code` 可能是
 `not_found`、`revision_conflict`、`position_conflict`、`<字段错误>_<字段名>`（如
 `unknown_status`）、`internal` 或 `failed`。
+
+### 5.10 项目 `GET/POST /api/projects`
+
+每张任务都属于一个项目。项目用于区分、筛选和分组卡片；每个租户有且仅有一个
+默认项目（`is_default: true`），未指定项目的卡片归入默认项目，默认项目不能删除。
+
+项目对象：
+
+```json
+{
+  "id": "default-00000000-0000-0000-0000-000000000001",
+  "tenant_id": "00000000-0000-0000-0000-000000000001",
+  "name": "默认项目",
+  "color": "#64748b",
+  "is_default": true,
+  "created_at": "2026-12-09T00:00:00Z"
+}
+```
+
+| 方法 | 路径 | 请求体 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/projects` | — | `{items, total}`，默认项目在前 |
+| POST | `/api/projects` | `{name, color?}` | `201`；名称租户内唯一；省略颜色时从调色板分配；租户的第一个项目自动成为默认项目 |
+| PATCH | `/api/projects/{id}` | `{name?, color?}` | 只改出现的字段；`null` → `not_nullable` |
+| DELETE | `/api/projects/{id}` | — | 返回被删除的项目；默认项目 → `409 project_default`；仍有任务（含已归档）→ `409 project_in_use` |
+
+约束：名称去空格后 1–60 字符；颜色必须是 `#RRGGBB`。
 
 ## 6. 标签（Label）
 

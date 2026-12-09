@@ -132,6 +132,7 @@ function parseStoredView(value: unknown): StoredView | null {
       status: readStringList(rawFilter.status),
       priority: readStringList(rawFilter.priority),
       label_id: readStringList(rawFilter.label_id),
+      project_id: readStringList(rawFilter.project_id),
       q: typeof rawFilter.q === "string" ? rawFilter.q : "",
     }),
     display: {

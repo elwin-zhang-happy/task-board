@@ -435,6 +435,7 @@ mod tests {
             "issue_label",
             "issue_number_counter",
             "label",
+            "project",
             "status_def",
             "tenant",
         ] {
@@ -594,6 +595,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_migration_backfills_existing_issues() {
+        use crate::platform::tenant::LOCAL_TENANT_ID;
+
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let migrations_dir = temp_dir.path().join("migrations");
+        fs::create_dir_all(&migrations_dir).expect("migrations directory should be created");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in fs::read_dir(&source).expect("bundled migrations should be readable") {
+            let entry = entry.expect("migration entry should be readable");
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("0010") {
+                continue;
+            }
+            fs::copy(entry.path(), migrations_dir.join(&name))
+                .expect("prior migration should be copied");
+        }
+
+        let database_path = temp_dir.path().join("lighthouse-task-board.db");
+        let database_url = format!("sqlite://{}", database_path.display());
+        let before = Migrator::new(migrations_dir.clone())
+            .await
+            .expect("pre-project migrator should build");
+        let pool = initialize_database_with_migrator(&database_url, &before)
+            .await
+            .expect("pre-project database should initialize");
+
+        query(
+            "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
+             VALUES ('legacy', ?1, 1, 'Legacy card', 'backlog', 1024, ?2, ?2)",
+        )
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind("2026-12-01T00:00:00Z")
+        .execute(&pool)
+        .await
+        .expect("pre-project schema accepts an issue without project_id");
+        pool.close().await;
+
+        fs::copy(
+            source.join("0010_project.sql"),
+            migrations_dir.join("0010_project.sql"),
+        )
+        .expect("project migration should be copied");
+        let after = Migrator::new(migrations_dir)
+            .await
+            .expect("post-project migrator should build");
+        let pool = initialize_database_with_migrator(&database_url, &after)
+            .await
+            .expect("project migration should apply");
+
+        let project_id: String = query_scalar("SELECT project_id FROM issue WHERE id = 'legacy'")
+            .fetch_one(&pool)
+            .await
+            .expect("legacy issue should keep its project");
+        assert_eq!(project_id, format!("default-{LOCAL_TENANT_ID}"));
+
+        let default_count: i64 =
+            query_scalar("SELECT COUNT(*) FROM project WHERE tenant_id = ?1 AND is_default = 1")
+                .bind(LOCAL_TENANT_ID.to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("default project should be countable");
+        assert_eq!(default_count, 1);
+
+        let unassigned = query(
+            "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
+             VALUES ('no-project', ?1, 2, 'No project', 'backlog', 2048, ?2, ?2)",
+        )
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind("2026-12-09T00:00:00Z")
+        .execute(&pool)
+        .await;
+        assert!(
+            unassigned.is_err(),
+            "the project guard must reject an issue without a project"
+        );
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn write_transaction_rolls_back_on_error() {
         let (_temp_dir, _database_path, pool) = create_database().await;
 
@@ -637,6 +718,16 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("tenant should be inserted");
+            query(
+                "INSERT OR IGNORE INTO project (id, tenant_id, name, color, is_default, created_at)
+                 VALUES (?1, ?2, 'Default', '#64748b', 1, ?3)",
+            )
+            .bind(format!("default-{tenant}"))
+            .bind(tenant)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("project should be inserted");
         }
 
         for (id, tenant, number) in [
@@ -644,12 +735,13 @@ mod tests {
             ("issue-2", "00000000-0000-0000-0000-000000000002", 1),
         ] {
             query(
-                "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?4)",
+                "INSERT INTO issue (id, tenant_id, number, title, status, position, project_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?5, ?5)",
             )
             .bind(id)
             .bind(tenant)
             .bind(number)
+            .bind(format!("default-{tenant}"))
             .bind(now)
             .execute(&pool)
             .await
@@ -706,6 +798,16 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("tenant should be inserted");
+            query(
+                "INSERT OR IGNORE INTO project (id, tenant_id, name, color, is_default, created_at)
+                 VALUES (?1, ?2, 'Default', '#64748b', 1, ?3)",
+            )
+            .bind(format!("default-{tenant}"))
+            .bind(tenant)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("project should be inserted");
         }
 
         for (id, tenant, number) in [
@@ -714,12 +816,13 @@ mod tests {
             ("issue-3", "00000000-0000-0000-0000-000000000001", 2),
         ] {
             query(
-                "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?4)",
+                "INSERT INTO issue (id, tenant_id, number, title, status, position, project_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?5, ?5)",
             )
             .bind(id)
             .bind(tenant)
             .bind(number)
+            .bind(format!("default-{tenant}"))
             .bind(now)
             .execute(&pool)
             .await
@@ -737,9 +840,9 @@ mod tests {
         assert!(self_parent.is_err(), "an issue cannot parent itself");
 
         let inserted_with_foreign_parent = query(
-            "INSERT INTO issue (id, tenant_id, number, title, status, position, parent_id, created_at, updated_at)
+            "INSERT INTO issue (id, tenant_id, number, title, status, position, parent_id, project_id, created_at, updated_at)
              VALUES ('issue-4', '00000000-0000-0000-0000-000000000001', 3, 'Test issue',
-                     'backlog', 2048, 'issue-2', ?1, ?1)",
+                     'backlog', 2048, 'issue-2', 'default-00000000-0000-0000-0000-000000000001', ?1, ?1)",
         )
         .bind(now)
         .execute(&pool)
@@ -771,16 +874,27 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("tenant should be inserted");
+            query(
+                "INSERT OR IGNORE INTO project (id, tenant_id, name, color, is_default, created_at)
+                 VALUES (?1, ?2, 'Default', '#64748b', 1, ?3)",
+            )
+            .bind(format!("default-{tenant}"))
+            .bind(tenant)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("project should be inserted");
         }
 
         for (id, tenant, number) in [("issue-1", tenant_one, 1), ("issue-2", tenant_two, 1)] {
             query(
-                "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?4)",
+                "INSERT INTO issue (id, tenant_id, number, title, status, position, project_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'Test issue', 'backlog', 1024, ?4, ?5, ?5)",
             )
             .bind(id)
             .bind(tenant)
             .bind(number)
+            .bind(format!("default-{tenant}"))
             .bind(now)
             .execute(&pool)
             .await

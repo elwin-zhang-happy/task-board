@@ -33,6 +33,8 @@ export interface IssueFilters {
   priority?: string[];
   /** Label UUIDs; issues carrying any listed label match. */
   label_id?: string[];
+  /** Project ids; issues in any listed project match. */
+  project_id?: string[];
   /** Case-insensitive keyword over title and description. */
   q?: string;
   /** Whitelisted sort column; absent keeps the board order. */
@@ -51,6 +53,8 @@ export interface CreateIssueInput {
   label_ids?: string[];
   /** Nest the new issue under this parent. */
   parent_id?: string | null;
+  /** Project assignment; omitted uses the tenant's default project. */
+  project_id?: string | null;
 }
 
 /** Body accepted by `PATCH /api/issues/{id}`; absent fields stay unchanged. */
@@ -62,6 +66,8 @@ export interface UpdateIssueInput {
   label_ids?: string[] | null;
   /** New parent; `null` makes the issue top-level. */
   parent_id?: string | null;
+  /** New project; `null` is rejected because every card belongs to one. */
+  project_id?: string;
   expected_revision?: number;
 }
 
@@ -80,6 +86,7 @@ export function toIssueQuery(filters: IssueFilters): string {
     ["status", filters.status],
     ["priority", filters.priority],
     ["label_id", filters.label_id],
+    ["project_id", filters.project_id],
   ] as const) {
     if (values && values.length > 0) {
       params.set(name, values.join(","));

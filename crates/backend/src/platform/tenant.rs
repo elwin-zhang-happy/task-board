@@ -284,8 +284,17 @@ mod tests {
             .await
             .expect("other tenant should be inserted");
         query(
-            "INSERT INTO issue (id, tenant_id, number, title, status, position, created_at, updated_at)
-             VALUES ('other-issue', '00000000-0000-0000-0000-000000000002', 1, 'Other issue', 'backlog', 1024, ?1, ?1)",
+            "INSERT INTO project (id, tenant_id, name, color, is_default, created_at)
+             VALUES ('project-other', '00000000-0000-0000-0000-000000000002', 'Other',
+                     '#64748b', 1, ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("other tenant project should be inserted");
+        query(
+            "INSERT INTO issue (id, tenant_id, number, title, status, position, project_id, created_at, updated_at)
+             VALUES ('other-issue', '00000000-0000-0000-0000-000000000002', 1, 'Other issue', 'backlog', 1024, 'project-other', ?1, ?1)",
         )
         .bind(now)
         .execute(&pool)

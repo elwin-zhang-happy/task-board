@@ -92,7 +92,8 @@ EOF
 ```
 
 `--status` 默认 `todo`（待开始），排期前用 `backlog`；`--label` 可重复，接受标签
-名或 UUID；`--parent` 建子任务。已有同标题未归档卡片时默认拒绝（best-effort 去重），
+名或 UUID；`--parent` 建子任务；`--project` 接受项目名或 ID，省略时归入默认项目。
+每张卡片都属于一个项目；不确定归属时先 `GET projects` 或直接省略。已有同标题未归档卡片时默认拒绝（best-effort 去重），
 确需重复加 `--allow-duplicate`。
 
 ## 状态流转

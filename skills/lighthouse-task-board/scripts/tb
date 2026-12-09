@@ -684,6 +684,23 @@ def resolve_label(value: str) -> str:
     die(f"找不到标签 {cleaned!r}。现有标签：{names}", 2)
 
 
+def resolve_project(value: str) -> str:
+    """Resolves a project name or id; every card belongs to one."""
+    cleaned = str(value).strip()
+    if not cleaned:
+        die("项目名不能为空。", 2)
+    page = api("GET", "/api/projects")
+    projects = page.get("items", [])
+    for project in projects:
+        if project.get("id") == cleaned:
+            return cleaned
+    for project in projects:
+        if project["name"].strip().lower() == cleaned.lower():
+            return project["id"]
+    names = ", ".join(project["name"] for project in projects) or "(无)"
+    die(f"找不到项目 {cleaned!r}。现有项目：{names}", 2)
+
+
 def read_text(spec: str | None) -> str:
     if spec is None or spec == "-":
         if sys.stdin.isatty():
@@ -740,9 +757,11 @@ def enforce_description(description: str, allow_missing: bool) -> None:
 
 
 def card_line(issue: dict[str, Any]) -> str:
+    project = issue.get("project") or {}
+    prefix = f"[{project['name']}] " if project.get("name") else ""
     return (
         f"#{issue['number']:<4} {status_label(issue['status']):<18} "
-        f"{issue.get('priority', 'none'):<7} {issue['title']}"
+        f"{issue.get('priority', 'none'):<7} {prefix}{issue['title']}"
     )
 
 
@@ -855,6 +874,8 @@ def cmd_ls(args: argparse.Namespace) -> None:
         params["include_archived"] = "true"
     if args.status and args.status not in ("all", "*"):
         params["status"] = resolve_status(args.status)
+    if args.project:
+        params["project_id"] = resolve_project(args.project)
     page = api("GET", "/api/issues?" + urllib.parse.urlencode(params))
     if args.json:
         dump(page)
@@ -876,6 +897,9 @@ def print_issue(
         f"状态: {status_label(issue['status'])}    优先级: {issue.get('priority', 'none')}"
         f"    到期: {issue.get('due_date') or '-'}"
     )
+    project = issue.get("project") or {}
+    if project.get("name"):
+        print(f"项目: {project['name']}")
     print(f"ID: {issue['id']}    revision: {issue.get('revision', 0)}")
     labels = ", ".join(label["name"] for label in issue.get("labels", [])) or "-"
     print(f"标签: {labels}")
@@ -952,6 +976,8 @@ def cmd_add(args: argparse.Namespace) -> None:
         body["label_ids"] = [resolve_label(value) for value in args.label]
     if args.parent:
         body["parent_id"] = resolve_card(args.parent).id
+    if args.project:
+        body["project_id"] = resolve_project(args.project)
 
     issue = api("POST", "/api/issues", body)
     if args.json:
@@ -1127,6 +1153,7 @@ def build_parser() -> argparse.ArgumentParser:
     ls = subparsers.add_parser("ls", help="列出卡片")
     ls.add_argument("status", nargs="?", help="状态 key 或中文名（默认全部未归档）")
     ls.add_argument("--all", action="store_true", help="包含已归档")
+    ls.add_argument("--project", help="项目名或 ID")
     ls.add_argument("--limit", type=int, default=2000)
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(func=cmd_ls)
@@ -1154,6 +1181,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--due-date", dest="due_date")
     add.add_argument("--label", action="append", help="标签名或 UUID，可重复")
     add.add_argument("--parent", help="父卡片引用（" + CARD_HELP + "）")
+    add.add_argument("--project", help="项目名或 ID（省略时使用默认项目）")
     add.add_argument(
         "--allow-missing-acceptance",
         action="store_true",

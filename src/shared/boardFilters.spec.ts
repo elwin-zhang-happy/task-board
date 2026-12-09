@@ -16,13 +16,14 @@ import {
 describe("board filters", () => {
   it("parses comma-separated and repeated parameters", () => {
     const filter = parseFilter(
-      "?status=backlog,%20todo&status=done&priority=high&label_id=a,b&q=%20登录%20",
+      "?status=backlog,%20todo&status=done&priority=high&label_id=a,b&project_id=p1,p2&q=%20登录%20",
     );
 
     expect(filter).toEqual({
       status: ["backlog", "todo", "done"],
       priority: ["high"],
       label_id: ["a", "b"],
+      project_id: ["p1", "p2"],
       q: "登录",
     });
   });
@@ -36,11 +37,13 @@ describe("board filters", () => {
       status: ["todo"],
       priority: [],
       label_id: ["label-1"],
+      project_id: ["project-1"],
       q: "   ",
     });
 
     expect(params.get("status")).toBe("todo");
     expect(params.get("label_id")).toBe("label-1");
+    expect(params.get("project_id")).toBe("project-1");
     expect(params.has("priority")).toBe(false);
     expect(params.has("q")).toBe(false);
   });
@@ -58,7 +61,13 @@ describe("board filters", () => {
 
   it("converts to API filters and drops empty values", () => {
     expect(
-      toIssueFilters({ status: ["todo"], priority: [], label_id: [], q: "  " }),
+      toIssueFilters({
+        status: ["todo"],
+        priority: [],
+        label_id: [],
+        project_id: [],
+        q: "  ",
+      }),
     ).toEqual({ status: ["todo"] });
     expect(toIssueFilters({ ...emptyFilter(), q: "  登录  " })).toEqual({ q: "登录" });
   });
@@ -76,14 +85,20 @@ describe("board filters", () => {
   it("compares filters by selected values regardless of order", () => {
     expect(
       filtersEqual(
-        { status: ["a", "b"], priority: [], label_id: [], q: "" },
-        { status: ["b", "a"], priority: [], label_id: [], q: " " },
+        { status: ["a", "b"], priority: [], label_id: [], project_id: [], q: "" },
+        { status: ["b", "a"], priority: [], label_id: [], project_id: [], q: " " },
       ),
     ).toBe(true);
     expect(
       filtersEqual(
         { ...emptyFilter(), status: ["a"] },
         { ...emptyFilter(), status: ["b"] },
+      ),
+    ).toBe(false);
+    expect(
+      filtersEqual(
+        { ...emptyFilter(), project_id: ["p1"] },
+        { ...emptyFilter(), project_id: ["p2"] },
       ),
     ).toBe(false);
   });
@@ -93,6 +108,7 @@ describe("board filters", () => {
       status: ["todo"],
       priority: [],
       label_id: [],
+      project_id: [],
       q: "登录 ",
     });
   });
