@@ -1,9 +1,8 @@
 # tb 调用契约
 
 本文件是 agent 与看板客户端之间的契约：`SKILL.md` 说“做什么”，本文件说
-“输入输出、失败语义、资源与权限边界”。客户端有两个等价入口：MCP 工具
-（`scripts/board_mcp.py`）和 CLI `python3 scripts/tb`；MCP 层只做转发，规则都在
-`tb` 里。
+“输入输出、失败语义、资源与权限边界”。客户端只有一个入口：CLI
+`python scripts/tb`（macOS/Linux 可用 `python3`）。业务规则全部实现在 `tb` 里。
 
 agent 不直接请求 HTTP。不要用 curl、fetch 或任何 HTTP 客户端直接请求 API；
 `reference.md` 和 `docs/http-api.md` 里的 HTTP 字段与示例用于阅读和排障，不是
@@ -14,16 +13,19 @@ agent 的调用方式。
 | 层 | 职责 | 本实现 |
 | --- | --- | --- |
 | 技能 | 能力描述、参数与返回、错误语义 | `SKILL.md`、本文件、`reference.md` |
-| MCP 适配层 | 把同一组能力暴露为 MCP 工具；在客户端命令沙箱之外运行 | `scripts/board_mcp.py`（Python 3 stdlib，stdio） |
 | 脚本 | 一次性执行，执行完退出；业务约束的唯一实现 | `scripts/tb`（Python 3 stdlib） |
 | HTTP 服务 | 常驻、共享状态、并发与持久化 | `crates/backend`（Axum + SQLite） |
 
-MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不缓存业务状态，也不实现
-任何规则。`tb` 不派生子进程、不写临时文件。
+本 skill 不提供 MCP 适配层：能力只通过 `scripts/tb` 暴露，调用方式由 `SKILL.md`
+说明。这样不向 agent 上下文注入工具定义，任何能跑 shell 的客户端都能直接使用。
+如果某个客户端确实需要 MCP，应把它当作客户端侧的薄包装（转发到 `scripts/tb`），
+不要复制业务规则；不要在仓库里恢复 MCP server。
+
+`tb` 每次调用启动一个短命进程：不驻留、不缓存业务状态、不派生子进程、不写临时文件。
 
 ## 命令契约
 
-以下命令都指 `python3 scripts/tb <子命令>`。
+以下命令都指 `python scripts/tb <子命令>`；没有 `python` 命令的环境用 `python3`。
 
 ### 通用调用
 
@@ -42,7 +44,7 @@ MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不�
 
 需要让 agent 继续某张卡已有会话时，用通用调用 `POST runs/<id>/follow-up`
 （body `{"message":"..."}`）；它和触发运行一样只是排队，同一张卡同一时间只允许
-一个活动运行，不能向正在运行的会话插话。`tb` 没有专用子命令，MCP 用 `api` 工具调用。
+一个活动运行，不能向正在运行的会话插话。`tb` 没有专用子命令。
 
 ### 卡片工作流
 
@@ -69,33 +71,8 @@ MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不�
 单卡详情；`show --comments` 仍需一次评论请求。
 
 所有 `--json` 输出直接透传服务端 JSON（字段见 `reference.md`），不额外包信封；
-文本输出是人类可读摘要，受 1 MiB 上限约束。
-
-## MCP 适配层
-
-`scripts/board_mcp.py` 是 stdio MCP server，把同一组能力暴露为工具。它不实现
-业务规则：每个工具调用转发到 `scripts/tb`，因此建卡规范、归档限制、标题片段解析
-和错误语义与 CLI 完全一致。
-
-| 工具 | 转发到 |
-| --- | --- |
-| `show` | `tb show <card> [--comments]` |
-| `ls` | `tb ls [status] [--project P] [--limit N] [--all]` |
-| `find` | `tb find <query> [--limit N] [--full] [--fts]` |
-| `add` | `tb add --title … --desc-file -`（描述走 stdin） |
-| `move` | `tb move <card> <status>` |
-| `comment` | `tb comment <card> --file -`（正文走 stdin） |
-| `edit` | `tb edit <card> …`（描述走 stdin） |
-| `api` | `tb GET/POST/PATCH/DELETE <path> [body]` |
-| `doctor` | `tb doctor` |
-
-成功时工具返回 `tb` 的 stdout（受 1 MiB 上限约束）；失败时返回
-`{"isError": true}`，正文是 `tb` 的 stderr（含 HTTP 错误码和 `request_id`）。
-工具的退出码不会暴露给 agent，失败信息以正文为准。
-
-MCP 进程由客户端在命令沙箱之外拉起，所以回环 HTTP 不受沙箱网络限制；这是它相对
-CLI 的主要价值。仓库根目录的 `.mcp.json` 注册该 server；其他客户端按各自的 MCP
-配置方式登记 `scripts/board_mcp.py` 即可。
+文本输出是人类可读摘要，受 1 MiB 上限约束，并固定以 UTF-8 写出（Windows 的 GBK
+控制台不会把中文变成乱码）。
 
 ## 退出码
 
@@ -155,6 +132,9 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 - **不调用 shell**：脚本没有 `subprocess`、`os.system`、`eval`、`exec`，
   不存在命令拼接面。
 - token 只在请求头里出现；`doctor` / `config` 只显示前 4 位。
+- **命令行沙箱**：部分客户端会阻止 Bash/命令工具连本机回环端口。此时在客户端
+  放行回环（Claude Code：`sandbox.network.allowLocalBinding: true`），否则 `tb`
+  无法访问看板。这是 CLI 方案唯一的运行前提。
 
 ## 幂等与并发
 
@@ -180,7 +160,7 @@ HTTP 错误码（401/404/409/422/500）见 `reference.md`；错误体里的
 
 ## 不在本 skill 范围
 
-- **其他 MCP 实现**：MCP 适配层已随 skill 提供（`scripts/board_mcp.py`，转发到
-  `scripts/tb`）；不要另写一套业务逻辑，也不要为了 MCP 去改 HTTP 接口。
+- **MCP 适配层**：不提供。客户端需要时自行包装 `scripts/tb`，不要在本仓库恢复
+  MCP server，也不要为了接入去改 HTTP 接口。
 - **通用脚本执行器**：本 skill 不执行任意命令，只调用固定的 HTTP 接口。
-- **长驻与缓存**：脚本和 MCP 层都不驻留业务状态；需要缓存或连接复用时放到 HTTP 服务层。
+- **长驻与缓存**：脚本不驻留业务状态；需要缓存或连接复用时放到 HTTP 服务层。
