@@ -29,7 +29,8 @@ PRIORITIES = ["urgent", "high", "medium", "low", "none"]
 INSTRUCTIONS = (
     "取卡直接调用 show：card 接受编号、#编号、UUID 或标题片段，comments=true 时"
     "连同评论返回。写卡前先 show；状态只能通过 move 修改；建卡描述必须包含背景、"
-    "目标、实现步骤、基线和验收标准。不要归档或删除卡片。"
+    "目标、实现步骤、基线和验收标准。每张卡属于一个项目，add 可用 project 指定"
+    "项目名或 ID，省略时归入默认项目。不要归档或删除卡片。"
 )
 
 TOOLS: list[dict[str, Any]] = [
@@ -66,6 +67,10 @@ TOOLS: list[dict[str, Any]] = [
                 "status": {
                     "type": "string",
                     "description": "状态 key 或中文名；传 all 表示包含已归档",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "只列某个项目的卡片：项目名或项目 ID",
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
                 "all": {"type": "boolean", "description": "包含已归档卡片"},
@@ -119,6 +124,10 @@ TOOLS: list[dict[str, Any]] = [
                 "parent": {
                     "type": "string",
                     "description": "父卡片引用（编号、UUID 或标题片段）",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "项目名或项目 ID；省略时归入默认项目",
                 },
                 "allow_duplicate": {
                     "type": "boolean",
@@ -277,6 +286,9 @@ def _build_ls(args: dict[str, Any]) -> tuple[list[str], str | None]:
         argv.append(status)
     if status in ("all", "*") or _bool(args, "all"):
         argv.append("--all")
+    project = _text(args, "project")
+    if project:
+        argv += ["--project", project]
     limit = _int(args, "limit", low=1, high=2000)
     if limit is not None:
         argv += ["--limit", str(limit)]
@@ -319,6 +331,9 @@ def _build_add(args: dict[str, Any]) -> tuple[list[str], str | None]:
     parent = _text(args, "parent")
     if parent:
         argv += ["--parent", parent]
+    project = _text(args, "project")
+    if project:
+        argv += ["--project", project]
     if _bool(args, "allow_duplicate"):
         argv.append("--allow-duplicate")
     if _bool(args, "allow_missing_acceptance"):

@@ -101,7 +101,7 @@ impl ClaudeRuntime {
         Some(self.worktrees.gc(age).await)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_kill_grace(mut self, grace: Duration) -> Self {
         self.kill_grace = grace;
         self

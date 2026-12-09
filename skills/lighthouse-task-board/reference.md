@@ -76,6 +76,8 @@ Issue object:
   "position": 1024.0,
   "parent_id": null,
   "parent": null,
+  "project_id": "default-00000000-0000-0000-0000-000000000001",
+  "project": {"id": "default-...", "name": "默认项目", "color": "#64748b"},
   "subtask_progress": {"total": 0, "completed": 0},
   "revision": 3,
   "labels": [{"id": "...", "name": "bug", "color": "#ef4444"}],
@@ -85,8 +87,9 @@ Issue object:
 }
 ```
 
-`parent` is `{id, number, title, archived_at}` when nested. `revision` increments
-on every write — the optimistic-concurrency guard.
+`parent` is `{id, number, title, archived_at}` when nested. `project` is always
+present: every issue belongs to exactly one project. `revision` increments on
+every write — the optimistic-concurrency guard.
 
 ### `GET /api/issues`
 
@@ -98,6 +101,7 @@ Query parameters:
 | `status` | csv | any of the listed statuses matches |
 | `priority` | csv | any of the listed priorities matches |
 | `label_id` | csv | UUIDs; issues carrying any listed label match |
+| `project_id` | csv | project ids; issues in any listed project match |
 | `q` | string | case-insensitive substring over title + description, ≤200 chars |
 | `sort` | enum | `board` (default), `number`, `title`, `status`, `priority`, `due_date`, `created_at`, `updated_at` |
 | `order` | enum | `asc` (default), `desc` |
@@ -118,12 +122,14 @@ Unknown status → `422 {"fields":{"status":"unknown"}}`.
   "priority": "none (default)",
   "due_date": "YYYY-MM-DD or null",
   "label_ids": ["..."],
-  "parent_id": "uuid or null"
+  "parent_id": "uuid or null",
+  "project_id": "project id; omitted uses the tenant's default project"
 }
 ```
 
 `201 Created` with the Issue. New issues go to the bottom of their column.
 `parent_id` must exist, be top-level-neutral (no cycles), and is validated.
+`project_id` must name a project of the tenant.
 
 ### `GET /api/issues/{id}`
 
@@ -141,6 +147,7 @@ Partial update; absent fields stay unchanged.
 | `due_date` | yes | `YYYY-MM-DD`; `null` clears |
 | `label_ids` | yes | full replacement set; `null` or `[]` clears |
 | `parent_id` | yes | `null` detaches to top level |
+| `project_id` | no | project id; `null` → `required`, unknown → `unknown` |
 | `status` | — | **rejected whenever present** (use `/move`); `422 {"status":"not_allowed"}` |
 | `expected_revision` | — | `409 revision_conflict` on mismatch |
 
@@ -234,6 +241,22 @@ tenant and ≤40 chars; colors are `#RRGGBB`.
 | POST | `/api/labels` | `{name, color}` | `201` Label; duplicate name → `422 {"name":"duplicate"}` |
 | PATCH | `/api/labels/{id}` | `{name?, color?}` | Label; `null` → `not_nullable` |
 | DELETE | `/api/labels/{id}` | — | the deleted Label; issue associations cascade |
+
+## Projects
+
+Project object: `{id, tenant_id, name, color, is_default, created_at}`. Names
+are unique per tenant and 1–60 chars; colors are `#RRGGBB` (a palette color is
+assigned when omitted). Every issue belongs to exactly one project. The
+tenant's default project (`is_default: true`) receives issues created without
+`project_id` and cannot be deleted; a tenant always has exactly one.
+
+| Method | Path | Body | Result |
+| --- | --- | --- | --- |
+| GET | `/api/projects` | — | `{items, total}`, default first |
+| GET | `/api/projects/{id}` | — | Project; `404` otherwise |
+| POST | `/api/projects` | `{name, color?}` | `201` Project; first project of a tenant becomes default |
+| PATCH | `/api/projects/{id}` | `{name?, color?}` | Project; `null` → `not_nullable`, duplicate name → `422 {"name":"duplicate"}` |
+| DELETE | `/api/projects/{id}` | — | the deleted Project; `409 project_default` for the default, `409 project_in_use` while any issue (archived included) references it |
 
 ## Comments
 

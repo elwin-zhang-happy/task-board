@@ -6,5 +6,6 @@ pub mod comments;
 pub mod issues;
 pub mod labels;
 pub mod meta;
+pub mod projects;
 pub mod runs;
 pub mod search;

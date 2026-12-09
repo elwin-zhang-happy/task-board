@@ -38,6 +38,8 @@ function makeIssue(id: string, status: string, priority = "none"): Issue {
     position: 1024,
     parent_id: null,
     parent: null,
+    project_id: "project-1",
+    project: { id: "project-1", name: "项目", color: "#3b82f6" },
     subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],
@@ -77,7 +79,8 @@ describe("table preferences", () => {
       order: "desc",
     });
     expect(parseTableGrouping("status")).toBe("status");
-    expect(parseTableGrouping("project")).toBe("none");
+    expect(parseTableGrouping("project")).toBe("project");
+    expect(parseTableGrouping("nope")).toBe("none");
     expect(parseLayout("table")).toBe("table");
     expect(parseLayout("gantt")).toBe("board");
   });
@@ -112,6 +115,36 @@ describe("grouping and selection", () => {
       "c",
       "d",
     ]);
+  });
+
+  it("groups by project in project order", () => {
+    const projects = [
+      {
+        id: "project-1",
+        tenant_id: "tenant",
+        name: "Alpha",
+        color: "#123456",
+        is_default: true,
+        created_at: "2026-12-09T00:00:00Z",
+      },
+      {
+        id: "project-2",
+        tenant_id: "tenant",
+        name: "Beta",
+        color: "#654321",
+        is_default: false,
+        created_at: "2026-12-09T00:00:00Z",
+      },
+    ];
+    const mixed = [
+      makeIssue("a", "todo"),
+      { ...makeIssue("b", "backlog"), project_id: "project-2" },
+    ];
+
+    const groups = groupIssues(mixed, "project", STATUSES, PRIORITIES, projects);
+    expect(groups.map((group) => group.key)).toEqual(["project-1", "project-2"]);
+    expect(groups.map((group) => group.label)).toEqual(["Alpha", "Beta"]);
+    expect(groups[1].issues.map((issue) => issue.id)).toEqual(["b"]);
   });
 
   it("returns no groups for an empty table", () => {

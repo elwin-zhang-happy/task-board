@@ -39,8 +39,22 @@ import {
   type UpdateLabelInput,
 } from "../../api/labels";
 import { getHealth, getMeta } from "../../api/meta";
+import {
+  createProject as createProjectApi,
+  deleteProject as deleteProjectApi,
+  listProjects,
+  updateProject as updateProjectApi,
+  type CreateProjectInput,
+  type UpdateProjectInput,
+} from "../../api/projects";
 import { newRequestId } from "../../api/requestId";
-import type { CommentList, Issue, Label, StatusDefinition } from "../../api/schemas";
+import type {
+  CommentList,
+  Issue,
+  Label,
+  Project,
+  StatusDefinition,
+} from "../../api/schemas";
 import { useUiStore } from "../../stores/ui";
 import type { DraftPatch as IssueDraftPatch } from "../issue/useIssueDraft";
 import {
@@ -206,6 +220,15 @@ export function useBoard() {
     staleTime: 5 * 60_000,
   });
 
+  const projectsQuery = useQuery({
+    queryKey: computed(() => keys.projects(tenantId.value)),
+    queryFn: ({ signal }) => listProjects({ signal }),
+    enabled: configReady,
+    retry: 1,
+    retryDelay: 500,
+    staleTime: 5 * 60_000,
+  });
+
   const openIssueId = computed(() => ui.openIssueId);
   // Direct subtasks of the open issue; the panel is the only consumer, so the
   // query waits until one is open.
@@ -246,6 +269,11 @@ export function useBoard() {
   );
   const issues = computed(() => issuesQuery.data.value?.items ?? []);
   const labels = computed<Label[]>(() => labelsQuery.data.value?.items ?? []);
+  const projects = computed<Project[]>(() => projectsQuery.data.value?.items ?? []);
+  /** Default destination for cards created without a project in view. */
+  const defaultProject = computed<Project | undefined>(
+    () => projects.value.find((project) => project.is_default) ?? projects.value[0],
+  );
   const allColumnKeys = computed(() => statuses.value.map((status) => status.key));
   /** Built-in views first, then views saved on this machine. */
   const views = computed<SavedView[]>(() => [
@@ -281,7 +309,13 @@ export function useBoard() {
   /** Table rows in rendered group/row order. */
   const tableRows = computed(() =>
     flattenGroups(
-      groupIssues(issues.value, ui.tableGrouping, statuses.value, priorities.value),
+      groupIssues(
+        issues.value,
+        ui.tableGrouping,
+        statuses.value,
+        priorities.value,
+        projects.value,
+      ),
     ),
   );
   /** Rows the `J`/`K` keyboard navigation walks in the active layout. */
@@ -498,7 +532,11 @@ export function useBoard() {
     ui.startEdit(issue.id);
   }
 
-  async function submitCreate(columnKey: string, title: string): Promise<void> {
+  async function submitCreate(
+    columnKey: string,
+    title: string,
+    projectId?: string,
+  ): Promise<void> {
     if (creating.value) {
       return;
     }
@@ -506,32 +544,64 @@ export function useBoard() {
     creating.value = true;
     createErrors.value = {};
     const queryKey = keys.issues(tenantId.value, issueFilters.value);
-    const placeholder = buildPlaceholder(
-      queryClient,
-      tenantId.value,
-      issueFilters.value,
-      columnKey,
-      title,
-    );
+    // The creator's selection wins; otherwise the card follows the visible
+    // project when the board is filtered to exactly one, else the default.
+    const project =
+      projects.value.find((item) => item.id === projectId) ??
+      (ui.filter.project_id.length === 1
+        ? projects.value.find((item) => item.id === ui.filter.project_id[0])
+        : undefined) ??
+      defaultProject.value;
+    const projectFilter = issueFilters.value.project_id;
+    const matchesFilter =
+      projectFilter === undefined ||
+      projectFilter.length === 0 ||
+      (project !== undefined && projectFilter.includes(project.id));
+    const placeholder = matchesFilter
+      ? buildPlaceholder(
+          queryClient,
+          tenantId.value,
+          issueFilters.value,
+          columnKey,
+          title,
+          project,
+        )
+      : null;
 
-    queryClient.setQueryData(queryKey, (previous: IssueListCache | undefined) => {
-      if (!previous) {
-        return previous;
-      }
-      return {
-        ...previous,
-        items: sortByPosition([...previous.items, placeholder]),
-        total: previous.total + 1,
-      };
-    });
+    if (placeholder) {
+      queryClient.setQueryData(queryKey, (previous: IssueListCache | undefined) => {
+        if (!previous) {
+          return previous;
+        }
+        return {
+          ...previous,
+          items: sortByPosition([...previous.items, placeholder]),
+          total: previous.total + 1,
+        };
+      });
+    }
 
     try {
-      const created = await createIssue({ title, status: columnKey });
-      replaceCachePlaceholder(queryClient, tenantId.value, queryKey, placeholder.id, created);
+      const created = await createIssue({
+        title,
+        status: columnKey,
+        ...(project ? { project_id: project.id } : {}),
+      });
+      if (placeholder) {
+        replaceCachePlaceholder(
+          queryClient,
+          tenantId.value,
+          queryKey,
+          placeholder.id,
+          created,
+        );
+      }
       ui.stopCreate();
       void reconcile();
     } catch (error) {
-      removeCacheIssue(queryClient, tenantId.value, queryKey, placeholder.id);
+      if (placeholder) {
+        removeCacheIssue(queryClient, tenantId.value, queryKey, placeholder.id);
+      }
       if (isApiError(error) && error.status === 422) {
         // Keep the creator open with the user's text and the field error.
         createErrors.value = error.fields;
@@ -770,6 +840,7 @@ export function useBoard() {
       description: patch.description,
       priority: patch.priority,
       due_date: patch.due_date,
+      project_id: patch.project_id,
       label_ids: patch.label_ids,
       expected_revision: patch.expected_revision,
     });
@@ -1037,6 +1108,47 @@ export function useBoard() {
   async function removeLabel(id: string): Promise<void> {
     await deleteLabelApi(id);
     await refreshLabels();
+    void reconcile();
+  }
+
+  /** Refetches the tenant's project list after a project write. */
+  function refreshProjects(): Promise<void> {
+    return queryClient
+      .invalidateQueries({ queryKey: keys.projects(tenantId.value) })
+      .then(() => undefined);
+  }
+
+  /** Creates a project and returns it. */
+  async function addProject(input: CreateProjectInput): Promise<Project> {
+    const project = await createProjectApi(input);
+    await refreshProjects();
+    return project;
+  }
+
+  /**
+   * Renames or recolors a project.
+   *
+   * Cards embed a copy of their project, so the issue list is refetched to pick
+   * up the new name and color.
+   */
+  async function editProject(id: string, input: UpdateProjectInput): Promise<Project> {
+    const project = await updateProjectApi(id, input);
+    await refreshProjects();
+    void reconcile();
+    return project;
+  }
+
+  /** Deletes an empty, non-default project. */
+  async function removeProject(id: string): Promise<void> {
+    await deleteProjectApi(id);
+    // A filter naming the deleted project would hide the whole board.
+    if (ui.filter.project_id.includes(id)) {
+      ui.setFilter({
+        ...ui.filter,
+        project_id: ui.filter.project_id.filter((value) => value !== id),
+      });
+    }
+    await refreshProjects();
     void reconcile();
   }
 
@@ -1324,6 +1436,8 @@ export function useBoard() {
     priorities,
     issues,
     labels,
+    projects,
+    defaultProject,
     columns,
     total,
     isPending,
@@ -1415,6 +1529,9 @@ export function useBoard() {
     addLabel,
     editLabel,
     removeLabel,
+    addProject,
+    editProject,
+    removeProject,
     addSubtask,
     addComment,
     editComment,
@@ -1443,6 +1560,7 @@ function buildPlaceholder(
   filters: IssueFilters,
   status: string,
   title: string,
+  project: Project | undefined,
 ): Issue {
   const current = client.getQueryData<IssueListCache>(keys.issues(tenant, filters));
   const positions = (current?.items ?? [])
@@ -1463,6 +1581,12 @@ function buildPlaceholder(
     position: firstPosition,
     parent_id: null,
     parent: null,
+    project_id: project?.id ?? "",
+    project: {
+      id: project?.id ?? "",
+      name: project?.name ?? "",
+      color: project?.color ?? "#94a3b8",
+    },
     subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],

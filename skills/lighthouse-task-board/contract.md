@@ -50,9 +50,9 @@ MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不�
 | --- | --- | --- | --- | --- |
 | `doctor` | 环境变量 | 地址/租户/token 打码/健康/状态列 | 无 | 是 |
 | `template` | 无 | 卡片描述模板 | 无 | 是 |
-| `ls [status]` | 状态、`--all`、`--limit` | 卡片行 | 无 | 是 |
+| `ls [status]` | 状态、`--project`、`--all`、`--limit` | 卡片行 | 无 | 是 |
 | `show <card>` | 卡片引用、`--comments`、`--json` | 完整描述/评论 | 无 | 是 |
-| `add` | 标题、描述、状态、优先级、标签、父卡 | 编号、UUID、状态 | 创建卡片 | 精确同标题默认拒绝（best-effort） |
+| `add` | 标题、描述、状态、优先级、标签、父卡、项目 | 编号、UUID、状态 | 创建卡片 | 精确同标题默认拒绝（best-effort） |
 | `move <card> <status>` | 卡片引用、状态 | 新状态 | 改状态，落到目标列列首 | 是（同列返回 `unchanged`） |
 | `start/test/done/block` | 卡片引用 | 新状态 | 同上 | 是 |
 | `comment <card>` | 卡片引用、正文或文件 | 评论 id、正文 | 追加评论 | **否**，每次调用新增一条 |
@@ -80,7 +80,7 @@ MCP 层每次工具调用启动一个短命的 `tb` 进程：它不驻留、不�
 | 工具 | 转发到 |
 | --- | --- |
 | `show` | `tb show <card> [--comments]` |
-| `ls` | `tb ls [status] [--limit N] [--all]` |
+| `ls` | `tb ls [status] [--project P] [--limit N] [--all]` |
 | `find` | `tb find <query> [--limit N] [--full] [--fts]` |
 | `add` | `tb add --title … --desc-file -`（描述走 stdin） |
 | `move` | `tb move <card> <status>` |

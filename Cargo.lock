@@ -2354,6 +2354,7 @@ name = "lighthouse-task-board"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "embed-resource",
  "lighthouse-task-board-backend",
  "serde",
  "serde_json",
@@ -2365,6 +2366,8 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tracing",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

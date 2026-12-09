@@ -9,6 +9,7 @@ import type {
   Comment,
   Issue,
   Label,
+  Project,
   Run,
   RunEvent,
   StatusDefinition,
@@ -28,6 +29,8 @@ const props = defineProps<{
   priorities: readonly string[];
   /** Every label of the tenant. */
   labels: readonly Label[];
+  /** Every project of the tenant. */
+  projects: readonly Project[];
   /** Active direct subtasks of this issue. */
   subtasks: readonly Issue[];
   /** Whether the subtask query is still loading. */
@@ -212,6 +215,7 @@ onBeforeUnmount(() => {
         :priorities="priorities"
         :statuses="statuses"
         :labels="labels"
+        :projects="projects"
         :errors="draftState.fieldErrors.value"
         :busy="busy"
         :read-only="readOnly"

@@ -5,6 +5,7 @@ export default defineConfig({
   plugins: [vue()],
   test: {
     environment: "happy-dom",
+    pool: "vmThreads",
     include: ["src/**/*.spec.ts"],
     restoreMocks: true,
   },

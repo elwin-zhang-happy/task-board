@@ -19,6 +19,8 @@ function issue(overrides: Partial<Issue> & Pick<Issue, "id" | "status" | "positi
     due_date: null,
     parent_id: null,
     parent: null,
+    project_id: "project-1",
+    project: { id: "project-1", name: "项目", color: "#3b82f6" },
     subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],

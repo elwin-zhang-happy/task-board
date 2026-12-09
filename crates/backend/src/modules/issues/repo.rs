@@ -9,7 +9,7 @@ use sqlx::{
 use sqlx_sqlite::{Sqlite, SqliteConnection, SqliteRow};
 
 use crate::{
-    modules::issues::dto::{Issue, LabelRef, ParentRef, SubtaskProgress},
+    modules::issues::dto::{Issue, LabelRef, ParentRef, ProjectRef, SubtaskProgress},
     platform::{db::DatabasePool, tenant::TenantId},
 };
 
@@ -36,6 +36,8 @@ pub struct IssueRow {
     pub position: f64,
     /// Parent issue identifier when nested.
     pub parent_id: Option<String>,
+    /// Project the issue belongs to.
+    pub project_id: String,
     /// Optimistic concurrency revision.
     pub revision: i64,
     /// Archival timestamp when archived.
@@ -59,6 +61,7 @@ impl<'r> sqlx::from_row::FromRow<'r, SqliteRow> for IssueRow {
             due_date: row.try_get("due_date")?,
             position: row.try_get("position")?,
             parent_id: row.try_get("parent_id")?,
+            project_id: row.try_get("project_id")?,
             revision: row.try_get("revision")?,
             archived_at: row.try_get("archived_at")?,
             created_at: row.try_get("created_at")?,
@@ -105,6 +108,8 @@ pub struct NewIssue<'a> {
     pub position: f64,
     /// Parent issue identifier when nested.
     pub parent_id: Option<&'a str>,
+    /// Project the issue belongs to.
+    pub project_id: &'a str,
     /// RFC 3339 timestamp used for `created_at` and `updated_at`.
     pub now: &'a str,
 }
@@ -121,6 +126,8 @@ pub struct IssueChanges<'a> {
     pub due_date: Option<&'a str>,
     /// New parent; `None` detaches the issue.
     pub parent_id: Option<&'a str>,
+    /// New project; every issue always belongs to one.
+    pub project_id: &'a str,
 }
 
 /// Sort columns accepted by [`list`].
@@ -162,6 +169,8 @@ pub struct IssueFilters {
     pub priority: Vec<String>,
     /// Restrict to issues carrying at least one of these label UUIDs.
     pub label_id: Vec<String>,
+    /// Restrict to these project ids.
+    pub project_id: Vec<String>,
     /// Case-insensitive substring over title and description.
     pub q: Option<String>,
     /// Sort column.
@@ -180,7 +189,8 @@ pub struct IssueFilters {
 /// editing here and in `IssueRow`, not restating fourteen names in eight
 /// separate SQL strings.
 pub(crate) const ISSUE_COLUMNS: &str = "id, tenant_id, number, title, description, status, \
-     priority, due_date, position, parent_id, revision, archived_at, created_at, updated_at";
+     priority, due_date, position, parent_id, project_id, revision, archived_at, created_at, \
+     updated_at";
 
 /// The same projection qualified with `issue.`, for statements that join.
 pub(crate) fn qualified_issue_columns() -> String {
@@ -204,8 +214,8 @@ fn select_active() -> String {
 fn update_returning() -> String {
     format!(
         "UPDATE issue \
-         SET title = ?, description = ?, priority = ?, due_date = ?, parent_id = ?, revision = revision + 1, \
-             updated_at = ? \
+         SET title = ?, description = ?, priority = ?, due_date = ?, parent_id = ?, project_id = ?, \
+             revision = revision + 1, updated_at = ? \
          WHERE tenant_id = ? AND id = ? AND revision = ? AND archived_at IS NULL \
          RETURNING {ISSUE_COLUMNS}"
     )
@@ -258,6 +268,7 @@ pub fn row_to_issue(
     row: IssueRow,
     labels: Vec<LabelRef>,
     parent: Option<ParentRef>,
+    project: ProjectRef,
     subtask_progress: SubtaskProgress,
 ) -> Issue {
     Issue {
@@ -271,6 +282,8 @@ pub fn row_to_issue(
         due_date: row.due_date,
         position: row.position,
         parent_id: row.parent_id,
+        project_id: row.project_id,
+        project,
         parent,
         subtask_progress,
         revision: row.revision,
@@ -324,6 +337,46 @@ where
     }
 
     Ok(labels)
+}
+
+/// Loads the project summaries of many issues in one query, keyed by project id.
+pub async fn projects_for_issues<'e, E>(
+    executor: E,
+    tenant: TenantId,
+    project_ids: &[String],
+) -> Result<HashMap<String, ProjectRef>, sqlx::Error>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    if project_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut builder: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT id, name, color FROM project WHERE tenant_id = ");
+    builder.push_bind(tenant.to_string());
+    builder.push(" AND id IN (");
+    let mut separated = builder.separated(", ");
+    for id in project_ids {
+        separated.push_bind(id.clone());
+    }
+    builder.push(")");
+
+    let rows = builder.build().fetch_all(executor).await?;
+    let mut projects = HashMap::new();
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        projects.insert(
+            id.clone(),
+            ProjectRef {
+                id,
+                name: row.try_get("name")?,
+                color: row.try_get("color")?,
+            },
+        );
+    }
+
+    Ok(projects)
 }
 
 /// Loads parent summaries for many issues in one query, keyed by parent id.
@@ -652,9 +705,12 @@ pub async fn insert(
     tenant: TenantId,
     new: &NewIssue<'_>,
 ) -> Result<(), sqlx::Error> {
-    query(&format!(
-        "INSERT INTO issue ({ISSUE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)"
-    ))
+    query(
+        "INSERT INTO issue \
+         (id, tenant_id, number, title, description, status, priority, due_date, position, \
+          parent_id, project_id, revision, archived_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+    )
     .bind(new.id)
     .bind(tenant.to_string())
     .bind(new.number)
@@ -665,6 +721,7 @@ pub async fn insert(
     .bind(new.due_date)
     .bind(new.position)
     .bind(new.parent_id)
+    .bind(new.project_id)
     .bind(new.now)
     .bind(new.now)
     .execute(&mut *conn)
@@ -691,6 +748,7 @@ pub async fn update(
         .bind(changes.priority)
         .bind(changes.due_date)
         .bind(changes.parent_id)
+        .bind(changes.project_id)
         .bind(now)
         .bind(tenant.to_string())
         .bind(id)
@@ -807,6 +865,7 @@ fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, tenant: TenantId, filter
     }
     push_in(builder, "issue.status", &filters.status);
     push_in(builder, "issue.priority", &filters.priority);
+    push_in(builder, "issue.project_id", &filters.project_id);
     if let Some(q) = &filters.q {
         builder.push(" AND (instr(lower(issue.title), lower(");
         builder.push_bind(q.clone());

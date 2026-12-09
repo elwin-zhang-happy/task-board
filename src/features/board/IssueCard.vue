@@ -160,6 +160,15 @@ function errorFor(field: string): string | undefined {
     <h3 class="title" :title="issue.title">{{ issue.title }}</h3>
 
     <div class="meta">
+      <span
+        v-if="issue.project.name"
+        class="project"
+        :style="{ color: issue.project.color, borderColor: issue.project.color }"
+        :title="`项目：${issue.project.name}`"
+      >
+        <span class="dot" :style="{ background: issue.project.color }" aria-hidden="true" />
+        {{ issue.project.name }}
+      </span>
       <span class="priority" :style="{ color: priority.color }">
         <span class="dot" :style="{ background: priority.color }" aria-hidden="true" />
         {{ priority.label }}
@@ -343,6 +352,21 @@ function errorFor(field: string): string | undefined {
   align-items: center;
   gap: 5px;
   font-weight: 600;
+}
+
+.project {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 0 7px;
+  border: 1px solid;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dot {

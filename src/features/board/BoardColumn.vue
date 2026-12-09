@@ -6,12 +6,16 @@ import IssueCard from "./IssueCard.vue";
 import IssueCreator from "./IssueCreator.vue";
 import type { BoardColumn } from "./boardGroups";
 import type { BoardDrop } from "./boardDrops";
-import type { Agent, Issue, Run } from "../../api/schemas";
+import type { Agent, Issue, Project, Run } from "../../api/schemas";
 
 const props = defineProps<{
   column: BoardColumn;
   /** Accepted priority keys, passed through to the card editor. */
   priorities: readonly string[];
+  /** Projects offered by the inline creator. */
+  projects: readonly Project[];
+  /** Project preselected by the board for a new card. */
+  createProjectId?: string;
   /** Enabled agents offered by a card's run dialog. */
   agents: readonly Agent[];
   /** Active run per issue, used to disable the run trigger. */
@@ -47,7 +51,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   startCreate: [columnKey: string];
   cancelCreate: [];
-  create: [columnKey: string, title: string];
+  create: [columnKey: string, title: string, projectId: string];
   edit: [issue: Issue];
   cancelEdit: [];
   save: [
@@ -206,9 +210,11 @@ function errorsFor(issueId: string): Record<string, string> {
     <IssueCreator
       v-if="creating"
       :status="column.key"
+      :projects="projects"
+      :project-id="createProjectId"
       :saving="creatingBusy"
       :server-errors="createErrors"
-      @create="(title) => emit('create', column.key, title)"
+      @create="(title, projectId) => emit('create', column.key, title, projectId)"
       @cancel="emit('cancelCreate')"
     />
 

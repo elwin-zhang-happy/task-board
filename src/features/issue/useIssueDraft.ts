@@ -20,6 +20,8 @@ export interface IssueDraft {
   description: string;
   priority: string;
   due_date: string | null;
+  /** Assigned project id; every card belongs to one. */
+  project_id: string;
   /** Assigned label ids; the order is irrelevant and never triggers a save. */
   label_ids: string[];
 }
@@ -36,6 +38,7 @@ export function toDraft(issue: Issue): IssueDraft {
     description: issue.description,
     priority: issue.priority,
     due_date: issue.due_date,
+    project_id: issue.project_id,
     // A fresh array: the draft never aliases a cached issue.
     label_ids: issue.labels.map((label) => label.id),
   };
@@ -58,6 +61,7 @@ export function draftsEqual(left: IssueDraft, right: IssueDraft): boolean {
     left.description === right.description &&
     left.priority === right.priority &&
     left.due_date === right.due_date &&
+    left.project_id === right.project_id &&
     labelSetsEqual(left.label_ids, right.label_ids)
   );
 }
@@ -262,6 +266,8 @@ function emptyIssue(): Issue {
     position: 0,
     parent_id: null,
     parent: null,
+    project_id: "",
+    project: { id: "", name: "", color: "#94a3b8" },
     subtask_progress: { total: 0, completed: 0 },
     revision: 0,
     labels: [],

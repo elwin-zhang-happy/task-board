@@ -79,7 +79,7 @@ Vite 固定端口 `1420`（`strictPort`），不要修改。Rust 检查包括 `c
 
 ## 内存分配器
 
-桌面应用与独立 `server` 使用 [jemalloc](https://jemalloc.net/)（`tikv-jemallocator`）作为全局分配器，移动端（Android/iOS）保留系统分配器。构建期默认参数写在 `.cargo/config.toml` 的 `JEMALLOC_SYS_WITH_MALLOC_CONF` 中，空闲页约 1 秒内归还系统；运行时可覆盖：
+桌面应用与独立 `server` 在 Linux/macOS 上使用 [jemalloc](https://jemalloc.net/)（`tikv-jemallocator`）作为全局分配器；Windows 与移动端（Android/iOS）保留系统分配器。构建期默认参数写在 `.cargo/config.toml` 的 `JEMALLOC_SYS_WITH_MALLOC_CONF` 中，空闲页约 1 秒内归还系统；运行时可覆盖：
 
 ```sh
 _RJEM_MALLOC_CONF="dirty_decay_ms:0,muzzy_decay_ms:0" npm run tauri dev

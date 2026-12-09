@@ -8,6 +8,7 @@ import { useBoard } from "./useBoard";
 import BoardColumn from "./BoardColumn.vue";
 import FilterBar from "./FilterBar.vue";
 import IssueTable from "./IssueTable.vue";
+import ProjectManager from "./ProjectManager.vue";
 import SearchBar from "./SearchBar.vue";
 
 const emit = defineEmits<{ openSettings: [] }>();
@@ -21,6 +22,8 @@ const {
   columns,
   issues,
   labels,
+  projects,
+  defaultProject,
   total,
   isPending,
   showEmptyState,
@@ -77,6 +80,9 @@ const {
   addLabel,
   editLabel,
   removeLabel,
+  addProject,
+  editProject,
+  removeProject,
   addSubtask,
   addComment,
   editComment,
@@ -193,6 +199,25 @@ function deleteComment(commentId: string): Promise<void> {
 }
 
 const searchBar = ref<InstanceType<typeof SearchBar> | null>(null);
+const projectManagerOpen = ref(false);
+
+/**
+ * Project preselected by a new card.
+ *
+ * A board filtered to one project files new cards there; otherwise the
+ * tenant's default project receives them.
+ */
+const createProjectId = computed(() => {
+  if (filter.value.project_id.length === 1) {
+    const selected = projects.value.find(
+      (project) => project.id === filter.value.project_id[0],
+    );
+    if (selected) {
+      return selected.id;
+    }
+  }
+  return defaultProject.value?.id ?? "";
+});
 
 /**
  * Handles the board-wide shortcuts (`FR-13`, `M5-01`).
@@ -320,6 +345,9 @@ onBeforeUnmount(() => {
           表格
         </button>
       </div>
+      <button type="button" class="settings-button" @click="projectManagerOpen = true">
+        项目
+      </button>
       <button type="button" class="settings-button" @click="emit('openSettings')">
         设置
       </button>
@@ -331,6 +359,7 @@ onBeforeUnmount(() => {
       :statuses="statuses"
       :priorities="priorities"
       :labels="labels"
+      :projects="projects"
       :views="views"
       :active-view="activeViewName"
       :hidden-columns="hiddenColumns"
@@ -399,6 +428,8 @@ onBeforeUnmount(() => {
             :key="column.key"
             :column="column"
             :priorities="priorities"
+            :projects="projects"
+            :create-project-id="createProjectId"
             :agents="runAgents"
             :active-run-by-issue="activeRunByIssue"
             :badge-run-by-issue="badgeRunByIssue"
@@ -438,6 +469,7 @@ onBeforeUnmount(() => {
           :statuses="statuses"
           :priorities="priorities"
           :labels="labels"
+          :projects="projects"
           :columns="tableColumns"
           :sort="tableSort"
           :grouping="tableGrouping"
@@ -465,6 +497,7 @@ onBeforeUnmount(() => {
       :statuses="statuses"
       :priorities="priorities"
       :labels="labels"
+      :projects="projects"
       :subtasks="openIssueChildren"
       :subtasks-pending="openIssueChildrenPending"
       :subtasks-error="openIssueChildrenError"
@@ -496,6 +529,16 @@ onBeforeUnmount(() => {
       :follow-up-run="followUpRun"
       :open-settings="openSettingsPage"
       :request-close="requestClose"
+    />
+
+    <ProjectManager
+      v-if="projectManagerOpen"
+      :projects="projects"
+      :read-only="readOnly"
+      :create="addProject"
+      :update="editProject"
+      :remove="removeProject"
+      @close="projectManagerOpen = false"
     />
 
     <footer class="footer">

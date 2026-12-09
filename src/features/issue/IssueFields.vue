@@ -2,7 +2,7 @@
 import { computed } from "vue";
 
 import type { CreateLabelInput, UpdateLabelInput } from "../../api/labels";
-import type { Issue, Label, LabelRef } from "../../api/schemas";
+import type { Issue, Label, LabelRef, Project } from "../../api/schemas";
 import { priorityDisplay } from "../../shared/priority";
 import LabelPicker from "./LabelPicker.vue";
 import type { IssueDraft } from "./useIssueDraft";
@@ -18,6 +18,8 @@ const props = defineProps<{
   statuses: readonly { key: string; name: string }[];
   /** Every label of the tenant, used by the picker and the manager. */
   labels: readonly Label[];
+  /** Every project of the tenant. */
+  projects: readonly Project[];
   /** Field errors from the last rejected save. */
   errors?: Record<string, string>;
   /** Disables every control while a save or move is in flight. */
@@ -75,6 +77,13 @@ function updatePriority(event: Event): void {
 function updateDueDate(event: Event): void {
   const raw = (event.target as HTMLInputElement).value;
   emit("update:draft", { ...props.draft, due_date: raw === "" ? null : raw });
+}
+
+function updateProject(event: Event): void {
+  emit("update:draft", {
+    ...props.draft,
+    project_id: (event.target as HTMLSelectElement).value,
+  });
 }
 
 function updateLabels(ids: string[]): void {
@@ -154,6 +163,34 @@ const hasFieldErrors = computed(() => {
         </option>
       </select>
       <span v-if="errorFor('priority')" class="field-error" role="alert">{{ errorFor("priority") }}</span>
+    </label>
+
+    <label class="field">
+      <span class="field-label">项目</span>
+      <select
+        :value="draft.project_id"
+        :disabled="busy || readOnly"
+        aria-label="项目"
+        @change="updateProject"
+      >
+        <option v-for="project in projects" :key="project.id" :value="project.id">
+          {{ project.name }}
+        </option>
+        <!--
+          A card always belongs to a project; when the project list has not
+          loaded yet, keep the current assignment selectable instead of
+          silently showing the first project.
+        -->
+        <option
+          v-if="!projects.some((project) => project.id === draft.project_id)"
+          :value="draft.project_id"
+        >
+          {{ issue.project.name || "当前项目" }}
+        </option>
+      </select>
+      <span v-if="errorFor('project_id')" class="field-error" role="alert">
+        {{ errorFor("project_id") }}
+      </span>
     </label>
 
     <label class="field">

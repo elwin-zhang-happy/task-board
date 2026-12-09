@@ -14,12 +14,13 @@ use crate::{
         issues::{
             dto::{
                 BatchItemResult, BatchResult, BatchUpdateIssues, CreateIssue, Issue, IssueList,
-                ListIssuesQuery, MoveIssue, MoveResult, SiblingUpdate, SubtaskProgress,
+                ListIssuesQuery, MoveIssue, MoveResult, ProjectRef, SiblingUpdate, SubtaskProgress,
                 UpdateIssue,
             },
             repo::{self, ColumnCard, IssueChanges, IssueFilters, IssueRow, IssueSort, NewIssue},
         },
         meta::PRIORITIES,
+        projects::{repo as project_repo, service as projects},
     },
     platform::{
         clock::now_rfc3339,
@@ -165,9 +166,16 @@ pub(crate) async fn hydrate_issues(
         .collect::<Vec<_>>();
     parent_ids.sort_unstable();
     parent_ids.dedup();
+    let mut project_ids = rows
+        .iter()
+        .map(|row| row.project_id.clone())
+        .collect::<Vec<_>>();
+    project_ids.sort_unstable();
+    project_ids.dedup();
 
     let mut labels = repo::labels_for_issues(&mut *conn, tenant, &issue_ids).await?;
     let parents = repo::parents_for_issues(&mut *conn, tenant, &parent_ids).await?;
+    let projects = repo::projects_for_issues(&mut *conn, tenant, &project_ids).await?;
     let progress = repo::subtask_progress(&mut *conn, tenant, &issue_ids).await?;
 
     Ok(rows
@@ -178,11 +186,19 @@ pub(crate) async fn hydrate_issues(
                 .parent_id
                 .as_deref()
                 .and_then(|parent_id| parents.get(parent_id).cloned());
+            let project = projects
+                .get(&row.project_id)
+                .cloned()
+                .unwrap_or_else(|| ProjectRef {
+                    id: row.project_id.clone(),
+                    name: row.project_id.clone(),
+                    color: "#94a3b8".to_owned(),
+                });
             let subtask_progress = progress
                 .get(&row.id)
                 .cloned()
                 .unwrap_or_else(SubtaskProgress::default);
-            repo::row_to_issue(row, issue_labels, parent, subtask_progress)
+            repo::row_to_issue(row, issue_labels, parent, project, subtask_progress)
         })
         .collect())
 }
@@ -288,6 +304,14 @@ pub async fn create(
         Some(raw) => normalize_parent_id(raw, &mut errors),
         None => None,
     };
+    let project_id = match input.project_id.as_deref().map(str::trim) {
+        None => None,
+        Some("") => {
+            errors.add("project_id", "required");
+            None
+        }
+        Some(value) => Some(value.to_owned()),
+    };
 
     let status = input.status.as_deref().unwrap_or(DEFAULT_STATUS).to_owned();
     if !repo::status_exists(&state.pool, tenant, &status).await? {
@@ -309,6 +333,15 @@ pub async fn create(
                 if let Some(parent_id) = parent_id.as_deref() {
                     ensure_parent_usable(conn, tenant, parent_id, None).await?;
                 }
+                let project_id = match project_id {
+                    Some(id) => {
+                        if !project_repo::exists(conn, tenant, &id).await? {
+                            return Err(field_error("project_id", "unknown"));
+                        }
+                        id
+                    }
+                    None => projects::ensure_default_project(conn, tenant).await?,
+                };
                 let number = repo::next_number(conn, tenant).await?;
                 let position = repo::next_position(conn, tenant, &status).await?;
                 let now = now_rfc3339()?;
@@ -325,6 +358,7 @@ pub async fn create(
                         due_date: due_date.as_deref(),
                         position,
                         parent_id: parent_id.as_deref(),
+                        project_id: &project_id,
                         now: &now,
                     };
                     repo::insert(conn, tenant, &new).await?;
@@ -428,6 +462,7 @@ pub async fn list(
         status,
         priority,
         label_id,
+        project_id,
         q,
         sort,
         order,
@@ -453,6 +488,15 @@ pub async fn list(
     }
 
     let label_ids = normalize_filter_ids(label_id.unwrap_or_default(), &mut errors);
+
+    let project_ids = unique(project_id.unwrap_or_default());
+    if !project_ids.is_empty() {
+        let mut conn = state.pool.acquire().await?;
+        let existing = project_repo::existing_project_ids(&mut conn, tenant, &project_ids).await?;
+        if existing.len() != project_ids.len() {
+            errors.add("project_id", "unknown");
+        }
+    }
 
     let q = match q {
         None => None,
@@ -491,6 +535,7 @@ pub async fn list(
         status: statuses,
         priority: priorities,
         label_id: label_ids,
+        project_id: project_ids,
         q,
         sort,
         descending,
@@ -613,6 +658,21 @@ pub async fn update(
         }
     }
 
+    let mut project_change: Option<String> = None;
+    if let Some(value) = input.project_id {
+        match value {
+            None => errors.add("project_id", "required"),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    errors.add("project_id", "required");
+                } else {
+                    project_change = Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
     if input.status.is_some() {
         errors.add("status", "not_allowed");
     }
@@ -643,6 +703,9 @@ pub async fn update(
                     None => current.parent_id.clone(),
                     Some(next) => next.clone(),
                 };
+                let project_id = project_change
+                    .clone()
+                    .unwrap_or_else(|| current.project_id.clone());
 
                 // The label request is a full replacement, so compare it as a
                 // set: reordering the ids is not an edit and must not bump the
@@ -668,6 +731,7 @@ pub async fn update(
                     && priority == current.priority
                     && due_date == current.due_date
                     && parent_id == current.parent_id
+                    && project_id == current.project_id
                     && !labels_changed
                 {
                     return Ok(current);
@@ -709,6 +773,13 @@ pub async fn update(
                         to: Some(serde_json::json!(parent_id)),
                     });
                 }
+                if project_id != current.project_id {
+                    activity_changes.push(ActivityChange {
+                        field: "project_id",
+                        from: Some(serde_json::json!(current.project_id)),
+                        to: Some(serde_json::json!(project_id)),
+                    });
+                }
                 if labels_changed {
                     activity_changes.push(ActivityChange {
                         field: "labels",
@@ -721,6 +792,12 @@ pub async fn update(
                     && let Some(parent) = parent_id.as_deref()
                 {
                     ensure_parent_usable(conn, tenant, parent, Some(&id)).await?;
+                }
+
+                if project_id != current.project_id
+                    && !project_repo::exists(conn, tenant, &project_id).await?
+                {
+                    return Err(field_error("project_id", "unknown"));
                 }
 
                 if let Some(Some(ids)) = &label_change
@@ -737,6 +814,7 @@ pub async fn update(
                     priority: &priority,
                     due_date: due_date.as_deref(),
                     parent_id: parent_id.as_deref(),
+                    project_id: &project_id,
                 };
 
                 let row = match repo::update(conn, tenant, &id, current.revision, &changes, &now)
@@ -1396,6 +1474,7 @@ async fn batch_item(
             priority: &priority,
             due_date: row.due_date.as_deref(),
             parent_id: row.parent_id.as_deref(),
+            project_id: &row.project_id,
         };
         row = repo::update(conn, tenant, issue_id, row.revision, &changes, now)
             .await?

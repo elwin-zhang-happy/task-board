@@ -15,6 +15,7 @@ name = "lighthouse_task_board_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+embed-resource = "3"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -28,9 +29,14 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-# jemalloc for desktop and standalone server builds; mobile keeps the system allocator.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# jemalloc on Linux/macOS; Windows and mobile keep the system allocator.
 tikv-jemallocator = "0.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# WebView2 suspension for the tray-resident lightweight mode.
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

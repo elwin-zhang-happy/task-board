@@ -7,6 +7,7 @@
 import type {
   BatchResult,
   Issue,
+  Project,
   StatusDefinition,
 } from "../api/schemas";
 import type { IssueSortKey, SortOrder } from "../api/issues";
@@ -14,17 +15,18 @@ import type { IssueSortKey, SortOrder } from "../api/issues";
 /** Board or table layout. */
 export type BoardLayout = "board" | "table";
 
-/** Columns the table can render. The project column is deferred to v0.3. */
+/** Columns the table can render. */
 export type TableColumnKey =
   | "title"
   | "status"
+  | "project"
   | "priority"
   | "labels"
   | "due_date"
   | "created_at";
 
 /** Grouping choices for the table. */
-export type TableGrouping = "none" | "status" | "priority";
+export type TableGrouping = "none" | "status" | "priority" | "project";
 
 /** Current sort; `key: null` keeps the backend's board order. */
 export interface TableSort {
@@ -56,6 +58,7 @@ export const TABLE_GROUPING_STORAGE_KEY = "lighthouse-task-board.tableGrouping";
 export const TABLE_COLUMNS: readonly TableColumn[] = [
   { key: "title", label: "标题", sortable: "title" },
   { key: "status", label: "状态", sortable: "status" },
+  { key: "project", label: "项目", sortable: null },
   { key: "priority", label: "优先级", sortable: "priority" },
   { key: "labels", label: "标签", sortable: null },
   { key: "due_date", label: "截止日期", sortable: "due_date" },
@@ -66,6 +69,7 @@ export const TABLE_COLUMNS: readonly TableColumn[] = [
 export const DEFAULT_TABLE_COLUMNS: TableColumnKey[] = [
   "title",
   "status",
+  "project",
   "priority",
   "labels",
   "due_date",
@@ -151,7 +155,7 @@ export function parseTableSort(raw: unknown): TableSort {
 
 /** Normalizes a stored grouping value. */
 export function parseTableGrouping(raw: unknown): TableGrouping {
-  return raw === "status" || raw === "priority" ? raw : "none";
+  return raw === "status" || raw === "priority" || raw === "project" ? raw : "none";
 }
 
 /** Normalizes a stored layout value. */
@@ -171,6 +175,7 @@ export function groupIssues(
   grouping: TableGrouping,
   statuses: readonly StatusDefinition[],
   priorities: readonly string[],
+  projects: readonly Project[] = [],
 ): TableGroup[] {
   if (issues.length === 0) {
     return [];
@@ -180,11 +185,19 @@ export function groupIssues(
   }
 
   const order =
-    grouping === "status" ? statuses.map((status) => status.key) : [...priorities];
+    grouping === "status"
+      ? statuses.map((status) => status.key)
+      : grouping === "priority"
+        ? [...priorities]
+        : projects.map((project) => project.id);
   const labels = new Map<string, string>();
   if (grouping === "status") {
     for (const status of statuses) {
       labels.set(status.key, status.name);
+    }
+  } else if (grouping === "project") {
+    for (const project of projects) {
+      labels.set(project.id, project.name);
     }
   }
 
@@ -193,7 +206,12 @@ export function groupIssues(
     buckets.set(key, []);
   }
   for (const issue of issues) {
-    const key = grouping === "status" ? issue.status : issue.priority;
+    const key =
+      grouping === "status"
+        ? issue.status
+        : grouping === "priority"
+          ? issue.priority
+          : issue.project_id;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = [];

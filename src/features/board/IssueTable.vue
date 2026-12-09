@@ -5,6 +5,7 @@ import type { BatchPatch } from "../../api/issues";
 import type {
   Issue,
   Label,
+  Project,
   StatusDefinition,
 } from "../../api/schemas";
 import { isOverdue } from "./boardGroups";
@@ -30,6 +31,8 @@ const props = defineProps<{
   priorities: readonly string[];
   /** Labels available for filtering and batch tagging. */
   labels: readonly Label[];
+  /** Projects available for grouping. */
+  projects: readonly Project[];
   /** Visible columns, in canonical header order. */
   columns: readonly TableColumnKey[];
   /** Active server-side sort. */
@@ -57,7 +60,13 @@ const emit = defineEmits<{
 
 const selected = computed(() => new Set(props.selectedIds));
 const groups = computed(() =>
-  groupIssues(props.issues, props.grouping, props.statuses, props.priorities),
+  groupIssues(
+    props.issues,
+    props.grouping,
+    props.statuses,
+    props.priorities,
+    props.projects,
+  ),
 );
 /** Row order on screen; Shift selection walks this list. */
 const orderedIds = computed(() => flattenGroups(groups.value).map((issue) => issue.id));
@@ -210,6 +219,7 @@ function clearSelection(): void {
           <option value="none">不分组</option>
           <option value="status">按状态</option>
           <option value="priority">按优先级</option>
+          <option value="project">按项目</option>
         </select>
       </label>
 
@@ -371,6 +381,17 @@ function clearSelection(): void {
                   ></span>
                   {{ statusName(issue.status) }}
                 </span>
+              </template>
+
+              <template v-else-if="column.key === 'project'">
+                <span v-if="issue.project.name" class="label-chip">
+                  <span
+                    class="label-dot"
+                    :style="{ background: issue.project.color }"
+                  ></span>
+                  {{ issue.project.name }}
+                </span>
+                <span v-else class="muted">—</span>
               </template>
 
               <template v-else-if="column.key === 'priority'">
