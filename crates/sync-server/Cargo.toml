@@ -1,0 +1,43 @@
+[package]
+name = "lighthouse-task-board-sync-server"
+version = "0.1.0"
+edition = "2024"
+description = "Sync hub for Lighthouse Task Board"
+publish = false
+
+[lib]
+name = "lighthouse_task_board_sync_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sync-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+getrandom = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+lighthouse-task-board-sync-core = { path = "../sync-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { package = "sqlx-core", version = "0.8", default-features = false, features = ["_rt-tokio", "migrate"] }
+sqlx-macros = { version = "0.8", default-features = false, features = ["migrate"] }
+sqlx-sqlite = { version = "0.8", default-features = false, features = ["bundled", "migrate"] }
+subtle = "2"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "serde"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["catch-panic", "cors", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["serde", "v7"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

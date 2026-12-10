@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cbef8227174d89890a91b8722f4b92d86b94ce01e51bb0ba3aaddc16a41751c0 # shrinks to seeds = [ProjectSeed { tick: 0, name: "a", color: "#64748b" }, ProjectSeed { tick: 0, name: "a", color: "#64748b" }], shuffle_seed = 0

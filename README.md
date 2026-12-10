@@ -30,6 +30,8 @@ skill 提供 Rust CLI（`crates/tb`）作为这套接口的受约束封装：age
 - [前端实现](docs/frontend.md)
 - [数据模型](docs/data-model.md)
 - [桌面外壳、CLI 与技能接入](docs/desktop-cli.md)
+- [多设备同步设计](docs/sync.md)
+- [多设备同步实施方案](docs/sync-implementation-plan.md)
 
 ## Skill 与 CLI 接入
 
