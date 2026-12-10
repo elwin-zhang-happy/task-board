@@ -2,7 +2,7 @@
 
 本文覆盖 `src-tauri/`（Tauri 2 宿主）、`crates/tb`（agent CLI）与
 `skills/lighthouse-task-board/`（技能契约）。业务后端见 [backend.md](backend.md)，
-整体进程模型见 [architecture.md](architecture.md)。
+整体进程模型见 [architecture.md](architecture.md)。文档导航见 [README.md](README.md)。
 
 ## 1. 桌面外壳的职责
 
@@ -90,7 +90,8 @@ main.rs（release 下 windows_subsystem="windows"）
 - CORS 白名单包含 `tauri://localhost`、`http://tauri.localhost`、
   `https://tauri.localhost`、`http://localhost:1420`。
 - 桌面 token 保存在 `<app_data>/api-token`：启动时加载，缺失时生成并写入；独立
-  服务器复用数据库同目录的同一文件，因此两者共享一个 token。
+  服务器复用数据库同目录的 `api-token`。当服务器指向桌面应用的同一数据目录（同一
+  数据库文件）时，两者共享该 token；否则各自使用自己的 token 文件。
 
 ## 6. `tb` sidecar 的安装
 
@@ -184,10 +185,12 @@ token：
 
 ### 7.4 安全护栏
 
-- 只允许回环地址；非回环必须显式 `ALLOW_REMOTE=1`。
+- 只允许回环地址；非回环必须显式 `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1`。
 - `DELETE /api/issues*` 或请求体含 `archive:true` / 非空 `archived_at` 会被
   拒绝，除非显式设置 `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1`。归档默认由人
   在桌面完成。
+- `--desc-file` / `--file` 默认只允许读取当前目录、可执行文件目录或临时目录下的
+  文件；需要读取其他路径时显式设置 `LIGHTHOUSE_TASK_BOARD_ALLOW_ANY_PATH=1`。
 - `add` / `edit` 强制描述包含五个小节（背景、目标、实现步骤、基线、验收标准，
   支持中英文标题）且验收标准含 `- [ ]` 条目；不满足时打印模板并以 2 退出。
 - 同标题且未归档的卡片默认拒绝创建（`--allow-duplicate` 可跳过）。
@@ -260,6 +263,14 @@ single-instance 的 JS 命令（二者都在 Rust 侧调用，不需要前端权
 
 目录内容：`lighthouse-task-board.db`、`api-token`、`backups/`、`logs/`、
 `bin/tb[.exe]`、`tenants/<tenant>/...`（worktree 与运行日志）。
+
+### 10.1 升级说明
+
+- 从 MCP 接入的旧版本升级：仓库根的 `.mcp.json` 已删除；如果曾在用户级注册过
+  `lighthouse-task-board` MCP server，用 `claude mcp remove lighthouse-task-board`
+  移除，避免工具定义重复注入上下文。
+- 升级到持久化 token 的版本后，需要重启桌面应用一次；此前启动的旧实例仍然只把
+  随机 token 交给 WebView，`tb` 访问会得到 401。
 
 ## 11. 平台差异与排障
 

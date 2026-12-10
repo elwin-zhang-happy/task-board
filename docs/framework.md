@@ -2,6 +2,7 @@
 
 本文说明项目采用的技术框架、分层约定、扩展落点与工程规范；具体实现见
 [frontend.md](frontend.md)、[backend.md](backend.md)、[desktop-cli.md](desktop-cli.md)。
+文档导航见 [README.md](README.md)。
 
 ## 1. 技术栈
 
@@ -202,6 +203,7 @@ state.with_write_tx(|tx| Box::pin(async move {
 ```sh
 npm run build          # vue-tsc + vite build
 npm test               # Vitest
+cargo check
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test

@@ -2,7 +2,8 @@
 
 本文描述 `src/` 下 Vue 3 + TypeScript 客户端的实现结构、数据流与关键交互。产品行为见
 [features.md](features.md)，接口契约见 [http-api.md](http-api.md)，整体分层见
-[architecture.md](architecture.md) 与 [framework.md](framework.md)。
+[architecture.md](architecture.md) 与 [framework.md](framework.md)。文档导航见
+[README.md](README.md)。
 
 ## 1. 目录与职责
 

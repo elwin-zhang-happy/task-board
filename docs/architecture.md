@@ -1,9 +1,9 @@
 # 架构设计
 
 本文说明 Lighthouse Task Board 的整体架构、进程模型、关键数据流与设计取舍。
-模块细节见 [backend.md](backend.md)、[frontend.md](frontend.md)、
-[desktop-cli.md](desktop-cli.md)，数据与接口分别见 [data-model.md](data-model.md)、
-[http-api.md](http-api.md)。
+文档导航见 [README.md](README.md)；模块细节见 [backend.md](backend.md)、
+[frontend.md](frontend.md)、[desktop-cli.md](desktop-cli.md)，数据与接口分别见
+[data-model.md](data-model.md)、[http-api.md](http-api.md)。
 
 ## 1. 定位与设计目标
 
@@ -19,6 +19,17 @@ CLI 把需求拆成可独立验收的卡片，推进状态并记录证据；人�
 3. **单一事实来源**：桌面看板、独立服务器、CLI 共用一套 Router、一套 SQLite
    schema、一套业务规则。
 4. **可恢复**：崩溃、退出、迁移失败都不能丢卡片或静默覆盖人工操作。
+
+### 1.1 术语
+
+| 术语 | 含义 |
+| --- | --- |
+| 任务 / 卡片 / issue | 同一条看板记录；`issue` 是代码与 API 名称，卡片是界面叫法 |
+| 运行 / run | 一次 agent 执行（含排队、执行与终态），不是单个进程 |
+| worktree | 每次运行创建的 git 工作树，位于数据目录下 |
+| 租户 / tenant | 数据隔离单位；单机版固定一个本地租户 |
+| revision | 任务级乐观并发版本号，每次任务写入递增 |
+| board_revision | 跨进程看板版本号，API 写事务提交后递增 |
 
 ## 2. 系统全景
 
@@ -38,6 +49,7 @@ flowchart LR
         Runner["RunService<br/>队列 / 调度 / 工作线程"]
         Host --> Httpd --> Backend
         Backend --- Runner
+        WebView -->|"api_config IPC"| Host
         WebView -->|"HTTP + SSE<br/>Bearer + Tenant"| Httpd
     end
 
@@ -73,6 +85,20 @@ flowchart LR
 - agent 不直接访问 HTTP：技能文档约束它只调用 `tb`，CLI 负责发现地址、注入
   凭据、限制超时与输出大小、拒绝归档。
 
+### 2.1 代码地图
+
+| 关注点 | 入口 |
+| --- | --- |
+| HTTP 路由、中间件、`AppState` | `crates/backend/src/lib.rs`、`crates/backend/src/modules/*/api.rs` |
+| 业务规则与事务 | `crates/backend/src/modules/*/service.rs` |
+| SQL 与行映射 | `crates/backend/src/modules/*/repo.rs` |
+| 数据库、迁移、位置算法 | `crates/backend/src/platform/{db,position}.rs`、`crates/backend/migrations/` |
+| 运行队列、执行器、worktree | `crates/backend/src/modules/runs/{service,claude,worktree,event_store}.rs` |
+| SSE、跨进程同步 | `crates/backend/src/modules/runs/stream.rs` |
+| 前端 API、缓存、SSE | `src/api/`、`src/features/board/useBoard.ts`、`src/features/runs/useRuns.ts` |
+| 桌面宿主 | `src-tauri/src/{lib,httpd,tray,state,cli_install}.rs` |
+| CLI 与技能 | `crates/tb/src/main.rs`、`skills/lighthouse-task-board/` |
+
 ## 3. 运行形态与进程模型
 
 | 形态 | 进程 | API 宿主 | 数据库 | 典型用途 |
@@ -90,7 +116,7 @@ flowchart LR
   `AppState`，在
   `17820–17839` 内取第一个可用端口启动 HTTP 服务，然后通过 `api_config` 命令
   把 `{base_url, token, tenant_id}` 交给 WebView。
-- 窗口默认隐藏，`setup` 完成后显示；关闭窗口只隐藏到托盘，进程、API、运行队列
+- 窗口默认隐藏，`setup` 完成后显示；托盘可用时关闭窗口只隐藏到托盘，进程、API、运行队列
   继续工作；`ExitRequested` 先停止运行队列再停止 HTTP 服务。
 - 「登录时启动」按平台写入 LaunchAgent / autostart `.desktop` / `HKCU\...\Run`，
   以 `--background` 启动：不显示窗口，macOS 使用 Accessory 激活策略。
@@ -98,6 +124,9 @@ flowchart LR
   看板、登录自启开关与退出。
 - 桌面启动时把随包的 `tb` sidecar 安装到用户目录并加入 PATH（详见
   [desktop-cli.md](desktop-cli.md)）。
+
+启动顺序、窗口/托盘细节与平台差异见 [desktop-cli.md](desktop-cli.md) §2–§5、
+§11；这里只保留与进程模型相关的约束。
 
 独立服务器：
 
@@ -180,7 +209,7 @@ sequenceDiagram
     W->>T: BEGIN IMMEDIATE
     T->>T: 业务表 + 活动/标签 + CAS
     T-->>W: commit
-    W->>T: board_revision + 1（自动提交）
+    W->>T: 提交后 UPDATE board_revision
     A->>B: issue.updated / comment.updated
     B-->>U: SSE 推送
 ```
@@ -210,11 +239,11 @@ stateDiagram-v2
     queued --> failed: 排队期间任务变化 / CLI 不可用
     queued --> cancelled: 排队中取消
     running --> succeeded: 进程成功 + 改动已持久化
-    running --> failed: 非零退出 / 超时 / 取消请求
+    running --> failed: 非零退出 / 超时
     running --> cancelled: 取消
-    succeeded --> [*]: 任务 → in_review
-    failed --> [*]: 任务 → blocked（或恢复）
-    cancelled --> [*]: 任务恢复 previous_status
+    succeeded --> [*]: 任务 → in_review（仅当仍为 in_progress）
+    failed --> [*]: 任务 → blocked（仅当仍为 in_progress）
+    cancelled --> [*]: 任务恢复 previous_status（仅当仍为 in_progress）
 ```
 
 运行系统是「持久队列 + 内存调度」：`run` 表是事实来源，内存只保存 claim、
@@ -225,8 +254,9 @@ stateDiagram-v2
 
 - 进程内：业务写发布 `issue.updated` / `comment.updated` / `run.updated`；
   运行事件经批处理后发布 `run.log`。
-- 跨进程：每个 API 写事务自增 `board_revision`；独立连接每 2 秒轮询，
-  变化时广播 `board.changed`，客户端重新拉取。
+- 跨进程：每个 API 写事务提交后自增 `board_revision`；独立连接每 2 秒轮询，
+  变化时广播 `board.changed`，客户端重新拉取。运行队列写入刻意不自增，避免
+  agent 高频输出触发整板刷新。
 - 慢消费者：广播容量 1024，落后时服务端发送 `resync`，客户端重取状态后按
   `lastSeq` 继续读取运行日志。
 - 桌面窗口在托盘中可能被 WebView 挂起，恢复焦点时前端全量失效一次。
@@ -247,6 +277,20 @@ stateDiagram-v2
 位置算法使用 f64：插入取中点、顶部/底部 ±1024、间距小于 `1e-3` 时整列重排。
 它避免了「每次移动都重写整列」，同时用重排保证不会耗尽精度。
 
+关键阈值（完整规则见各实现文档）：
+
+| 项 | 值 |
+| --- | --- |
+| API 请求体 | 1 MiB |
+| 任务列表 `limit` | 默认 2000，上限 2000 |
+| 批量操作 | 最多 200 项 |
+| SQLite `busy_timeout` | 5 秒 |
+| SSE 广播缓冲 | 1024 条 |
+| 单次运行事件保留 | 50,000 条 |
+| 事件回放窗口 | 最新 2,000 条 |
+| 跨进程看板轮询 | 2 秒 |
+| 看板列表兜底刷新 | 60 秒 |
+
 ## 7. 执行与隔离模型
 
 - **工作目录**：每次运行在数据目录下创建
@@ -261,19 +305,22 @@ stateDiagram-v2
 - **清理**：默认保留 7 天，启动时只回收干净且过期的 worktree；脏目录、补丁
   文件与分支保留。
 
+运行子系统的实现细节见 [backend.md](backend.md) §6，产品侧行为见
+[features.md](features.md) §7。
+
 ## 8. 安全模型
 
 | 面 | 措施 |
 | --- | --- |
-| 网络暴露 | 只绑定 `127.0.0.1`；CLI 只接受回环地址（远程需显式 `ALLOW_REMOTE=1`） |
-| 鉴权 | 除健康检查外全部要求 Bearer token；常量时间比较；桌面与服务器共用持久化 token 文件 |
-| token 存储 | 桌面数据目录 / 服务器数据库同目录，Unix `0600`；CLI 只在 `config` 显示前 4 位 |
+| 网络暴露 | 只绑定 `127.0.0.1`；CLI 只接受回环地址（远程需显式 `LIGHTHOUSE_TASK_BOARD_ALLOW_REMOTE=1`） |
+| 鉴权 | 除健康检查外全部要求 Bearer token；常量时间比较；桌面与使用同一数据目录的独立服务器共用持久化 token 文件 |
+| token 存储 | 桌面数据目录 / 服务器数据库同目录，Unix `0600`；CLI 只在 `config`/`doctor` 显示前 4 位 |
 | 租户 | `X-Tenant-ID` 必须是 UUID 且存在；所有查询带租户条件；跨租户表现为 404 |
 | CORS | 仅 Tauri 与 Vite 开发源；只允许必要头 |
 | 请求体 | 1 MiB 上限，统一 400 |
 | 运行输出 | 落盘与广播前脱敏 token、密钥、认证头；原始未脱敏内容不落地 |
 | 子进程 | 不经过 shell；任务文本作为独立参数或 stdin；环境变量白名单 |
-| 归档 | CLI/技能拒绝归档；服务端归档是软删除且需人类操作 |
+| 归档 | CLI/技能拒绝归档；服务端归档是软删除，设计上由人在桌面执行 |
 
 ## 9. 可靠性与恢复
 

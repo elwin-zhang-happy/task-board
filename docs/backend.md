@@ -2,7 +2,7 @@
 
 本文描述 `crates/backend` 的模块结构、请求处理链路、业务规则与运行子系统实现。
 接口契约见 [http-api.md](http-api.md)，表结构见 [data-model.md](data-model.md)，
-进程与部署视角见 [architecture.md](architecture.md)。
+进程与部署视角见 [architecture.md](architecture.md)。文档导航见 [README.md](README.md)。
 
 ## 1. Crate 结构与入口
 

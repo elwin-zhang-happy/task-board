@@ -66,7 +66,7 @@ Vite uses port `1420` with `strictPort`; do not change it. Rust checks include `
 
 ## Testing Guidelines
 
-No frontend test framework or coverage target is configured. Prefer Vitest for Vue/TypeScript and colocated Rust `#[cfg(test)]` tests. Name tests by observable behavior, such as `adds_issue_to_matching_column`. Before submitting, run `npm run build`, `cargo test`, and `cargo clippy`; manually smoke-test desktop UI changes.
+Vitest is configured for Vue/TypeScript (`vitest.config.ts`, `src/**/*.spec.ts`); no coverage target is enforced. Prefer colocated Rust `#[cfg(test)]` tests. Name tests by observable behavior, such as `adds_issue_to_matching_column`. Before submitting, run `npm run build`, `npm test`, `cargo test`, and `cargo clippy`; manually smoke-test desktop UI changes.
 
 ## Commit & Pull Request Guidelines
 

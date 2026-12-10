@@ -68,7 +68,7 @@ CLI 统一处理地址、token、租户、超时、输出上限和归档/建卡�
 
 | 命令 | 用途 |
 | --- | --- |
-| `tb show <card> [--comments] [--json]` | 取一张卡（默认连评论） |
+| `tb show <card> [--comments] [--json]` | 取一张卡；加 `--comments` 同时取评论 |
 | `tb ls [status] [--limit N] [--all] [--project P]` | 按看板顺序列卡 |
 | `tb find <query> [--limit N] [--fts] [--full]` | 搜标题+描述 |
 | `tb add --title ... --desc-file -` | 建卡（五节描述 + 验收清单） |

@@ -2,6 +2,7 @@
 
 本文件描述 Lighthouse Task Board 暴露的全部 HTTP 接口。后端位于 `crates/backend`（Axum + SQLite），
 桌面应用与独立服务器共用同一套 Router，因此下面的接口在两种运行形态下完全一致。
+文档导航见 [README.md](README.md)。
 
 - 所有业务接口都是本地回环上的 JSON-over-HTTP 调用，没有 GraphQL、RPC 或 IPC 入口。
 - 前端（`src/api/`）只通过本文件描述的接口访问业务数据；`invoke` 仅用于取得 API 配置。
@@ -12,10 +13,14 @@
 ### 1.1 桌面应用（Tauri）
 
 - 监听地址：`http://127.0.0.1:<port>`，端口从 `17820` 开始，在 `17820–17839` 内取第一个可用端口。
-- 数据库：`app_data_dir/lighthouse-task-board.db`。macOS 为
-  `~/Library/Application Support/com.lighthouse.taskboard/lighthouse-task-board.db`。
-- Bearer token：进程启动时随机生成（256 位，十六进制），只通过 `api_config` IPC 命令交给
-  WebView。**外部进程读不到这个 token**，因此除 `/api/health` 外无法直接调用。
+- 数据库：应用数据目录下的 `lighthouse-task-board.db`（Windows
+  `%APPDATA%\com.lighthouse.taskboard`、macOS
+  `~/Library/Application Support/com.lighthouse.taskboard`、Linux
+  `${XDG_DATA_HOME:-~/.local/share}/com.lighthouse.taskboard`）。
+- Bearer token：持久化在 `app_data_dir/api-token`（Unix 权限 `0600`），启动时加载、
+  缺失时生成；通过 `api_config` IPC 命令交给 WebView。本机 `tb` CLI 读取同一文件
+  （或工作目录、环境变量中的 token）并与端口自动配对，因此 agent 不需要直接处理
+  token。不要把 token 写进共享脚本、URL 或日志。
 - 租户：`00000000-0000-0000-0000-000000000001`。
 
 ### 1.2 独立服务器（供本地 agent / 浏览器调试）

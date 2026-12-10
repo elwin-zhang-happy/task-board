@@ -14,15 +14,22 @@ skill 提供 Rust CLI（`crates/tb`）作为这套接口的受约束封装：age
 
 ## 文档
 
-- Agent skill：[skills/lighthouse-task-board/SKILL.md](skills/lighthouse-task-board/SKILL.md)
-- 功能说明：[docs/features.md](docs/features.md)
-- HTTP 接口文档：[docs/http-api.md](docs/http-api.md)
-- 架构设计：[docs/architecture.md](docs/architecture.md)
-- 框架设计：[docs/framework.md](docs/framework.md)
-- 后端实现：[docs/backend.md](docs/backend.md)
-- 前端实现：[docs/frontend.md](docs/frontend.md)
-- 数据模型：[docs/data-model.md](docs/data-model.md)
-- 桌面外壳、CLI 与技能接入：[docs/desktop-cli.md](docs/desktop-cli.md)
+- [工程文档索引](docs/README.md) — 文档地图、推荐阅读路径与单一事实来源
+- [Agent skill](skills/lighthouse-task-board/SKILL.md) — agent 的建卡、取卡与状态流转规则
+
+产品与接口：
+
+- [功能说明](docs/features.md)
+- [HTTP 接口文档](docs/http-api.md)
+
+架构与实现：
+
+- [架构设计](docs/architecture.md)
+- [框架设计](docs/framework.md)
+- [后端实现](docs/backend.md)
+- [前端实现](docs/frontend.md)
+- [数据模型](docs/data-model.md)
+- [桌面外壳、CLI 与技能接入](docs/desktop-cli.md)
 
 ## Skill 与 CLI 接入
 
@@ -52,12 +59,8 @@ tb add --title "登录失败后保留原页面" --desc-file -
 `cargo install --path crates/tb`。
 
 命令工具若被客户端沙箱限制访问本机回环端口，需要在客户端放行（Claude Code：
-`sandbox.network.allowLocalBinding: true`）。此前仓库根目录的 `.mcp.json` 已删除；
-如果曾在用户级单独注册过 `lighthouse-task-board` MCP server，用
-`claude mcp remove lighthouse-task-board` 移除。
-
-更新到本版本后需要重启桌面应用一次，让它改用持久化 token；在此之前，agent 访问
-正在运行的旧实例会得到 401。
+`sandbox.network.allowLocalBinding: true`）。从 MCP 旧版本升级、或从随机 token
+旧版本升级时的处理见 [docs/desktop-cli.md](docs/desktop-cli.md) §10.1。
 
 ## 架构
 
@@ -71,7 +74,7 @@ tb add --title "登录失败后保留原页面" --desc-file -
 
 ## 后台常驻
 
-关闭主窗口不会退出应用：窗口隐藏到菜单栏，本地 API 与 agent 运行队列继续工作。菜单栏菜单可以打开看板、查看运行中/排队数量、开关「登录时启动」或退出应用。登录启动以 `--background` 运行（不显示窗口），也可以手动执行同样的命令把应用作为纯菜单栏进程启动。需要崩溃自愈或完全无界面的无人值守时，请独立运行 `server` 并由 launchd/systemd 之类的系统守护进程管理。
+菜单栏图标可用时，关闭主窗口不会退出应用：窗口隐藏到菜单栏，本地 API 与 agent 运行队列继续工作；图标创建失败时关闭窗口会正常退出。菜单栏菜单可以打开看板、查看运行中/排队数量、开关「登录时启动」或退出应用。登录启动以 `--background` 运行（不显示窗口），也可以手动执行同样的命令把应用作为纯菜单栏进程启动。需要崩溃自愈或完全无界面的无人值守时，请独立运行 `server` 并由 launchd/systemd 之类的系统守护进程管理。
 
 ## 开发
 

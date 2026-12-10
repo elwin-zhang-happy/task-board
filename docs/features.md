@@ -6,7 +6,7 @@ agent 用它把需求拆成可独立验收的卡片、建子任务、查询并�
 
 - 业务数据全部走本地 HTTP 接口，接口的完整定义见 [http-api.md](http-api.md)。
 - 单机只有一个本地租户；所有数据按租户隔离，为将来拆分服务器与多租户预留结构。
-- 当前版本已支持本文列出的全部功能。
+- 当前版本已支持本文列出的全部功能。文档导航见 [README.md](README.md)。
 
 ---
 
@@ -15,13 +15,15 @@ agent 用它把需求拆成可独立验收的卡片、建子任务、查询并�
 | 形态 | 用途 | 说明 |
 | --- | --- | --- |
 | 桌面应用（Tauri） | 日常使用 | 启动时自动拉起本地 API，窗口直接可用；同一时间只运行一个实例，再次启动会聚焦已有窗口 |
-| 独立服务器 | 本地 agent、脚本、浏览器调试 | 与桌面应用共用数据库与路由，可单独指定数据库、端口和 token |
+| 独立服务器 | 本地 agent、脚本、浏览器调试 | 可与桌面应用共用同一数据库和路由；也可用 `--db` / `--port` / `--token` 单独配置 |
 | 浏览器调试 | 前端开发 | Vite 开发服务器连接独立服务器，通过环境变量注入 API 地址、token 与租户 |
 
 桌面模式：
 
 - API 监听 `127.0.0.1`，端口从 `17820` 开始，在 `17820–17839` 内取第一个可用端口。
-- 数据库位于应用数据目录：macOS 为 `~/Library/Application Support/com.lighthouse.taskboard/lighthouse-task-board.db`。
+- 数据库位于应用数据目录：Windows `%APPDATA%\com.lighthouse.taskboard`、macOS
+  `~/Library/Application Support/com.lighthouse.taskboard`、Linux
+  `${XDG_DATA_HOME:-~/.local/share}/com.lighthouse.taskboard`。
 - 从旧名称（Task Board）升级时，首次启动会把旧应用数据目录（macOS 为 `~/Library/Application Support/com.taskboard.app`）里的数据库、token、备份与日志复制到新目录；新目录已有数据库时不覆盖，旧目录保留不动。
 - 访问 token 持久化在应用数据目录的 `api-token`（Unix 权限 `0600`），启动时加载、缺失时生成；本地 CLI 读取同一文件，从而与桌面看板共用凭据。
 
@@ -50,9 +52,10 @@ cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 
 ### 1.1 后台常驻与菜单栏
 
-桌面应用默认常驻后台，关闭窗口不退出，适合长时间挂着 agent 运行：
+桌面应用默认常驻后台；菜单栏图标可用时，关闭窗口不退出，适合长时间挂着 agent 运行：
 
-- 关闭主窗口（macOS 红色按钮或 `Cmd+W`）只隐藏窗口；进程、本地 API 与运行队列继续工作，正在运行和排队的 agent 任务不受影响。
+- 菜单栏图标可用时，关闭主窗口（macOS 红色按钮或 `Cmd+W`）只隐藏窗口；进程、本地 API 与运行队列继续工作，正在运行和排队的 agent 任务不受影响。
+- 若菜单栏图标创建失败，关闭窗口会正常退出进程：没有托盘时隐藏窗口会让应用无法恢复。
 - 菜单栏图标常驻，左键打开菜单：
   - 「打开看板」「运行中：N」「排队中：N」「登录时启动」「退出 Lighthouse Task Board」。
   - 双击图标可直接打开看板；macOS 点击 Dock 图标同样会恢复窗口。
@@ -65,6 +68,7 @@ cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 - 单实例：重复启动只会聚焦已有窗口；带 `--background` 的重复启动不会抢焦点。
 - 退出：菜单栏「退出 Lighthouse Task Board」或 `Cmd+Q`。退出前会把仍在运行的 run 标记为中断，与崩溃后下次启动的恢复逻辑一致。
 - 这是常驻桌面进程，不是系统守护进程：进程被强杀或崩溃后不会自动拉起。需要崩溃自愈或完全无界面时，请使用独立 `server` 配合 launchd/systemd 管理。
+- 启动顺序、窗口与托盘的实现细节见 [desktop-cli.md](desktop-cli.md) §2–§5。
 
 ---
 
@@ -331,14 +335,15 @@ cargo run -p lighthouse-task-board-backend --bin server -- --port 17820
 - 每次运行在应用数据目录下按租户创建的独立 git worktree 中执行，并使用 `agent/TASK-<编号>-<运行标识>` 分支。
 - worktree 只隔离 git 工作树，不是文件系统沙箱；该功能按「受信任的本机执行」设计。
 - 清理 worktree 前，运行器必须先把改动 commit 或导出 patch 并确认保存成功；未持久化的改动不会被删除。
-- 默认保留 worktree 7 天；可通过环境变量 `LIGHTHOUSE_TASK_BOARD_WORKTREE_CLEANUP` 改为成功后删除、保留指定天数或永不删除。
+- 默认保留 worktree 7 天；可用环境变量 `LIGHTHOUSE_TASK_BOARD_WORKTREE_CLEANUP` 设为
+  `keep:N`（保留 N 天）、`on_success`（成功后删除）或 `never`（永不删除）。
 - 分支不会自动删除。
 - 子进程使用显式的环境变量白名单，保留登录所需的 Claude 环境变量；不经过 shell，任务文本作为独立参数传入。
 
 ### 7.7 取消、超时与恢复
 
 - 取消排队中的运行会立即结束，不修改任务状态。
-- 取消运行中的运行会先请求进程组退出，仍未退出则强制终止；5 秒内确认退出。
+- 取消运行中的运行会先向进程组发终止信号，4 秒内未退出则强制终止，并最多再等 2 秒。
 - 超时按取消处理：运行记为 `failed`、错误码为 `timeout`，任务恢复运行前状态。
 - 应用退出或崩溃时，运行中的运行标记为 `failed(interrupted)`；任务若仍在 `in_progress` 且未归档则变为 `blocked`，否则保留当前状态并写入说明评论。
 - 排队中的运行在应用重启后继续排队。

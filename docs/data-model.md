@@ -1,14 +1,17 @@
 # Lighthouse Task Board 数据模型
 
 本文描述后端 SQLite 数据库的结构、约束、索引与生命周期。接口字段的完整定义见
-[http-api.md](http-api.md)，模块实现见 [backend.md](backend.md)。
+[http-api.md](http-api.md)，模块实现见 [backend.md](backend.md)。文档导航见
+[README.md](README.md)。
 
 - 数据库为单文件 SQLite，桌面应用与独立 `server` 共用；启动时启用 WAL、
   `synchronous=NORMAL`、外键约束与 5 秒 busy timeout。
 - 除 `tenant`、`status_def`、`board_revision` 等系统表外，所有业务表都带
   `tenant_id`，查询、唯一约束、外键与索引均以租户为前缀。
-- 所有 id 为 UUID 字符串，主键使用 UUID v7（时间有序）；时间戳为 RFC 3339 UTC
-  文本。任务编号 `number` 是租户内自增整数，和 UUID 主键并存。
+- 业务实体主键是 UUID 字符串，使用 UUID v7（时间有序）；例外是 `status_def.key`
+  （固定状态键）、`board_revision.id`（固定 1）和迁移生成的确定性默认项目 id
+  `default-<tenant_id>`。时间戳为 RFC 3339 UTC 文本。任务编号 `number` 是租户内
+  自增整数，和 UUID 主键并存。
 - schema 由 `crates/backend/migrations/` 下的 10 个迁移文件定义，编译期嵌入
   `sqlx::migrate!`，启动时自动执行。
 
@@ -253,8 +256,8 @@ CREATE VIRTUAL TABLE issue_fts USING fts5(
 | `created_at` | |
 
 - `project_default_idx (tenant_id) WHERE is_default = 1` 保证每租户至多一个默认项目。
-- 迁移为每个已有租户插入确定性 id 的默认项目 `default-<tenant_id>`，并把旧卡片
-  回填到该项目。
+- 迁移为每个已有租户插入确定性 id 的默认项目 `default-<tenant_id>`（不是 UUID），
+  并把旧卡片回填到该项目。
 - 默认项目不能删除；仍有卡片（含已归档）的项目也不能删除。
 - 租户的第一个项目自动成为默认项目；`ensure_default_project` 在任务写事务内
   兜底创建或提升。
