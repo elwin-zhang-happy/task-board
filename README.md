@@ -17,6 +17,12 @@ skill 提供 Rust CLI（`crates/tb`）作为这套接口的受约束封装：age
 - Agent skill：[skills/lighthouse-task-board/SKILL.md](skills/lighthouse-task-board/SKILL.md)
 - 功能说明：[docs/features.md](docs/features.md)
 - HTTP 接口文档：[docs/http-api.md](docs/http-api.md)
+- 架构设计：[docs/architecture.md](docs/architecture.md)
+- 框架设计：[docs/framework.md](docs/framework.md)
+- 后端实现：[docs/backend.md](docs/backend.md)
+- 前端实现：[docs/frontend.md](docs/frontend.md)
+- 数据模型：[docs/data-model.md](docs/data-model.md)
+- 桌面外壳、CLI 与技能接入：[docs/desktop-cli.md](docs/desktop-cli.md)
 
 ## Skill 与 CLI 接入
 

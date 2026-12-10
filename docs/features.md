@@ -23,7 +23,7 @@ agent 用它把需求拆成可独立验收的卡片、建子任务、查询并�
 - API 监听 `127.0.0.1`，端口从 `17820` 开始，在 `17820–17839` 内取第一个可用端口。
 - 数据库位于应用数据目录：macOS 为 `~/Library/Application Support/com.lighthouse.taskboard/lighthouse-task-board.db`。
 - 从旧名称（Task Board）升级时，首次启动会把旧应用数据目录（macOS 为 `~/Library/Application Support/com.taskboard.app`）里的数据库、token、备份与日志复制到新目录；新目录已有数据库时不覆盖，旧目录保留不动。
-- 访问 token 在进程启动时随机生成，只交给应用内页面；外部进程拿不到该 token。
+- 访问 token 持久化在应用数据目录的 `api-token`（Unix 权限 `0600`），启动时加载、缺失时生成；本地 CLI 读取同一文件，从而与桌面看板共用凭据。
 
 独立服务器：
 
