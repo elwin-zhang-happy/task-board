@@ -69,6 +69,24 @@ pub async fn bootstrap(
     Extension(AuthenticatedDevice(device)): Extension<AuthenticatedDevice>,
     body: Body,
 ) -> Result<Json<BootstrapResponse>, ApiError> {
+    // Read and bound the body before taking SQLite's write lock. A slow or
+    // stalled upload must not block every other write while it waits.
+    let mut body = body;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut total_bytes = 0usize;
+    while let Some(frame) = body.frame().await {
+        let frame =
+            frame.map_err(|_| ApiError::BadRequest("request body could not be read".into()))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        total_bytes += data.len();
+        if total_bytes > MAX_BOOTSTRAP_BYTES {
+            return Err(ApiError::PayloadTooLarge);
+        }
+        buffer.extend_from_slice(&data);
+    }
+
     let mut transaction = state
         .pool
         .begin_with("BEGIN IMMEDIATE")
@@ -86,42 +104,16 @@ pub async fn bootstrap(
 
     let received_at = store::now_rfc3339();
     let mut counters = ImportCounters::default();
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut body = body;
-
-    while let Some(frame) = body.frame().await {
-        let frame =
-            frame.map_err(|_| ApiError::BadRequest("request body could not be read".into()))?;
-        let Ok(data) = frame.into_data() else {
+    for line in buffer.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
             continue;
-        };
-        total_bytes += data.len();
-        if total_bytes > MAX_BOOTSTRAP_BYTES {
-            return Err(ApiError::PayloadTooLarge);
         }
-        buffer.extend_from_slice(&data);
-
-        while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=position).collect();
-            import_line(
-                &mut transaction,
-                &device.id,
-                &received_at,
-                &mut counters,
-                &line[..line.len() - 1],
-            )
-            .await?;
-        }
-    }
-
-    if !buffer.is_empty() {
         import_line(
             &mut transaction,
             &device.id,
             &received_at,
             &mut counters,
-            &buffer,
+            line,
         )
         .await?;
     }

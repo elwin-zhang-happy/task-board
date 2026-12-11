@@ -10,7 +10,9 @@ Group=lighthouse
 StateDirectory=lighthouse-sync
 StateDirectoryMode=0750
 # Bind loopback only; Caddy/Nginx on the same host terminates TLS.
-ExecStart=/usr/local/bin/sync-server serve --data-dir /var/lib/lighthouse-sync --bind 127.0.0.1:17830
+# --trust-proxy is required with the documented reverse-proxy topology so
+# failed-auth throttling is per client, not per 127.0.0.1.
+ExecStart=/usr/local/bin/sync-server serve --data-dir /var/lib/lighthouse-sync --bind 127.0.0.1:17830 --trust-proxy
 Environment=SYNC_LOG=info
 Restart=on-failure
 RestartSec=3

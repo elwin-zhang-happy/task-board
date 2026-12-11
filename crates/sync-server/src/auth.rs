@@ -133,7 +133,7 @@ fn client_ip(config: &Config, request: &Request) -> Option<IpAddr> {
             .headers()
             .get("x-forwarded-for")
             .and_then(|value| value.to_str().ok())
-        && let Some(first) = value.split(',').next()
+        && let Some(first) = value.rsplit(',').next()
         && let Ok(ip) = first.trim().parse()
     {
         return Some(ip);
@@ -180,7 +180,9 @@ mod tests {
         let mut config = Config::new("data").unwrap();
         config.trust_proxy = true;
 
-        let forwarded = request_with_peer(Some("203.0.113.5, 10.0.0.1"));
+        // Proxies append the peer; the rightmost hop is the one we trust. The
+        // leftmost value is client-controlled and must not be used.
+        let forwarded = request_with_peer(Some("198.51.100.7, 203.0.113.5"));
         assert_eq!(
             client_ip(&config, &forwarded),
             Some(IpAddr::from([203, 0, 113, 5]))

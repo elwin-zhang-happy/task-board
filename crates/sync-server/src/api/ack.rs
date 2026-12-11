@@ -10,8 +10,10 @@ use crate::{
     auth::AuthenticatedDevice,
     error::ApiError,
     state::AppState,
-    store::{changes, devices, meta},
+    store::{devices, meta},
 };
+
+use super::shared::high_water;
 
 /// Advances `last_ack_seq` so pruning can tell which history is still needed.
 ///
@@ -27,7 +29,7 @@ pub async fn ack(
 
     let mut connection = state.pool.acquire().await.map_err(ApiError::Database)?;
     let connection = &mut *connection;
-    let latest = changes::max_seq(connection).await?;
+    let latest = high_water(connection).await?;
 
     // Clamp to the current tail: an ack can only reflect changes the client
     // actually pulled, and an inflated value would weaken pruning for others.

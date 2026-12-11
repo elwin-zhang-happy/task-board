@@ -199,6 +199,7 @@ pub struct SyncService {
     sse: Mutex<Option<Worker>>,
     lease_worker: Mutex<Option<Worker>>,
     sse_connected: AtomicBool,
+    restoring: AtomicBool,
     wake: Notify,
 }
 
@@ -225,8 +226,21 @@ impl SyncService {
             sse: Mutex::new(None),
             lease_worker: Mutex::new(None),
             sse_connected: AtomicBool::new(false),
+            restoring: AtomicBool::new(false),
             wake: Notify::new(),
         }
+    }
+
+    /// Whether a snapshot restore is replacing local rows. Local write
+    /// endpoints reject writes while this is true, so an edit cannot be
+    /// overwritten by a batch that was already in flight.
+    pub fn is_restoring(&self) -> bool {
+        self.restoring.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_restoring(&self, value: bool) {
+        self.restoring
+            .store(value, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Database pool (used by the bootstrap/restore flows).
@@ -742,35 +756,53 @@ impl SyncService {
 
     /// Reserves a number block when fewer than 20% remain.
     ///
+    /// Returns whether card creation should use the server-issued blocks. It
+    /// returns `false` when sync is disabled or the hub workspace is still
+    /// empty: before bootstrap the local counter must keep numbering so the
+    /// existing board does not collide with a block allocated from 1.
+    ///
     /// Called before creating a card so the transaction never waits on the
     /// network. A non-owner process only consumes the shared block; when it
     /// cannot reserve and no numbers are left it returns the explicit
     /// `number_block_exhausted` error.
-    pub async fn ensure_number_block(&self) -> Result<(), AppError> {
+    pub async fn ensure_number_block(&self) -> Result<bool, AppError> {
         if !self.is_enabled().await {
-            return Ok(());
+            return Ok(false);
         }
         let _guard = self.number_lock.lock().await;
         let mut conn = self.pool.acquire().await?;
         let balance = numbers::balance(&mut conn).await?;
         if !numbers::needs_reservation(balance) {
-            return Ok(());
+            return Ok(balance > 0);
         }
         drop(conn);
 
         let Ok(transport) = self.transport().await else {
             return if balance > 0 {
-                Ok(())
+                Ok(true)
             } else {
                 Err(numbers::exhausted())
             };
         };
         if !self.is_owner().await {
             return if balance > 0 {
-                Ok(())
+                Ok(true)
             } else {
                 Err(numbers::exhausted())
             };
+        }
+
+        match transport.client.info().await {
+            Ok(info) if !info.workspace.initialized => return Ok(false),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "failed to read sync info before reserving numbers");
+                return if balance > 0 {
+                    Ok(true)
+                } else {
+                    Err(numbers::exhausted())
+                };
+            }
         }
 
         match transport
@@ -780,12 +812,12 @@ impl SyncService {
         {
             Ok(response) => {
                 self.store_number_block(&response).await?;
-                Ok(())
+                Ok(true)
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to reserve a sync number block");
                 if balance > 0 {
-                    Ok(())
+                    Ok(true)
                 } else {
                     Err(numbers::exhausted())
                 }
@@ -998,6 +1030,23 @@ impl SyncService {
                 status: SyncState::ResetRequired.as_str().to_owned(),
                 captured,
                 message: Some("restore from a snapshot is required".to_owned()),
+                ..RunSummary::default()
+            });
+        } else if cursor == 0 && local_data {
+            // A populated device joining an initialized workspace is the
+            // deferred v1.1 merge. Never push+pull silently: it creates
+            // duplicate projects/labels and LWW overwrites.
+            self.set_state(
+                SyncState::NeedsRestore,
+                Some("this device already has data; restore or clear it before syncing".to_owned()),
+            )
+            .await;
+            return Ok(RunSummary {
+                status: SyncState::NeedsRestore.as_str().to_owned(),
+                captured,
+                message: Some(
+                    "this device already has data; restore or clear it before syncing".to_owned(),
+                ),
                 ..RunSummary::default()
             });
         } else if cursor == 0 && pristine && info.counts.entities > 0 {
@@ -1332,6 +1381,7 @@ impl SyncService {
                 (SELECT COUNT(*) FROM label) + \
                 (SELECT COUNT(*) FROM issue_comment) + \
                 (SELECT COUNT(*) FROM issue_activity) + \
+                (SELECT COUNT(*) FROM project WHERE is_default = 0) + \
                 (SELECT COUNT(*) FROM sync_entity_state) + \
                 (SELECT COUNT(*) FROM sync_outbox)",
         )
@@ -1359,6 +1409,7 @@ impl SyncService {
                         .execute(&mut *conn)
                         .await?;
                 }
+                numbers::clear_blocks(conn).await?;
                 triggers::mark_all_dirty(conn, now).await?;
                 Ok(())
             })
@@ -1427,6 +1478,7 @@ impl SyncService {
                     return Ok(());
                 }
                 numbers::reset_counter_to_max_plus_one(conn, LOCAL_TENANT_ID).await?;
+                numbers::clear_blocks(conn).await?;
                 triggers::uninstall(&mut *conn).await?;
                 capture::write_meta(&mut *conn, TRIGGERS_INSTALLED_KEY, "0").await?;
                 lease::release(&mut *conn, &owner).await?;

@@ -560,6 +560,23 @@ async fn issue_numbers_are_claimed_from_blocks_or_reassigned() {
         json!([{"entity_id": "issue-2", "old": 999, "new": 21}])
     );
 
+    // The server must raise the number field HLC when it rewrites a number, so
+    // a client that lost the push response can still repair its local row on
+    // the next pull (equal HLCs would otherwise be treated as idempotent).
+    let allocated = hub
+        .get(
+            &format!("{ENTITY}?entity_type=issue&entity_id=issue-2"),
+            Some(&first.key),
+        )
+        .await
+        .json();
+    assert_eq!(allocated["payload"]["number"], 21);
+    let original = Hlc::new(101, 0, first.id).to_string();
+    assert!(
+        allocated["field_hlcs"]["number"].as_str().unwrap() > original.as_str(),
+        "allocated number HLC must be newer than the requested one"
+    );
+
     let conflicting = push(
         &hub,
         &first.key,

@@ -2,7 +2,13 @@
 
 use std::sync::Arc;
 
+use tokio::sync::Semaphore;
+
 use crate::{config::Config, db, rate_limit::FailureLimiter, sse::EventHub};
+
+/// Concurrent snapshot streams allowed before new ones get 429. Kept below the
+/// pool size so a stalled reader cannot starve authentication or writes.
+pub const MAX_SNAPSHOT_STREAMS: usize = 2;
 
 /// Database pool, validated configuration, failed-auth throttle, and the SSE
 /// notification hub.
@@ -12,6 +18,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub auth_failures: Arc<FailureLimiter>,
     pub events: Arc<EventHub>,
+    pub snapshot_slots: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -21,6 +28,7 @@ impl AppState {
             config: Arc::new(config),
             auth_failures: Arc::new(FailureLimiter::default()),
             events: Arc::new(EventHub::new()),
+            snapshot_slots: Arc::new(Semaphore::new(MAX_SNAPSHOT_STREAMS)),
         }
     }
 

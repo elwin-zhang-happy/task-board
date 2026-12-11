@@ -66,9 +66,9 @@ docker compose -f deploy/sync-server/compose.yaml logs -f sync-server
 
 # 按设备名轮换/吊销；轮换保留设备 id、游标和号码段
 docker compose -f deploy/sync-server/compose.yaml run --rm sync-server \
-  key rotate laptop
+  key rotate --data-dir /data laptop
 docker compose -f deploy/sync-server/compose.yaml run --rm sync-server \
-  key revoke desktop
+  key revoke --data-dir /data desktop
 
 # 立即备份（VACUUM INTO，保留最近 10 份）；cron 示例：每天 03:15
 docker compose -f deploy/sync-server/compose.yaml run --rm sync-server \

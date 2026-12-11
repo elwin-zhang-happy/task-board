@@ -57,6 +57,16 @@ impl FailureLimiter {
 
         if failures.len() >= MAX_TRACKED_PEERS {
             failures.retain(|_, window| window.started.elapsed() < self.window);
+            // A flood of unique spoofed addresses can keep every entry fresh;
+            // evict the oldest window so the map stays bounded.
+            if failures.len() >= MAX_TRACKED_PEERS
+                && let Some(oldest) = failures
+                    .iter()
+                    .min_by_key(|(_, window)| window.started)
+                    .map(|(ip, _)| *ip)
+            {
+                failures.remove(&oldest);
+            }
         }
 
         let window = failures.entry(ip).or_insert(Window {
@@ -71,6 +81,11 @@ impl FailureLimiter {
         } else {
             window.failures = window.failures.saturating_add(1);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn tracked_len(&self) -> usize {
+        self.failures.lock().await.len()
     }
 }
 
@@ -109,5 +124,20 @@ mod tests {
 
         limiter.record_failure(ip(1)).await;
         assert!(!limiter.is_limited(ip(1)).await);
+    }
+
+    #[tokio::test]
+    async fn tracked_peers_stay_bounded_under_unique_ips() {
+        let limiter = FailureLimiter::default();
+        for n in 0..(MAX_TRACKED_PEERS + 100) {
+            let ip = IpAddr::from([
+                10,
+                ((n >> 16) & 0xff) as u8,
+                ((n >> 8) & 0xff) as u8,
+                (n & 0xff) as u8,
+            ]);
+            limiter.record_failure(ip).await;
+        }
+        assert!(limiter.tracked_len().await <= MAX_TRACKED_PEERS);
     }
 }

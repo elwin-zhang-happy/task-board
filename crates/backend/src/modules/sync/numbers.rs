@@ -30,6 +30,16 @@ pub fn needs_reservation(balance: i64) -> bool {
     balance <= LOW_WATERMARK
 }
 
+/// Drops all reserved blocks. Called when disabling sync, switching hubs, or
+/// finishing bootstrap/restore so numbers from an old identity are never
+/// reissued.
+pub async fn clear_blocks(conn: &mut SqliteConnection) -> Result<(), AppError> {
+    query("DELETE FROM sync_number_block")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Takes the next number from the lowest available block.
 ///
 /// Returns `None` when every block is exhausted; callers must surface
@@ -178,6 +188,17 @@ mod tests {
             .await
             .expect("duplicate");
         assert_eq!(balance(&mut conn).await.expect("balance"), 100);
+    }
+
+    #[tokio::test]
+    async fn clearing_blocks_removes_reserved_numbers() {
+        let (_temp_dir, pool) = connection().await;
+        let mut conn = pool.acquire().await.expect("connection");
+        insert_block(&mut conn, "block-1", 1, 100, "2026-12-11T00:00:00Z")
+            .await
+            .expect("block");
+        clear_blocks(&mut conn).await.expect("clear");
+        assert_eq!(balance(&mut conn).await.expect("balance"), 0);
     }
 
     #[tokio::test]

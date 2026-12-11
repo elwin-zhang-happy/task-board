@@ -14,6 +14,8 @@ use crate::{
     store::{changes, devices, entities, meta},
 };
 
+use super::shared::high_water;
+
 /// Reports everything a client needs before synchronizing.
 ///
 /// # Errors
@@ -30,7 +32,7 @@ pub async fn info(
 
     let mut connection = state.pool.acquire().await.map_err(ApiError::Database)?;
     let connection = &mut *connection;
-    let latest = changes::max_seq(connection).await?;
+    let latest = high_water(connection).await?;
     let entity_count = entities::count(connection).await?;
     let change_count = changes::count(connection).await?;
     let device_count = devices::count(connection).await?;

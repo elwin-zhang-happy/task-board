@@ -284,7 +284,7 @@ function askRestore(): void {
   pendingConfirm.value = {
     action: "restore",
     title: "从服务器恢复看板？",
-    body: "将用服务器快照重建本机看板；本机未推送的变更会先导出到 sync-recovery 文件，缺失的卡片会归档。",
+    body: "将用服务器快照重建本机看板；本机未推送的变更会先导出到 sync-recovery 文件，快照中没有的本地实体会被保留，不会自动归档或删除。",
     confirmLabel: "恢复",
     danger: true,
   };

@@ -327,11 +327,10 @@ pub async fn create(
     let label_ids = label_ids.ok_or_else(|| missing_field("label_ids"))?;
 
     // Reserving happens outside the write transaction because it may perform
-    // network I/O; the transaction only consumes the shared block.
-    let use_number_blocks = state.sync.is_enabled().await;
-    if use_number_blocks {
-        state.sync.ensure_number_block().await?;
-    }
+    // network I/O; the transaction only consumes the shared block. Before the
+    // first bootstrap the hub is empty, so this returns false and the local
+    // counter keeps numbering the existing board.
+    let use_number_blocks = state.sync.ensure_number_block().await?;
 
     let issue = state
         .with_write_tx(|tx| {

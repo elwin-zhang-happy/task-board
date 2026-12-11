@@ -2,8 +2,9 @@
 //!
 //! The upload is streamed as NDJSON in dependency order. Numbers are uploaded
 //! unchanged; the hub sets its counter to `max(number) + 1`. After the hub
-//! confirms, local entity state and the cursor are written and the initial
-//! dirty marks/outbox created while enabling sync are cleared.
+//! confirms, local entity state and the cursor are written; dirty/outbox rows
+//! created before the upload started are cleared, while edits made during the
+//! upload are kept for the next capture.
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -83,6 +84,8 @@ async fn bootstrap_inner(
     device_id: Uuid,
     backup: PathBuf,
 ) -> Result<BootstrapSummary, AppError> {
+    let upload_started_ms = i64::try_from(lease::now_ms()).unwrap_or(i64::MAX);
+    let upload_started_at = now_rfc3339()?;
     let (sender, receiver) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     let pool = service.pool().clone();
     let producer = tokio::spawn(async move {
@@ -110,7 +113,14 @@ async fn bootstrap_inner(
         .await
         .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))??;
 
-    let entities = finalize_bootstrap(service, device_id, &response).await?;
+    let entities = finalize_bootstrap(
+        service,
+        device_id,
+        &response,
+        upload_started_ms,
+        &upload_started_at,
+    )
+    .await?;
 
     if let Err(error) = service.reserve_after_restore(client).await {
         tracing::warn!(%error, "failed to reserve numbers after bootstrap");
@@ -194,6 +204,8 @@ async fn finalize_bootstrap(
     service: &SyncService,
     device_id: Uuid,
     response: &BootstrapResponse,
+    upload_started_ms: i64,
+    upload_started_at: &str,
 ) -> Result<usize, AppError> {
     let now = now_rfc3339()?;
     let _guard = service.write_lock().lock().await;
@@ -244,8 +256,14 @@ async fn finalize_bootstrap(
             }
         }
 
-        query("DELETE FROM sync_dirty").execute(&mut *conn).await?;
-        query("DELETE FROM sync_outbox").execute(&mut *conn).await?;
+        query("DELETE FROM sync_dirty WHERE dirty_at_ms < ?")
+            .bind(upload_started_ms)
+            .execute(&mut *conn)
+            .await?;
+        query("DELETE FROM sync_outbox WHERE created_at < ?")
+            .bind(upload_started_at)
+            .execute(&mut *conn)
+            .await?;
         capture::write_meta(conn, LAST_PULL_CURSOR_KEY, &response.cursor.to_string()).await?;
         capture::write_meta(conn, LAST_SYNC_AT_KEY, &now).await?;
         if let Some(max_hlc) = max_hlc {
@@ -262,6 +280,7 @@ async fn finalize_bootstrap(
             i64::try_from(response.next_number).unwrap_or(i64::MAX),
         )
         .await?;
+        numbers::clear_blocks(conn).await?;
         triggers::install(&mut *conn).await?;
         Ok::<usize, AppError>(entities)
     }

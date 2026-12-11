@@ -147,7 +147,18 @@ async fn test_sync(
     };
 
     let loaded = config::load(&state.config().data_dir());
-    let server_url = temporary_url.unwrap_or_else(|| loaded.settings.server_url.clone());
+    let stored_url = loaded.settings.server_url.clone();
+    let using_temporary_url = temporary_url
+        .as_deref()
+        .is_some_and(|url| url != stored_url);
+    if using_temporary_url && temporary_key.is_none() {
+        // Never send the stored device key to a different host. The same guard
+        // exists in `apply_settings`; test-connection must not bypass it.
+        return Err(AppError::Validation {
+            fields: std::collections::BTreeMap::from([("key".to_owned(), "required".to_owned())]),
+        });
+    }
+    let server_url = temporary_url.unwrap_or(stored_url);
     if server_url.is_empty() {
         return Err(AppError::Validation {
             fields: std::collections::BTreeMap::from([(

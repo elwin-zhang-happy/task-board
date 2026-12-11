@@ -827,7 +827,14 @@ async fn unique_name(
         return Ok(name.to_owned());
     }
     let suffix: String = entity_id.chars().take(8).collect();
-    Ok(format!("{name} ({suffix})"))
+    let suffix = format!(" ({suffix})");
+    let max_chars = match table {
+        "label" => entity::MAX_LABEL_NAME_CHARS,
+        _ => entity::MAX_PROJECT_NAME_CHARS,
+    };
+    let available = max_chars.saturating_sub(suffix.chars().count());
+    let base: String = name.trim().chars().take(available).collect();
+    Ok(format!("{base}{suffix}"))
 }
 
 async fn row_exists(
@@ -890,7 +897,13 @@ async fn existing_label_ids(
     ids: &[String],
 ) -> Result<Vec<String>, AppError> {
     let mut existing = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for id in ids {
+        if !seen.insert(id.as_str()) {
+            // Old or malformed sync data may contain duplicate ids; the
+            // issue_label primary key would abort the whole apply page.
+            continue;
+        }
         let found =
             query_scalar::<_, i64>("SELECT 1 FROM label WHERE tenant_id = ? AND id = ? LIMIT 1")
                 .bind(tenant.to_string())
@@ -1046,6 +1059,21 @@ mod tests {
         .execute(&mut *conn)
         .await
         .expect("issue");
+    }
+
+    #[tokio::test]
+    async fn collision_rename_fits_the_name_limit() {
+        let (_temp_dir, state) = state().await;
+        let mut conn = state.pool.acquire().await.expect("connection");
+        let long = "x".repeat(entity::MAX_LABEL_NAME_CHARS);
+        insert_label(&mut conn, "label-1", &long).await;
+        let unique = unique_name(&mut conn, "label", tenant(), &long, "label-2")
+            .await
+            .expect("unique name");
+        assert!(
+            unique.chars().count() <= entity::MAX_LABEL_NAME_CHARS,
+            "{unique} is too long"
+        );
     }
 
     #[tokio::test]

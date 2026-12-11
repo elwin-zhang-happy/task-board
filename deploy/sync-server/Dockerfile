@@ -6,6 +6,11 @@ FROM rust:1.98-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# The root workspace lists src-tauri; Cargo needs its manifest to load the
+# workspace even though only the sync-server package is built.
+COPY src-tauri/Cargo.toml ./src-tauri/Cargo.toml
+COPY src-tauri/build.rs ./src-tauri/build.rs
+COPY src-tauri/src ./src-tauri/src
 RUN cargo build --release --locked -p lighthouse-task-board-sync-server --bin sync-server
 
 FROM debian:bookworm-slim AS runtime

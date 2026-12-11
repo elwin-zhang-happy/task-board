@@ -14,6 +14,8 @@ use crate::{
     store::{changes, meta},
 };
 
+use super::shared::high_water;
+
 /// Room kept for the JSON envelope and cursor fields.
 const ENVELOPE_BUDGET: usize = 1024;
 
@@ -49,7 +51,7 @@ pub async fn pull(
 
     let pruned_through = meta::pruned_through(connection).await?;
     if since < pruned_through {
-        let latest = changes::max_seq(connection).await?;
+        let latest = high_water(connection).await?;
         return Err(ApiError::ResetRequired {
             pruned_through,
             latest,
@@ -78,7 +80,7 @@ pub async fn pull(
         .last()
         .and_then(|change| change.seq)
         .unwrap_or(since);
-    let latest_cursor = changes::max_seq(connection).await?;
+    let latest_cursor = high_water(connection).await?;
 
     Ok(Json(PullResponse {
         changes: selected,

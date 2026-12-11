@@ -236,6 +236,12 @@ impl AppState {
     where
         F: for<'a> FnOnce(&'a mut SqliteTransaction<'static>) -> WriteTransactionFuture<'a, T>,
     {
+        if self.sync.is_restoring() {
+            return Err(AppError::Conflict {
+                code: "sync_restore_in_progress",
+                message: "A sync restore is running; try again when it finishes",
+            });
+        }
         let _guard = self.write_lock.lock().await;
         let value = run_write_tx(&self.pool, operation).await?;
         // Signals the cross-process watcher that the board changed. It runs

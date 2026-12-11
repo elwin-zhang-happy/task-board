@@ -90,13 +90,40 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 
 fn spawn_shutdown(handle: axum_server::Handle) {
     tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => {
-                tracing::info!("shutdown signal received");
-                handle.graceful_shutdown(Some(Duration::from_secs(10)));
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+
+            let mut terminate = match signal(SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to listen for SIGTERM");
+                    let _ = tokio::signal::ctrl_c().await;
+                    tracing::info!("shutdown signal received");
+                    handle.graceful_shutdown(Some(Duration::from_secs(10)));
+                    return;
+                }
+            };
+
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "failed to listen for SIGINT");
+                    }
+                }
+                _ = terminate.recv() => {}
             }
-            Err(error) => tracing::warn!(%error, "failed to listen for shutdown signal"),
         }
+
+        #[cfg(not(unix))]
+        {
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                tracing::warn!(%error, "failed to listen for Ctrl-C");
+            }
+        }
+
+        tracing::info!("shutdown signal received");
+        handle.graceful_shutdown(Some(Duration::from_secs(10)));
     });
 }
 

@@ -252,6 +252,8 @@ pub enum FieldProblem {
     InvalidFormat,
     #[error("is not an allowed value")]
     InvalidValue,
+    #[error("must not contain duplicate ids")]
+    Duplicate,
 }
 
 fn invalid(field: &'static str, problem: FieldProblem) -> EntityError {
@@ -463,6 +465,7 @@ fn check_label_ids(object: &Map<String, Value>, field: &'static str) -> Result<(
             },
         ));
     };
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
     for item in items {
         let Some(id) = item.as_str() else {
             return Err(invalid(
@@ -480,6 +483,9 @@ fn check_label_ids(object: &Map<String, Value>, field: &'static str) -> Result<(
                     max: MAX_ENTITY_ID_CHARS,
                 },
             ));
+        }
+        if !seen.insert(id) {
+            return Err(invalid(field, FieldProblem::Duplicate));
         }
     }
     Ok(())
@@ -567,6 +573,21 @@ mod tests {
         assert_eq!(validate_document(EntityType::Issue, &issue()), Ok(()));
         assert_eq!(validate_document(EntityType::Comment, &comment()), Ok(()));
         assert_eq!(validate_document(EntityType::Activity, &activity()), Ok(()));
+    }
+
+    #[test]
+    fn rejects_duplicate_label_ids() {
+        let mut document = issue();
+        document["label_ids"] = serde_json::json!([
+            "01932f80-0000-7000-8000-000000000002",
+            "01932f80-0000-7000-8000-000000000002"
+        ]);
+        assert_invalid(
+            EntityType::Issue,
+            document,
+            "label_ids",
+            FieldProblem::Duplicate,
+        );
     }
 
     #[test]

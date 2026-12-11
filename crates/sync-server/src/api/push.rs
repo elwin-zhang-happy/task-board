@@ -13,6 +13,7 @@ use axum::{
 };
 use lighthouse_task_board_sync_core::{
     entity::validate_change,
+    hlc::Hlc,
     merge::{EntityState, RejectReason, merge_delete, merge_upsert},
     protocol::{
         Change, ChangeOp, EntityResponse, EntityType, MAX_DOCUMENT_BYTES, MAX_PUSH_CHANGES,
@@ -31,6 +32,8 @@ use crate::{
     state::AppState,
     store::{self, changes, devices, entities, meta, numbers},
 };
+
+use super::shared::high_water;
 
 /// Result of merging one change from the batch.
 enum ChangeOutcome {
@@ -98,7 +101,7 @@ pub async fn push(
     let pruned_through = meta::pruned_through(connection).await?;
     let base_cursor = request.base_cursor.unwrap_or(stored_device.last_ack_seq);
     if base_cursor < pruned_through {
-        let latest = changes::max_seq(connection).await?;
+        let latest = high_water(connection).await?;
         return Err(ApiError::ResetRequired {
             pruned_through,
             latest,
@@ -137,7 +140,7 @@ pub async fn push(
         meta::set(connection, meta::INITIALIZED_AT, &received_at).await?;
     }
 
-    let latest = changes::max_seq(connection).await?;
+    let latest = high_water(connection).await?;
     devices::update_last_seen(connection, device.id, &received_at).await?;
     transaction.commit().await.map_err(ApiError::Database)?;
 
@@ -337,6 +340,19 @@ async fn resolve_number(
         let allocated = numbers::allocate(connection).await?;
         numbers::occupy_number(connection, allocated, &change.entity_id).await?;
         if requested != allocated {
+            // Give the server-assigned number a strictly newer field HLC. The
+            // pushing device's local state still has the requested number at
+            // the original HLC; raising it lets the next pull repair the local
+            // row even when the push response (and its mapping) was lost.
+            let number_hlc = change
+                .field_hlcs
+                .get("number")
+                .copied()
+                .unwrap_or(change.hlc);
+            change.field_hlcs.insert(
+                "number".to_owned(),
+                Hlc::next(Some(&number_hlc), number_hlc.physical_ms, number_hlc.node),
+            );
             reassignments.push(NumberReassignment {
                 entity_id: change.entity_id.clone(),
                 old: requested,

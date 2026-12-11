@@ -2,9 +2,9 @@
 //!
 //! The snapshot is streamed to a private temporary file first, so applying can
 //! work in bounded batches without holding a network connection inside the
-//! write transaction. Local cards the hub does not know about are archived
-//! (keeping their `run` foreign keys), comments/activities are removed, and
-//! projects/labels fall back to deletion.
+//! write transaction. Local entities the hub does not know about are kept;
+//! restore never archives or deletes cards (AGENTS.md reserves that for a
+//! human). Edits made while restore runs are captured and pushed afterwards.
 
 use std::{
     collections::HashSet,
@@ -25,7 +25,7 @@ use crate::{
         apply::{Applier, RemoteEntity, apply_error_to_app, read_clock_offset},
         capture::{self, LAST_HLC_KEY, LAST_PULL_CURSOR_KEY, LAST_SYNC_AT_KEY},
         client::{SyncClient, SyncClientError},
-        config, documents, lease, numbers,
+        config, lease, numbers,
         service::{SyncService, SyncState, client_error_to_app},
         triggers,
     },
@@ -106,6 +106,8 @@ async fn restore_inner(
     backup: &Path,
     recovery: Option<PathBuf>,
 ) -> Result<RestoreSummary, AppError> {
+    let restore_started_ms = i64::try_from(lease::now_ms()).unwrap_or(i64::MAX);
+    let restore_started_at = now_rfc3339()?;
     let snapshot_path = service
         .data_dir()
         .join(format!("sync-snapshot-{}.ndjson", lease::now_ms()));
@@ -128,10 +130,13 @@ async fn restore_inner(
             let mut conn = service.pool().acquire().await?;
             read_clock_offset(&mut conn).await?
         };
-        let applied =
-            apply_snapshot_file(service, client, device_id, offset, &snapshot_path).await?;
-        cleanup_absent(service, &seen).await?;
-        finalize_restore(service, &seen).await?;
+        service.set_restoring(true);
+        let applied_result =
+            apply_snapshot_file(service, client, device_id, offset, &snapshot_path).await;
+        service.set_restoring(false);
+        let applied = applied_result?;
+        report_absent(service, &seen).await?;
+        finalize_restore(service, &seen, restore_started_ms, &restore_started_at).await?;
         Ok::<usize, AppError>(applied)
     }
     .await;
@@ -333,114 +338,91 @@ async fn apply_snapshot_file(
     Ok(applied)
 }
 
-async fn cleanup_absent(service: &SyncService, seen: &SeenSnapshot) -> Result<(), AppError> {
-    let now = now_rfc3339()?;
-    let _guard = service.write_lock().lock().await;
-    let mut transaction = service.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let result = async {
-        let conn = &mut *transaction;
-        documents::set_applying(conn, true).await?;
-        // Parents may be removed before their children inside one statement
-        // batch; defer the foreign-key check to commit time.
-        query("PRAGMA defer_foreign_keys = ON")
-            .execute(&mut *conn)
-            .await?;
+/// Reports local entities that the snapshot did not contain.
+///
+/// Restore never archives or deletes cards: AGENTS.md reserves that for a
+/// human. Keeping these rows also avoids destroying edits made while restore
+/// was running.
+async fn report_absent(service: &SyncService, seen: &SeenSnapshot) -> Result<(), AppError> {
+    let mut conn = service.pool().acquire().await?;
+    let mut kept = 0usize;
 
-        let issue_rows = query("SELECT id, archived_at FROM issue WHERE tenant_id = ?")
+    let issue_ids: Vec<String> = query_scalar("SELECT id FROM issue WHERE tenant_id = ?")
+        .bind(LOCAL_TENANT_ID.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+    for id in issue_ids {
+        if !seen.entities.contains(&(EntityType::Issue, id)) {
+            kept += 1;
+        }
+    }
+
+    let comment_ids: Vec<String> = query_scalar("SELECT id FROM issue_comment")
+        .fetch_all(&mut *conn)
+        .await?;
+    for id in comment_ids {
+        if !seen.entities.contains(&(EntityType::Comment, id)) {
+            kept += 1;
+        }
+    }
+
+    let activity_ids: Vec<String> = query_scalar("SELECT id FROM issue_activity")
+        .fetch_all(&mut *conn)
+        .await?;
+    for id in activity_ids {
+        if !seen.entities.contains(&(EntityType::Activity, id)) {
+            kept += 1;
+        }
+    }
+
+    let label_ids: Vec<String> = query_scalar("SELECT id FROM label")
+        .fetch_all(&mut *conn)
+        .await?;
+    for id in label_ids {
+        if !seen.entities.contains(&(EntityType::Label, id)) {
+            kept += 1;
+        }
+    }
+
+    let project_ids: Vec<String> =
+        query_scalar("SELECT id FROM project WHERE tenant_id = ? AND is_default = 0")
             .bind(LOCAL_TENANT_ID.to_string())
             .fetch_all(&mut *conn)
             .await?;
-        for row in issue_rows {
-            let id: String = row.get("id");
-            if seen.entities.contains(&(EntityType::Issue, id.clone())) {
-                continue;
-            }
-            let archived: Option<String> = row.get("archived_at");
-            if archived.is_none() {
-                query("UPDATE issue SET archived_at = ?, updated_at = ? WHERE id = ?")
-                    .bind(&now)
-                    .bind(&now)
-                    .bind(&id)
-                    .execute(&mut *conn)
-                    .await?;
-            }
-        }
-
-        let comment_ids: Vec<String> = query_scalar("SELECT id FROM issue_comment")
-            .fetch_all(&mut *conn)
-            .await?;
-        for id in comment_ids {
-            if !seen.entities.contains(&(EntityType::Comment, id.clone())) {
-                documents::apply_delete_unchecked(conn, EntityType::Comment, &id, &now).await?;
-            }
-        }
-
-        let activity_ids: Vec<String> = query_scalar("SELECT id FROM issue_activity")
-            .fetch_all(&mut *conn)
-            .await?;
-        for id in activity_ids {
-            if !seen.entities.contains(&(EntityType::Activity, id.clone())) {
-                query("DELETE FROM issue_activity WHERE id = ?")
-                    .bind(&id)
-                    .execute(&mut *conn)
-                    .await?;
-            }
-        }
-
-        let label_ids: Vec<String> = query_scalar("SELECT id FROM label")
-            .fetch_all(&mut *conn)
-            .await?;
-        for id in label_ids {
-            if !seen.entities.contains(&(EntityType::Label, id.clone())) {
-                documents::apply_delete_unchecked(conn, EntityType::Label, &id, &now).await?;
-            }
-        }
-
-        let project_rows = query("SELECT id, is_default FROM project WHERE tenant_id = ?")
-            .bind(LOCAL_TENANT_ID.to_string())
-            .fetch_all(&mut *conn)
-            .await?;
-        for row in project_rows {
-            let id: String = row.get("id");
-            let is_default: i64 = row.get("is_default");
-            if seen.entities.contains(&(EntityType::Project, id.clone())) {
-                continue;
-            }
-            if is_default == 1 {
-                // The local default project is kept and pushed on the next
-                // round, matching docs/sync.md §8.5.
-                documents::mark_dirty(conn, "project", &id, "[\"*\"]").await?;
-            } else {
-                documents::apply_delete_unchecked(conn, EntityType::Project, &id, &now).await?;
-            }
-        }
-
-        documents::set_applying(conn, false).await?;
-        Ok::<(), AppError>(())
-    }
-    .await;
-
-    match result {
-        Ok(()) => {
-            transaction.commit().await?;
-            bumps_and_publishes(service).await?;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            Err(error)
+    for id in project_ids {
+        if !seen.entities.contains(&(EntityType::Project, id)) {
+            kept += 1;
         }
     }
+
+    if kept > 0 {
+        tracing::warn!(
+            kept,
+            "restore kept local entities that were not present in the snapshot"
+        );
+    }
+    Ok(())
 }
 
-async fn finalize_restore(service: &SyncService, seen: &SeenSnapshot) -> Result<(), AppError> {
+async fn finalize_restore(
+    service: &SyncService,
+    seen: &SeenSnapshot,
+    restore_started_ms: i64,
+    restore_started_at: &str,
+) -> Result<(), AppError> {
     let now = now_rfc3339()?;
     let _guard = service.write_lock().lock().await;
     let mut transaction = service.pool().begin_with("BEGIN IMMEDIATE").await?;
     let result = async {
         let conn = &mut *transaction;
-        query("DELETE FROM sync_dirty").execute(&mut *conn).await?;
-        query("DELETE FROM sync_outbox").execute(&mut *conn).await?;
+        query("DELETE FROM sync_dirty WHERE dirty_at_ms < ?")
+            .bind(restore_started_ms)
+            .execute(&mut *conn)
+            .await?;
+        query("DELETE FROM sync_outbox WHERE created_at < ?")
+            .bind(restore_started_at)
+            .execute(&mut *conn)
+            .await?;
         capture::write_meta(conn, LAST_PULL_CURSOR_KEY, &seen.cursor.to_string()).await?;
         capture::write_meta(conn, LAST_SYNC_AT_KEY, &now).await?;
         if let Some(max_hlc) = seen.max_hlc {
@@ -457,6 +439,7 @@ async fn finalize_restore(service: &SyncService, seen: &SeenSnapshot) -> Result<
             i64::try_from(seen.next_number).unwrap_or(i64::MAX),
         )
         .await?;
+        numbers::clear_blocks(conn).await?;
         triggers::install(&mut *conn).await?;
         Ok::<(), AppError>(())
     }
@@ -465,6 +448,7 @@ async fn finalize_restore(service: &SyncService, seen: &SeenSnapshot) -> Result<
     match result {
         Ok(()) => {
             transaction.commit().await?;
+            bumps_and_publishes(service).await?;
             Ok(())
         }
         Err(error) => {

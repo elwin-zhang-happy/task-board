@@ -540,7 +540,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 步骤：
     - `POST /api/sync/restore`：先备份；流式读 NDJSON；
     - 每批在 `sync_guard.applying=1` 的事务里应用；服务器没有的卡片改为
-      归档（保留 run 外键），评论/活动可删除，项目/标签走删除兜底；
+      保留（不自动归档/删除，记录日志），快照期间本地编辑进入 dirty 后续推送；
     - 清初始 dirty/outbox 前，若 outbox 非空，先导出到数据目录
       `sync-recovery-<ts>.json`（0600），提示用户可重放；设置 state/cursor/
       last_hlc；预留号码段；ack。
