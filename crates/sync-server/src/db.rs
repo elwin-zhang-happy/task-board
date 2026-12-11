@@ -66,6 +66,31 @@ pub async fn initialize_database(data_dir: &Path) -> anyhow::Result<DatabasePool
     initialize_database_with_migrator(data_dir, &MIGRATOR).await
 }
 
+/// Creates an on-demand `VACUUM INTO` backup and keeps the newest snapshots.
+///
+/// Used by `sync-server backup` (cron-friendly). Returns the new backup path.
+///
+/// # Errors
+///
+/// Returns an error when the database is missing, cannot be opened, the copy
+/// fails, or the backup fails its integrity check.
+pub async fn backup_now(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    let database_path = data_dir.join(DATABASE_FILE);
+    if !tokio::fs::try_exists(&database_path).await? {
+        bail!(
+            "sync database does not exist: {} (run `sync-server init` first)",
+            database_path.display()
+        );
+    }
+
+    let pool = initialize_database(data_dir).await?;
+    let result = backup_database(&pool, &database_path).await;
+    pool.close().await;
+    let backup_path = result?;
+    prune_backups(&backup_path).await;
+    Ok(backup_path)
+}
+
 async fn initialize_database_with_migrator(
     data_dir: &Path,
     migrator: &Migrator,
@@ -608,5 +633,14 @@ mod tests {
         assert_eq!(remaining.len(), BACKUP_RETENTION);
         assert!(!remaining.iter().any(|path| path.ends_with("000.db")));
         assert!(!remaining.iter().any(|path| path.ends_with("001.db")));
+    }
+
+    #[tokio::test]
+    async fn on_demand_backup_creates_a_verified_file() {
+        let (temp_dir, pool) = create_database().await;
+        let path = backup_now(temp_dir.path()).await.expect("backup");
+        assert!(path.is_file());
+        assert_eq!(backups(temp_dir.path()).len(), 1);
+        pool.close().await;
     }
 }

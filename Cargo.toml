@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/backend", "crates/sync-core", "crates/sync-server", "crates/tb", "src-tauri"]
+members = ["crates/backend", "crates/sync-core", "crates/sync-e2e", "crates/sync-server", "crates/tb", "src-tauri"]
 resolver = "2"
 
 [profile.release]

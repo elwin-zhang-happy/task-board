@@ -42,6 +42,37 @@ Read that `SKILL.md` before creating or moving a card. Cards must carry complete
 background, goal, implementation steps, baseline, and acceptance criteria. Never archive or delete cards — a human archives manually
 (the client refuses issue archiving unless a human sets `LIGHTHOUSE_TASK_BOARD_ALLOW_ARCHIVE=1`).
 
+## Multi-Device Sync (v1)
+
+Sync is opt-in and off by default; disabling it must keep every existing feature
+working. Each device keeps a full local copy and exchanges HLC-stamped changes
+through `sync-server` (`crates/sync-server`). The wire protocol is frozen at
+`protocol = 1` in `crates/sync-core`; do not change DTOs, validation, or merge
+semantics without updating `docs/sync.md` §7.9 and bumping the protocol.
+
+- Client: `crates/backend/src/modules/sync/` (triggers/capture/outbox, push,
+  pull/apply, bootstrap/restore, numbers, lease, worker, SSE client, local API).
+  Schema is migration `0011_sync.sql`; business triggers are installed at runtime
+  only while sync is enabled.
+- Server: `crates/sync-server` — one workspace, per-device keys, SQLite,
+  push/pull/snapshot/bootstrap/numbers/SSE, hourly retention, weekly VACUUM,
+  `backup` and `maintain` subcommands. Operations: `cargo run -p
+  lighthouse-task-board-sync-server -- --help`.
+- UI: `src/features/sync/` renders inside Settings (always visible): state badge,
+  counters, bootstrap/restore guides, destructive-action confirmations, masked
+  key, and the conflict list. Conflicts never block card editing.
+- E2E: `crates/sync-e2e/tests/sync_convergence.rs` starts a real hub and two
+  real backends; `scripts/sync-smoke.ps1` runs the same loop with built binaries.
+- Deploy: `deploy/sync-server/{Dockerfile,compose.yaml,Caddyfile,
+  sync-server.service,README.md}`. The hub must sit behind TLS (Caddy/Nginx) and
+  the `/api/sync/events` path must not be buffered or compressed.
+- Tests: `cargo test` (A1–A12 coverage), `cargo test -p
+  lighthouse-task-board-sync-e2e`, `npm test`, `npm run build`; run the smoke
+  script before release. Never archive or delete cards as part of sync work.
+
+M6-09 (“merge two devices that both already have data”) is deferred to v1.1;
+v1 supports seed-device bootstrap plus empty-device restore.
+
 ## Build, Test, and Development Commands
 
 Install Node.js, npm, Rust, and the platform-specific Tauri dependencies first.

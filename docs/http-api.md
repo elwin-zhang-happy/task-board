@@ -802,22 +802,23 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
   tb POST issues '{"title":"..."}'
   ```
 
-## 16. 数据同步（本地，M4）
+## 16. 数据同步（本地，v1）
 
-同步默认关闭；下列接口只读写本机配置、状态与冲突，不会向同步服务器发起网络
-请求。设计见 `docs/sync.md` §8。
+同步默认关闭。下列接口读写本机配置、状态与冲突；`test`、`bootstrap`、
+`restore`、`run` 会通过设备密钥访问同步服务器。设计见 `docs/sync.md` §8。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | GET | `/api/sync/settings` | 读取配置；密钥只返回 12 字符掩码 `key_prefix` |
-| PUT | `/api/sync/settings` | 保存 `enabled` / `server_url` / `device_name` / `key` |
-| GET | `/api/sync/status` | 状态、outbox/dirty/冲突数量、游标、号码余额 |
+| PUT | `/api/sync/settings` | 保存 `enabled` / `server_url` / `device_name` / `key` / `force` |
+| DELETE | `/api/sync/settings?force=true` | 停止同步并删除本机密钥与配置文件；同步表保留 |
+| GET | `/api/sync/status` | 状态、outbox/dirty/冲突数量、游标、号码余额、SSE 连接 |
 | GET | `/api/sync/conflicts` | 最近 100 条本地冲突 |
 | POST | `/api/sync/conflicts/{id}/dismiss` | 删除一条冲突记录 |
-| POST | `/api/sync/test` | M4 返回 `501 not_wired`（M5 接入网络） |
-| POST | `/api/sync/bootstrap` | 同上 |
-| POST | `/api/sync/restore` | 同上 |
-| POST | `/api/sync/run` | 立即把本地 dirty 行捕获到 outbox；不联网 |
+| POST | `/api/sync/test` | 用当前或临时 URL/密钥调用 `GET /api/sync/info` |
+| POST | `/api/sync/bootstrap` | 把本机数据流式上传到空服务器（NDJSON） |
+| POST | `/api/sync/restore` | 下载快照并重建本机看板 |
+| POST | `/api/sync/run` | 立即执行一轮捕获→推送→拉取→确认 |
 
 `PUT /api/sync/settings` 请求体（全部可选，缺省保持原值）：
 
@@ -826,13 +827,19 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
   "enabled": true,
   "server_url": "https://sync.example.com",
   "device_name": "工作笔记本",
-  "key": "lstb_..."
+  "key": "lstb_...",
+  "force": false
 }
 ```
 
 - 修改非空 `server_url` 时必须同时提供 `key`，否则返回 422 且
   `error.fields.server_url = "key_required"`。
 - 启用时若地址或密钥缺失，返回 422 且 `error.fields.enabled = "not_configured"`。
+- 切换 `server_url` 或更换为不同设备 id 的密钥会重置游标并清空 outbox；
+  outbox 非空且 `force` 不为 `true` 时返回 409 `sync_outbox_not_empty`，
+  设置不会保存。
+- `DELETE /api/sync/settings` 同样在 outbox 非空时要求 `?force=true`；它不删除
+  同步表与 outbox，重新接入同一设备可继续消费。
 - `key` 只在写入时接受；任何响应都不会回传完整密钥。
 - 配置文件为 `<data_dir>/sync.json` 与 `<data_dir>/sync-key`（0600）。
 
@@ -843,6 +850,7 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
   "state": "idle",
   "enabled": true,
   "lease_owner": true,
+  "sse_connected": true,
   "device_id": "01932f7c-0000-7000-8000-000000000001",
   "pending_outbox": 3,
   "pending_dirty": 0,
@@ -850,10 +858,35 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
   "cursor": 0,
   "number_balance": 100,
   "last_capture_at": "2026-12-11T00:00:00Z",
+  "last_sync_at": "2026-12-11T00:00:05Z",
   "last_error": null
 }
 ```
 
-`state` 取值：`disabled`、`connecting`、`idle`、`syncing`（M5）、`config_error`。
-`POST /api/sync/run` 返回 `{"status":"captured","captured":3,"message":"..."}`；
-未启用时返回 `{"status":"disabled","captured":0,...}`。
+`state` 取值：`disabled`、`connecting`、`idle`、`syncing`、`offline`、
+`auth_failed`、`reset_required`、`needs_bootstrap`、`needs_restore`、
+`config_error`。`sse_connected` 表示 `/api/sync/events` 是否已连接；断开时
+worker 回退到 3 秒轮询，推送不受影响。
+
+`POST /api/sync/run` 返回：
+
+```json
+{"status":"idle","captured":1,"pushed":1,"pulled":2,"applied":2,"message":null}
+```
+
+`status` 是这一轮结束时的状态值。未启用时返回 `{"status":"disabled",...}`；
+服务器不可达时返回 `offline`，outbox 保留并指数退避。`bootstrap` 返回
+`{"status":"bootstrapped",...}`，`restore` 返回 `{"status":"restored",...}`；
+`test` 返回 `{"status":"ok", ...}` 和一行工作区/设备/协议摘要。
+
+`POST /api/sync/test` 请求体可临时覆盖保存的凭据（不会写回配置文件）：
+
+```json
+{"server_url": "https://sync.example.com", "key": "lstb_..."}
+```
+
+错误映射：未启用/无租约/工作区已有数据/历史已清理/outbox 非空 → 409
+（`sync_disabled`、`sync_not_owner`、`workspace_initialized`、`reset_required`、
+`sync_outbox_not_empty` 等）；密钥被拒 → 409 `sync_auth_failed`；服务器不可达
+或返回异常 → 502 `sync_unavailable`。`restore` 对空工作区返回 409
+`workspace_empty`。

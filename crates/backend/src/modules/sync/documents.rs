@@ -4,12 +4,14 @@
 //! document writes it back. Every remote apply runs with `sync_guard.applying`
 //! set so business triggers do not record the remote write as a local change.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use sqlx::{query::query, query_scalar::query_scalar, row::Row};
 use sqlx_sqlite::SqliteConnection;
 use uuid::Uuid;
 
-use lighthouse_task_board_sync_core::{entity, protocol::EntityType};
+use lighthouse_task_board_sync_core::{entity, hlc::Hlc, merge::EntityState, protocol::EntityType};
 
 use crate::{
     modules::{projects::service::ensure_default_project, sync::lease},
@@ -167,6 +169,13 @@ async fn activity_document(
     }))
 }
 
+/// Side effects of applying one document that the caller may need to record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyEffects {
+    /// New name assigned because the incoming project/label name collided.
+    pub renamed_to: Option<String>,
+}
+
 /// Writes a merged document back to the business tables.
 ///
 /// The document must already be validated and merged by the caller. Local-only
@@ -179,21 +188,64 @@ pub async fn apply_upsert(
     entity_type: EntityType,
     document: &Value,
     now: &str,
-) -> Result<(), AppError> {
+) -> Result<ApplyEffects, AppError> {
+    set_applying(conn, true).await?;
+    let result = apply_upsert_unchecked(conn, tenant, entity_type, document, now).await;
+    let reset = set_applying(conn, false).await;
+    match (result, reset) {
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        (Ok(effects), Ok(())) => Ok(effects),
+    }
+}
+
+/// [`apply_upsert`] without toggling the guard.
+///
+/// The page/apply path sets `sync_guard.applying = 1` once for the whole
+/// transaction, so per-entity calls must not clear it.
+pub async fn apply_upsert_unchecked(
+    conn: &mut SqliteConnection,
+    tenant: TenantId,
+    entity_type: EntityType,
+    document: &Value,
+    now: &str,
+) -> Result<ApplyEffects, AppError> {
     entity::validate_document(entity_type, document)
         .map_err(|error| internal(format!("invalid sync document: {error}")))?;
     let entity_id = string_field(document, "id")?.to_owned();
 
-    set_applying(conn, true).await?;
-    let result = match entity_type {
+    match entity_type {
         EntityType::Project => apply_project(conn, tenant, &entity_id, document).await,
         EntityType::Label => apply_label(conn, tenant, &entity_id, document).await,
-        EntityType::Issue => apply_issue(conn, tenant, &entity_id, document, now).await,
-        EntityType::Comment => apply_comment(conn, &entity_id, document, now).await,
-        EntityType::Activity => apply_activity(conn, &entity_id, document).await,
-    };
-    let reset = set_applying(conn, false).await;
-    result.and(reset)
+        EntityType::Issue => {
+            apply_issue(conn, tenant, &entity_id, document, now).await?;
+            Ok(ApplyEffects::default())
+        }
+        EntityType::Comment => {
+            apply_comment(conn, &entity_id, document, now).await?;
+            Ok(ApplyEffects::default())
+        }
+        EntityType::Activity => {
+            apply_activity(conn, &entity_id, document).await?;
+            Ok(ApplyEffects::default())
+        }
+    }
+}
+
+/// [`apply_delete`] without toggling the guard.
+pub async fn apply_delete_unchecked(
+    conn: &mut SqliteConnection,
+    entity_type: EntityType,
+    entity_id: &str,
+    now: &str,
+) -> Result<(), AppError> {
+    match entity_type {
+        EntityType::Project => delete_project(conn, entity_id, now).await,
+        EntityType::Label => delete_label(conn, entity_id).await,
+        EntityType::Comment => delete_comment(conn, entity_id).await,
+        EntityType::Issue | EntityType::Activity => Err(internal(format!(
+            "{entity_type} does not support sync deletes"
+        ))),
+    }
 }
 
 /// Applies a delete with trigger suppression.
@@ -204,16 +256,87 @@ pub async fn apply_delete(
     now: &str,
 ) -> Result<(), AppError> {
     set_applying(conn, true).await?;
-    let result = match entity_type {
-        EntityType::Project => delete_project(conn, entity_id, now).await,
-        EntityType::Label => delete_label(conn, entity_id).await,
-        EntityType::Comment => delete_comment(conn, entity_id).await,
-        EntityType::Issue | EntityType::Activity => Err(internal(format!(
-            "{entity_type} does not support sync deletes"
-        ))),
-    };
+    let result = apply_delete_unchecked(conn, entity_type, entity_id, now).await;
     let reset = set_applying(conn, false).await;
     result.and(reset)
+}
+
+/// Per-entity winners stored locally in `sync_entity_state`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredState {
+    /// Winning HLC for every field that has been merged.
+    pub field_hlcs: BTreeMap<String, Hlc>,
+    /// Greatest HLC observed for this entity.
+    pub updated_hlc: Hlc,
+    /// Tombstone flag; a deleted entity never accepts another upsert.
+    pub deleted: bool,
+}
+
+/// Reads the stored merge state, treating malformed rows as absent.
+pub async fn read_state(
+    conn: &mut SqliteConnection,
+    entity_type: EntityType,
+    entity_id: &str,
+) -> Result<Option<StoredState>, AppError> {
+    let row = query(
+        "SELECT field_hlcs, updated_hlc, deleted FROM sync_entity_state \
+         WHERE entity_type = ? AND entity_id = ?",
+    )
+    .bind(entity_type.as_str())
+    .bind(entity_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let fields_text: String = row.get("field_hlcs");
+    let field_hlcs = serde_json::from_str(&fields_text).unwrap_or_default();
+    let updated_text: String = row.get("updated_hlc");
+    let Ok(updated_hlc) = updated_text.parse() else {
+        tracing::warn!(
+            entity_type = %entity_type,
+            entity_id,
+            "stored sync state has an invalid updated_hlc; ignoring it"
+        );
+        return Ok(None);
+    };
+    Ok(Some(StoredState {
+        field_hlcs,
+        updated_hlc,
+        deleted: row.get::<i64, _>("deleted") == 1,
+    }))
+}
+
+/// Writes the merge state produced by `sync-core`.
+pub async fn write_state(
+    conn: &mut SqliteConnection,
+    entity_type: EntityType,
+    entity_id: &str,
+    state: &EntityState,
+    now: &str,
+) -> Result<(), AppError> {
+    let field_hlcs = serde_json::to_string(&state.field_hlcs)
+        .map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))?;
+    query(
+        "INSERT INTO sync_entity_state \
+         (entity_type, entity_id, field_hlcs, updated_hlc, deleted, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET \
+             field_hlcs = excluded.field_hlcs, \
+             updated_hlc = excluded.updated_hlc, \
+             deleted = excluded.deleted, \
+             updated_at = excluded.updated_at",
+    )
+    .bind(entity_type.as_str())
+    .bind(entity_id)
+    .bind(field_hlcs)
+    .bind(state.updated_hlc.to_string())
+    .bind(i64::from(state.deleted))
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Sets the database-wide apply guard.
@@ -233,11 +356,13 @@ async fn apply_project(
     tenant: TenantId,
     entity_id: &str,
     document: &Value,
-) -> Result<(), AppError> {
+) -> Result<ApplyEffects, AppError> {
     let name = string_field(document, "name")?;
     let color = string_field(document, "color")?;
     let created_at = string_field(document, "created_at")?;
-    let name = unique_name(conn, "project", tenant, name, entity_id).await?;
+    let unique = unique_name(conn, "project", tenant, name, entity_id).await?;
+    let renamed_to = (unique != name).then(|| unique.clone());
+    let name = unique;
 
     if row_exists(conn, "project", entity_id).await? {
         query("UPDATE project SET name = ?, color = ? WHERE id = ? AND tenant_id = ?")
@@ -260,7 +385,7 @@ async fn apply_project(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(())
+    Ok(ApplyEffects { renamed_to })
 }
 
 async fn apply_label(
@@ -268,11 +393,13 @@ async fn apply_label(
     tenant: TenantId,
     entity_id: &str,
     document: &Value,
-) -> Result<(), AppError> {
+) -> Result<ApplyEffects, AppError> {
     let name = string_field(document, "name")?;
     let color = string_field(document, "color")?;
     let created_at = string_field(document, "created_at")?;
-    let name = unique_name(conn, "label", tenant, name, entity_id).await?;
+    let unique = unique_name(conn, "label", tenant, name, entity_id).await?;
+    let renamed_to = (unique != name).then(|| unique.clone());
+    let name = unique;
 
     if row_exists(conn, "label", entity_id).await? {
         query("UPDATE label SET name = ?, color = ? WHERE id = ? AND tenant_id = ?")
@@ -292,7 +419,7 @@ async fn apply_label(
             .execute(&mut *conn)
             .await?;
     }
-    Ok(())
+    Ok(ApplyEffects { renamed_to })
 }
 
 async fn apply_issue(
@@ -777,7 +904,7 @@ async fn existing_label_ids(
     Ok(existing)
 }
 
-async fn mark_dirty(
+pub(crate) async fn mark_dirty(
     conn: &mut SqliteConnection,
     entity_type: &str,
     entity_id: &str,

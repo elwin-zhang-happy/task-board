@@ -1,12 +1,13 @@
 //! Local sync API (docs/sync.md §8.2).
 //!
-//! M4 implements settings, status, conflicts, and the capture-only run. The
-//! network endpoints (`test`, `bootstrap`, `restore`) return a typed
-//! `not_wired` 501 until M5 adds transport.
+//! The settings/status/conflict routes are local-only. `test`, `bootstrap`,
+//! `restore`, and `run` drive the hub through [`SyncClient`]; errors are mapped
+//! to the local API contract (409 for state conflicts, 502 for an unreachable
+//! hub).
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, post},
 };
 use sqlx::{query::query, row::Row};
@@ -14,11 +15,13 @@ use sqlx::{query::query, row::Row};
 use crate::{
     AppState,
     modules::sync::{
-        capture, config,
+        client::SyncClient,
+        config,
         dto::{
-            DismissConflictResponse, SyncConflict, SyncConflictList, SyncRunResponse, SyncSettings,
-            SyncStatus, TestSyncRequest, UpdateSyncSettings,
+            ClearSettingsQuery, DismissConflictResponse, SyncConflict, SyncConflictList,
+            SyncRunResponse, SyncSettings, SyncStatus, TestSyncRequest, UpdateSyncSettings,
         },
+        service::client_error_to_app,
     },
     platform::{error::AppError, extract::ApiJson},
 };
@@ -28,7 +31,10 @@ const CONFLICT_LIMIT: i64 = 100;
 /// Returns the sync routes.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/sync/settings", get(get_settings).put(put_settings))
+        .route(
+            "/api/sync/settings",
+            get(get_settings).put(put_settings).delete(delete_settings),
+        )
         .route("/api/sync/status", get(get_status))
         .route("/api/sync/conflicts", get(list_conflicts))
         .route("/api/sync/conflicts/{id}/dismiss", post(dismiss_conflict))
@@ -51,6 +57,13 @@ async fn put_settings(
 
 async fn get_status(State(state): State<AppState>) -> Result<Json<SyncStatus>, AppError> {
     Ok(Json(state.sync.status().await?))
+}
+
+async fn delete_settings(
+    State(state): State<AppState>,
+    Query(query): Query<ClearSettingsQuery>,
+) -> Result<Json<SyncSettings>, AppError> {
+    Ok(Json(state.sync.clear_settings(query.force).await?))
 }
 
 async fn list_conflicts(State(state): State<AppState>) -> Result<Json<SyncConflictList>, AppError> {
@@ -98,64 +111,118 @@ async fn dismiss_conflict(
 }
 
 async fn test_sync(
+    State(state): State<AppState>,
     ApiJson(input): ApiJson<TestSyncRequest>,
 ) -> Result<Json<SyncRunResponse>, AppError> {
-    if let Some(url) = input.server_url.as_deref() {
-        config::normalize_server_url(url).map_err(|problem| AppError::Validation {
-            fields: std::collections::BTreeMap::from([(
-                "server_url".to_owned(),
-                match problem {
-                    config::UrlProblem::Empty => "required",
-                    config::UrlProblem::Scheme | config::UrlProblem::Format => "invalid",
-                }
-                .to_owned(),
-            )]),
-        })?;
-    }
-    if let Some(key) = input
+    let temporary_url = match input.server_url.as_deref() {
+        Some(url) => Some(config::normalize_server_url(url).map_err(|problem| {
+            AppError::Validation {
+                fields: std::collections::BTreeMap::from([(
+                    "server_url".to_owned(),
+                    match problem {
+                        config::UrlProblem::Empty => "required",
+                        config::UrlProblem::Scheme | config::UrlProblem::Format => "invalid",
+                    }
+                    .to_owned(),
+                )]),
+            }
+        })?),
+        None => None,
+    };
+    let temporary_key = match input
         .key
         .as_deref()
         .map(str::trim)
         .filter(|key| !key.is_empty())
-        && config::DeviceKey::parse(key).is_none()
     {
+        Some(raw) => Some(
+            config::DeviceKey::parse(raw).ok_or_else(|| AppError::Validation {
+                fields: std::collections::BTreeMap::from([(
+                    "key".to_owned(),
+                    "invalid".to_owned(),
+                )]),
+            })?,
+        ),
+        None => None,
+    };
+
+    let loaded = config::load(&state.config().data_dir());
+    let server_url = temporary_url.unwrap_or_else(|| loaded.settings.server_url.clone());
+    if server_url.is_empty() {
         return Err(AppError::Validation {
-            fields: std::collections::BTreeMap::from([("key".to_owned(), "invalid".to_owned())]),
+            fields: std::collections::BTreeMap::from([(
+                "server_url".to_owned(),
+                "required".to_owned(),
+            )]),
         });
     }
-    Err(AppError::NotWired {
-        message: "sync transport is not wired until M5",
-    })
+    let key = temporary_key
+        .or(loaded.key)
+        .ok_or_else(|| AppError::Validation {
+            fields: std::collections::BTreeMap::from([("key".to_owned(), "required".to_owned())]),
+        })?;
+
+    let client = SyncClient::new(&server_url, &key).map_err(|error| AppError::Upstream {
+        message: error.to_string(),
+    })?;
+    let info = client.info().await.map_err(client_error_to_app)?;
+    Ok(Json(SyncRunResponse {
+        status: "ok".to_owned(),
+        captured: 0,
+        pushed: 0,
+        pulled: 0,
+        applied: 0,
+        message: Some(format!(
+            "{} · {} · protocol {} · cursor {}",
+            info.workspace.name, info.device.name, info.protocol, info.cursor.latest
+        )),
+    }))
 }
 
-async fn bootstrap_sync() -> Result<Json<SyncRunResponse>, AppError> {
-    Err(AppError::NotWired {
-        message: "sync bootstrap is not wired until M5",
-    })
+async fn bootstrap_sync(State(state): State<AppState>) -> Result<Json<SyncRunResponse>, AppError> {
+    let summary = state.sync.bootstrap().await?;
+    Ok(Json(SyncRunResponse {
+        status: "bootstrapped".to_owned(),
+        captured: 0,
+        pushed: 0,
+        pulled: 0,
+        applied: count(summary.entities)?,
+        message: Some(format!(
+            "上传 {} 个实体；服务器游标 {}",
+            summary.entities, summary.cursor
+        )),
+    }))
 }
 
-async fn restore_sync() -> Result<Json<SyncRunResponse>, AppError> {
-    Err(AppError::NotWired {
-        message: "sync restore is not wired until M5",
-    })
+async fn restore_sync(State(state): State<AppState>) -> Result<Json<SyncRunResponse>, AppError> {
+    let summary = state.sync.restore().await?;
+    Ok(Json(SyncRunResponse {
+        status: "restored".to_owned(),
+        captured: 0,
+        pushed: 0,
+        pulled: 0,
+        applied: count(summary.entities)?,
+        message: Some(format!(
+            "恢复 {} 个实体；游标 {}；可用号码 {}",
+            summary.entities, summary.cursor, summary.numbers
+        )),
+    }))
 }
 
 async fn run_sync(State(state): State<AppState>) -> Result<Json<SyncRunResponse>, AppError> {
-    if !state.sync.is_enabled().await {
-        return Ok(Json(SyncRunResponse {
-            status: "disabled".to_owned(),
-            captured: 0,
-            message: Some("同步未启用".to_owned()),
-        }));
-    }
-    let captured = capture::capture_dirty(&state).await?;
-    let captured =
-        i64::try_from(captured).map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))?;
+    let summary = state.sync.run_once().await?;
     Ok(Json(SyncRunResponse {
-        status: "captured".to_owned(),
-        captured,
-        message: Some("本地变更已写入 outbox；网络传输将在 M5 接入".to_owned()),
+        status: summary.status,
+        captured: count(summary.captured)?,
+        pushed: count(summary.pushed)?,
+        pulled: count(summary.pulled)?,
+        applied: count(summary.applied)?,
+        message: summary.message,
     }))
+}
+
+fn count(value: usize) -> Result<i64, AppError> {
+    i64::try_from(value).map_err(|error| AppError::Unexpected(anyhow::Error::new(error)))
 }
 
 #[cfg(test)]
@@ -196,7 +263,7 @@ mod tests {
             data_dir,
             &StoredSettings {
                 enabled: true,
-                server_url: "https://sync.example.com".to_owned(),
+                server_url: "http://127.0.0.1:1".to_owned(),
                 device_name: "Test device".to_owned(),
             },
         )
@@ -326,6 +393,14 @@ mod tests {
     async fn run_captures_local_writes_into_the_outbox() {
         let (temp_dir, state) = sync_state().await;
         enable_without_worker(&state, temp_dir.path()).await;
+        // Creating a card consumes a reserved block; the fake hub below is
+        // unreachable, so seed one locally.
+        sqlx::query::query(
+            "INSERT INTO sync_number_block              (reservation_id, start_number, end_number, next_number, created_at)              VALUES ('test-block', 1, 100, 1, '2026-12-11T00:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("number block");
         let app = crate::router(state.clone());
 
         let (status, issue) = send(
@@ -352,11 +427,12 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(payload["status"], "captured");
+        assert_eq!(payload["status"], "offline");
         assert_eq!(
             payload["captured"], 3,
             "default project, new issue, and its created activity"
         );
+        assert_eq!(payload["pushed"], 0);
 
         let issue_rows: i64 = sqlx::query_scalar::query_scalar(
             "SELECT COUNT(*) FROM sync_outbox WHERE entity_type = 'issue'",
@@ -442,7 +518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_endpoints_report_not_wired() {
+    async fn network_endpoints_report_configuration_errors() {
         let (_temp_dir, state) = sync_state().await;
         let app = crate::router(state);
 
@@ -456,8 +532,8 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(payload["error"]["code"], "not_wired");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(payload["error"]["fields"]["server_url"], "required");
 
         for path in ["/api/sync/bootstrap", "/api/sync/restore"] {
             let (status, payload) = send(
@@ -470,8 +546,8 @@ mod tests {
                 ),
             )
             .await;
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
-            assert_eq!(payload["error"]["code"], "not_wired", "{path}");
+            assert_eq!(status, StatusCode::CONFLICT, "{path}");
+            assert_eq!(payload["error"]["code"], "sync_disabled", "{path}");
         }
     }
 
@@ -508,6 +584,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn creating_without_a_number_block_reports_exhaustion() {
+        let (temp_dir, state) = sync_state().await;
+        enable_without_worker(&state, temp_dir.path()).await;
+        let app = crate::router(state);
+
+        let (status, payload) = send(
+            app,
+            request(
+                Method::POST,
+                "/api/issues",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                Some(json!({ "title": "No numbers" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+        assert_eq!(payload["error"]["code"], "number_block_exhausted");
+    }
+
+    #[tokio::test]
+    async fn disabling_sync_moves_the_counter_past_existing_numbers() {
+        let (temp_dir, state) = sync_state().await;
+        enable_without_worker(&state, temp_dir.path()).await;
+        sqlx::query::query(
+            "INSERT INTO sync_number_block \
+             (reservation_id, start_number, end_number, next_number, created_at) \
+             VALUES ('test-block', 10, 109, 10, '2026-12-11T00:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("number block");
+        let app = crate::router(state.clone());
+
+        let (status, first) = send(
+            app.clone(),
+            request(
+                Method::POST,
+                "/api/issues",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                Some(json!({ "title": "Before disable" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        assert_eq!(first["number"], 10);
+
+        let (status, _) = send(
+            app.clone(),
+            request(
+                Method::PUT,
+                "/api/sync/settings",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                Some(json!({ "enabled": false })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, second) = send(
+            app,
+            request(
+                Method::POST,
+                "/api/issues",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                Some(json!({ "title": "After disable" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{second}");
+        assert_eq!(
+            second["number"], 11,
+            "local counter must continue after max"
+        );
+    }
+
+    #[tokio::test]
     async fn invalid_key_is_rejected_on_save() {
         let (_temp_dir, state) = sync_state().await;
         let app = crate::router(state);
@@ -523,5 +675,114 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(payload["error"]["fields"]["key"], "invalid");
+    }
+
+    #[tokio::test]
+    async fn clearing_settings_removes_the_key_and_reports_disabled() {
+        let (temp_dir, state) = sync_state().await;
+        let app = crate::router(state.clone());
+        let key = valid_key();
+        put_settings(&app, settings_body(&key)).await;
+        assert!(temp_dir.path().join(config::KEY_FILE).exists());
+        state.sync.shutdown().await;
+
+        let (status, payload) = send(
+            app.clone(),
+            request(
+                Method::DELETE,
+                "/api/sync/settings",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(payload["enabled"], false);
+        assert_eq!(payload["configured"], false);
+        assert!(payload["key_prefix"].is_null());
+        assert!(!temp_dir.path().join(config::KEY_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn clearing_with_a_pending_outbox_requires_force() {
+        let (temp_dir, state) = sync_state().await;
+        enable_without_worker(&state, temp_dir.path()).await;
+        sqlx::query::query(
+            "INSERT INTO sync_number_block \
+             (reservation_id, start_number, end_number, next_number, created_at) \
+             VALUES ('test-block', 1, 100, 1, '2026-12-11T00:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("number block");
+        let app = crate::router(state.clone());
+        let (status, issue) = send(
+            app.clone(),
+            request(
+                Method::POST,
+                "/api/issues",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                Some(json!({ "title": "Pending card" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{issue}");
+        let (status, payload) = send(
+            app.clone(),
+            request(
+                Method::POST,
+                "/api/sync/run",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert!(payload["captured"].as_i64().unwrap_or(0) > 0);
+
+        let (status, payload) = send(
+            app.clone(),
+            request(
+                Method::DELETE,
+                "/api/sync/settings",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(payload["error"]["code"], "sync_outbox_not_empty");
+
+        let (status, payload) = send(
+            app,
+            request(
+                Method::DELETE,
+                "/api/sync/settings?force=true",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(payload["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn status_exposes_the_sse_connection_flag() {
+        let (temp_dir, state) = sync_state().await;
+        enable_without_worker(&state, temp_dir.path()).await;
+        let app = crate::router(state);
+        let (status, payload) = send(
+            app,
+            request(
+                Method::GET,
+                "/api/sync/status",
+                crate::platform::tenant::LOCAL_TENANT_ID,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["sse_connected"], false);
     }
 }

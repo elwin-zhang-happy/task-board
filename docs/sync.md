@@ -1135,6 +1135,16 @@ SELECT * FROM change WHERE seq > ? ORDER BY seq LIMIT ?
 
 - `serve` 启动时打开 SQLite、跑迁移（迁移前 `VACUUM INTO` 备份，保留 10 份），
   确保 `workspace` 单行存在。
+- 运维命令：`sync-server backup` 立即 `VACUUM INTO` 一份备份（cron 友好）；
+  `sync-server maintain` 手动跑一次保留清理与到期 VACUUM。服务运行时每小时
+  自动清理、每 7 天 VACUUM；墓碑保留 180 天，变更至少保留 7 天并按最慢活跃
+  设备的 ack 游标截断。
+- `GET /api/health` 无需密钥，返回 `status` 与 `storage`；数据卷剩余空间低于
+  `SYNC_MIN_FREE_BYTES`（默认 1 GiB）时 `status = "degraded"`、`storage = "low"`，
+  日志同时告警，但不会自动删除数据。
+- v1 部署产物在 `deploy/sync-server/`：多阶段 Dockerfile（非 root、`/data` 卷、
+  healthcheck）、compose（仅发布 80/443）、Caddyfile（SSE 关闭缓冲/压缩）、
+  systemd 单元和从零部署 README。
 - 推荐绑定 `127.0.0.1:17830`，由 Caddy/Nginx 终止 TLS：
 
 ```caddyfile
@@ -1346,19 +1356,24 @@ cargo fmt --check
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | GET | `/api/sync/settings` | 返回配置（密钥掩码） |
-| PUT | `/api/sync/settings` | 保存 URL/设备名/密钥/启用开关 |
+| PUT | `/api/sync/settings` | 保存 URL/设备名/密钥/启用开关；切换远程身份时接受 `force` |
+| DELETE | `/api/sync/settings?force=true` | 停止同步并删除本机密钥与配置文件；同步表保留 |
 | POST | `/api/sync/test` | 用当前或临时凭据调用服务器 `info` |
 | POST | `/api/sync/bootstrap` | 把本机现有数据上传到空服务器（种子设备） |
 | POST | `/api/sync/restore` | 从服务器快照恢复/重建本机 |
 | POST | `/api/sync/run` | 立即执行一轮 |
-| GET | `/api/sync/status` | 状态、待推送数、游标、最近错误、冲突数、号码余额 |
+| GET | `/api/sync/status` | 状态、待推送数、游标、最近错误、冲突数、号码余额、SSE 连接 |
 | GET | `/api/sync/conflicts` | 最近冲突 |
 | POST | `/api/sync/conflicts/{id}/dismiss` | 删除一条冲突记录 |
+
+切换 `server_url` / 设备身份会重置游标并清空 outbox；outbox 非空时 PUT 与
+DELETE 都要求显式 `force`，否则返回 409 `sync_outbox_not_empty`，设置不落盘。
 
 状态机：`disabled → connecting → idle → syncing → idle`；首次接入还有
 `needs_bootstrap`（服务器为空）和 `needs_restore`（本机为空/需要重建）；
 异常分支 `offline`（网络）、`auth_failed`（401）、`reset_required`（409）、
-`config_error`。UI 只需展示状态和建议动作。
+`config_error`。UI 只需展示状态和建议动作。`status.sse_connected` 表示当前
+`/api/sync/events` 是否已连接。
 
 ### 8.3 AppState 与生命周期
 
@@ -1374,11 +1389,15 @@ pub sync: Arc<SyncService>,
   - 读取设置；启用则尝试获取租约、安装触发器；
   - 未启用且本进程持有租约则删除触发器并释放；
   - 未启用且租约在别处则什么都不做（不能删别人的触发器）。
-- 启动 worker；`shutdown_runs` 或新增的 `shutdown` 里先停止 worker、释放
-  租约，再关闭连接池。
-- 租约细节：`owner` 是进程实例 UUID；每 20 秒续期一次（独立于网络循环的
-  任务），60 秒未续期视为过期，可被其它进程接管。进程正常退出时主动释放。
+- 启动 worker、租约续期任务和 SSE 监听；`shutdown_runs` / `shutdown` 先停止
+  这三个任务、释放租约，再关闭连接池。桌面 `ExitRequested`、独立 `server` 的
+  优雅关闭和 `sync-server` 的 Ctrl-C 都走各自的 shutdown 路径。
+- 租约细节：`owner` 是进程实例 UUID；独立任务每 20 秒续期一次（不依赖网络
+  轮次），60 秒未续期视为过期，可被其它进程接管。进程正常退出时主动释放。
   非租约持有者只写业务表，不做 capture/push/pull/apply，也不安装/删除触发器。
+- SSE：持有租约时连接 `GET /api/sync/events`；收到 `sync.available` 且游标
+  领先就立即唤醒 worker。连接断开后按 3 秒起、最长 30 秒退避重连；未连接时
+  worker 保持 3 秒轮询，连接时降到 30 秒兜底。SSE 断开不影响 push。
 - `with_write_tx` 不直接 hook 同步；worker 2–3 秒轮询 `sync_dirty` 即可。
   捕获、推送、拉取、应用都由 worker 串行执行。
 - 现有桌面 `ExitRequested`、独立 `server` 的优雅关闭都要调用新的 shutdown。
@@ -1447,14 +1466,22 @@ v1 先支持“种子 + 空设备加入”；两台都已有大量数据的合�
 
 ### 8.6 设置页
 
-Settings 页新增“数据同步”卡片：
+Settings 页新增“数据同步”卡片（v1 默认显示，不需要开发开关）：
 
-- 服务器地址、设备名称、密钥（password 输入，保存后只显示掩码）；
-- “测试连接”显示工作区名、设备名、协议版本；
+- 服务器地址、设备名称、密钥（password 输入，保存后只显示 12 字符掩码）；
+- “测试连接”显示工作区名、设备名、协议版本；失败时展示可读错误；
 - “启用同步”开关、“立即同步”；
-- 状态：`已同步 / 同步中 / 离线 / 待处理 N 条 / 需要重新下载 / 密钥被吊销`；
-- 最近同步时间、待推送数量、冲突数量、号码段剩余；
-- 冲突列表：实体、字段、本地值、远端值、时间，可复制/忽略。
+- 状态徽标：`已同步 / 同步中 / 离线 / 待处理 N 条 / 需要重新下载 / 密钥被吊销`
+  等全部状态；同时展示待推送、待捕获、最近同步、最近捕获、冲突数、号码段
+  剩余、SSE 连接与租约状态；
+- 首次接入引导：`needs_bootstrap` 显示“上传本机数据”，`needs_restore` /
+  `reset_required` 显示“从服务器恢复/重新下载”，都需要二次确认；
+- `auth_failed` 提示用 `sync-server key rotate <设备名>` 轮换后粘贴新密钥；
+- 危险操作：“断开并清除配置”与切换服务器/设备时的二次确认；outbox 非空时
+  后端返回 409，前端明确提示会丢弃多少条未推送变更；
+- 冲突列表：实体、字段、本地值、远端值、时间、来源设备，可复制本地值/忽略，
+  空状态有文案；不阻塞卡片编辑。
+- 同步设置卡片每 3 秒刷新本机状态；看板内容仍由既有 `board_revision` 轮询刷新。
 
 不在卡片时间线里自动插入同步冲突评论，避免噪音。
 
@@ -1531,14 +1558,14 @@ Settings 页新增“数据同步”卡片：
 - 单元测试 + 属性测试：HLC 单调、字段合并可交换、删除终态、幂等。
 - 在 workspace `members` 加入新 crate（`sync-server` 可与阶段 1 一起加）。
 
-### 阶段 1：服务器核心
+### 阶段 1：服务器核心（已完成）
 
 - `crates/sync-server`：SQLite schema、迁移备份、密钥 CLI、鉴权中间件。
 - `info` / `push` / `pull` / `snapshot` / `ack` / `numbers/reserve`。
 - 服务器集成测试：鉴权、幂等、stale/deleted、号码重排、游标、快照。
 - 部署文件：Dockerfile、compose、Caddyfile、systemd。
 
-### 阶段 2：客户端核心
+### 阶段 2：客户端核心（已完成）
 
 - 迁移 `0011_sync.sql`：sync 表；触发器由代码安装。
 - `modules/sync`：documents、capture、apply、client、service、api。
@@ -1547,7 +1574,7 @@ Settings 页新增“数据同步”卡片：
 - 卡片创建接入号码段（`ensure_number_block` + `repo::next_number` 分支）。
 - 生命周期：启动 prepare、关闭停止、租约。
 
-### 阶段 3：完整体验
+### 阶段 3：完整体验（已完成，M6-09 延后到 v1.1）
 
 - SSE 通知、自动重试/退避、网络恢复触发。
 - 冲突列表 UI、状态徽标、托盘/标题提示（可选）。
@@ -1605,3 +1632,33 @@ Settings 页新增“数据同步”卡片：
    地址和密钥分发方式。
 4. **密钥存储**：v1 用 0600 文件（与现有 `api-token` 一致），还是直接上
    系统钥匙串？
+
+## 15. v1 实现状态与代码地图
+
+> 状态：M0–M6 已完成（2026-12-11），机器可读协议冻结在 `protocol = 1`。
+> M6-09“两台已有数据设备的自动合并”按计划推迟到 v1.1，不阻塞 v1。
+
+| 层 | 代码 |
+| --- | --- |
+| 协议、HLC、DTO、合并 | `crates/sync-core/src/{hlc,protocol,entity,merge}.rs` |
+| 同步服务器 | `crates/sync-server/src/{db,auth,rate_limit,sse,maintenance}.rs`、`api/*`、`store/*` |
+| 客户端捕获与 outbox | `crates/backend/src/modules/sync/{triggers,capture,documents}.rs` |
+| 推送、拉取、应用、冲突 | `crates/backend/src/modules/sync/{push,apply}.rs` |
+| 首次接入 | `crates/backend/src/modules/sync/{bootstrap,restore,numbers}.rs` |
+| 生命周期、worker、SSE 客户端 | `crates/backend/src/modules/sync/{service,lease,client}.rs` |
+| 本地 API | `crates/backend/src/modules/sync/{api,dto,config}.rs` |
+| 设置与冲突 UI | `src/features/sync/{SyncSettings,ConflictList}.vue`、`useSync.ts` |
+| 迁移 | `crates/backend/migrations/0011_sync.sql` |
+| 端到端测试 | `crates/sync-e2e/tests/sync_convergence.rs`（A1–A12 + SSE 唤醒） |
+| 冒烟脚本 | `scripts/sync-smoke.ps1` |
+| 部署 | `deploy/sync-server/{Dockerfile,compose.yaml,Caddyfile,sync-server.service,README.md}` |
+
+v1 已知限制：
+
+- 只同步看板数据；不同步智能体配置、运行日志、本地文件。
+- 服务器数据为明文，不做 E2EE；备份与磁盘需自行保护。
+- 两台已有大量数据的设备不能自动合并（M6-09/v1.1）；v1 使用种子设备
+  bootstrap + 空设备 restore。
+- outbox 没有硬性软上限；极端长期离线时由 SQLite 容量决定。
+- `retention_days`、`SYNC_MIN_FREE_BYTES` 等运维参数通过服务器数据库/环境变量
+  配置，没有设置 UI。

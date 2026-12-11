@@ -14,8 +14,9 @@
 | [backend.md](backend.md) | 后端 | 后端如何实现？ | 模块、中间件、业务规则、运行子系统 |
 | [frontend.md](frontend.md) | 前端 | 前端如何实现？ | 目录、API 层、缓存与 SSE、页面与测试 |
 | [desktop-cli.md](desktop-cli.md) | 桌面端、agent 接入 | Tauri 宿主、`tb` CLI 与技能怎样工作？ | 启动/托盘/sidecar、CLI 契约、技能文件、平台差异 |
-| [sync.md](sync.md) | 全栈、运维 | 多设备如何同步？同步服务器如何实现和部署？ | 同步拓扑、变更捕获、HLC/合并、密钥鉴权、同步协议、服务器数据模型与部署 |
+| [sync.md](sync.md) | 全栈、运维 | 多设备如何同步？同步服务器如何实现和部署？ | 同步拓扑、变更捕获、HLC/合并、密钥鉴权、同步协议、服务器数据模型、v1 状态与代码地图 |
 | [sync-implementation-plan.md](sync-implementation-plan.md) | 实施者、评审 | 按什么顺序改哪些文件？每步如何验收？ | 里程碑、任务 ID、测试门禁、验收剧本、部署清单 |
+| [deploy/sync-server/README.md](../deploy/sync-server/README.md) | 运维 | 怎样从零部署同步服务器？ | Docker Compose/Caddy/systemd、密钥、备份、升级与恢复 |
 | [framework.md](framework.md) | 新成员、评审 | 用什么技术栈？约定和扩展落点在哪？ | 依赖版本、分层与编码约定、测试与构建 |
 
 ## 2. 推荐阅读路径
@@ -48,7 +49,7 @@
 | 进程模型、并发、一致性、安全、部署与设计决策 | [architecture.md](architecture.md) |
 | 后端模块与业务实现细节 | [backend.md](backend.md) |
 | 前端目录、缓存、交互实现细节 | [frontend.md](frontend.md) |
-| 多设备同步拓扑、协议、服务器与部署（设计稿） | [sync.md](sync.md) |
+| 多设备同步拓扑、协议、服务器与部署 | [sync.md](sync.md) 与 [deploy/sync-server/README.md](../deploy/sync-server/README.md) |
 | 同步实施顺序、任务拆分、测试门禁与部署清单 | [sync-implementation-plan.md](sync-implementation-plan.md) |
 | Tauri 宿主、`tb` CLI、技能契约 | [desktop-cli.md](desktop-cli.md) 与 [skills/lighthouse-task-board/](../skills/lighthouse-task-board/SKILL.md) |
 | 技术栈版本、目录与编码约定、扩展落点 | [framework.md](framework.md) |

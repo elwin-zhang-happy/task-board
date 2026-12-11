@@ -1,0 +1,32 @@
+[Unit]
+Description=Lighthouse Task Board sync hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lighthouse
+Group=lighthouse
+StateDirectory=lighthouse-sync
+StateDirectoryMode=0750
+# Bind loopback only; Caddy/Nginx on the same host terminates TLS.
+ExecStart=/usr/local/bin/sync-server serve --data-dir /var/lib/lighthouse-sync --bind 127.0.0.1:17830
+Environment=SYNC_LOG=info
+Restart=on-failure
+RestartSec=3
+
+# The server needs to read/write only its state directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/lighthouse-sync
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

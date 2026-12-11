@@ -21,6 +21,7 @@ use crate::{
         },
         meta::PRIORITIES,
         projects::{repo as project_repo, service as projects},
+        sync::numbers as sync_numbers,
     },
     platform::{
         clock::now_rfc3339,
@@ -325,6 +326,13 @@ pub async fn create(
     let priority = priority.ok_or_else(|| missing_field("priority"))?;
     let label_ids = label_ids.ok_or_else(|| missing_field("label_ids"))?;
 
+    // Reserving happens outside the write transaction because it may perform
+    // network I/O; the transaction only consumes the shared block.
+    let use_number_blocks = state.sync.is_enabled().await;
+    if use_number_blocks {
+        state.sync.ensure_number_block().await?;
+    }
+
     let issue = state
         .with_write_tx(|tx| {
             Box::pin(async move {
@@ -342,7 +350,13 @@ pub async fn create(
                     }
                     None => projects::ensure_default_project(conn, tenant).await?,
                 };
-                let number = repo::next_number(conn, tenant).await?;
+                let number = if use_number_blocks {
+                    sync_numbers::next_number(conn)
+                        .await?
+                        .ok_or_else(sync_numbers::exhausted)?
+                } else {
+                    repo::next_number(conn, tenant).await?
+                };
                 let position = repo::next_position(conn, tenant, &status).await?;
                 let now = now_rfc3339()?;
                 let id = Uuid::now_v7().to_string();

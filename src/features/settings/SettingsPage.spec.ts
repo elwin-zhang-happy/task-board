@@ -57,8 +57,8 @@ vi.mock("../../api/config", () => ({
   resetApiConfig: vi.fn(),
 }));
 
-// The sync card is mounted behind a development flag; keep its queries local
-// so the visibility test never touches a real backend.
+// The sync card is always mounted; keep its queries local so settings tests
+// never touch a real backend.
 vi.mock("../../api/sync", () => ({
   getSyncSettings: vi.fn(async () => ({
     enabled: false,
@@ -72,6 +72,7 @@ vi.mock("../../api/sync", () => ({
     state: "disabled",
     enabled: false,
     lease_owner: false,
+    sse_connected: false,
     device_id: null,
     pending_outbox: 0,
     pending_dirty: 0,
@@ -79,10 +80,12 @@ vi.mock("../../api/sync", () => ({
     cursor: 0,
     number_balance: 0,
     last_capture_at: null,
+    last_sync_at: null,
     last_error: null,
   })),
   listSyncConflicts: vi.fn(async () => ({ items: [], total: 0 })),
   updateSyncSettings: vi.fn(),
+  deleteSyncSettings: vi.fn(),
   dismissSyncConflict: vi.fn(),
   runSync: vi.fn(),
   testSync: vi.fn(),
@@ -107,7 +110,6 @@ function mountPage() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  window.localStorage.removeItem("lighthouse.sync.dev");
   apiMock.resolveApiConfig.mockResolvedValue({
     baseUrl: "http://127.0.0.1:17820",
     token: "test-token",
@@ -139,7 +141,6 @@ afterEach(() => {
   activeWrapper?.unmount();
   activeWrapper = undefined;
   document.body.innerHTML = "";
-  window.localStorage.removeItem("lighthouse.sync.dev");
 });
 
 async function settle(): Promise<void> {
@@ -332,16 +333,7 @@ describe("SettingsPage", () => {
     expect(page.text()).toContain("不是 git 仓库");
   });
 
-  it("keeps the sync preview hidden unless the development flag is set", async () => {
-    const page = mountPage();
-    await settle();
-
-    expect(page.find('[data-test="sync-settings"]').exists()).toBe(false);
-  });
-
-  it("mounts the sync preview when the development flag is set", async () => {
-    window.localStorage.setItem("lighthouse.sync.dev", "1");
-
+  it("mounts the sync card in settings", async () => {
     const page = mountPage();
     await settle();
 

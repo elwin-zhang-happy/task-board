@@ -4,9 +4,12 @@ import { createPinia } from "pinia";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 
 import SyncSettings from "./SyncSettings.vue";
-import { isSyncUiEnabled } from "./useSync";
 import { ApiError } from "../../api/errors";
-import type { SyncConflict, SyncSettings as SyncSettingsPayload, SyncStatus } from "../../api/schemas";
+import type {
+  SyncConflict,
+  SyncSettings as SyncSettingsPayload,
+  SyncStatus,
+} from "../../api/schemas";
 
 const TENANT = "00000000-0000-0000-0000-000000000001";
 const DEVICE = "01932f7c-0000-7000-8000-000000000001";
@@ -24,6 +27,7 @@ const STATUS: SyncStatus = {
   state: "idle",
   enabled: true,
   lease_owner: true,
+  sse_connected: true,
   device_id: DEVICE,
   pending_outbox: 3,
   pending_dirty: 0,
@@ -31,6 +35,7 @@ const STATUS: SyncStatus = {
   cursor: 0,
   number_balance: 100,
   last_capture_at: "2026-12-11T00:00:00Z",
+  last_sync_at: "2026-12-11T00:00:05Z",
   last_error: null,
 };
 
@@ -49,6 +54,7 @@ const CONFLICT: SyncConflict = {
 const apiMock = vi.hoisted(() => ({
   getSyncSettings: vi.fn(),
   updateSyncSettings: vi.fn(),
+  deleteSyncSettings: vi.fn(),
   getSyncStatus: vi.fn(),
   listSyncConflicts: vi.fn(),
   dismissSyncConflict: vi.fn(),
@@ -62,6 +68,7 @@ const apiMock = vi.hoisted(() => ({
 vi.mock("../../api/sync", () => ({
   getSyncSettings: apiMock.getSyncSettings,
   updateSyncSettings: apiMock.updateSyncSettings,
+  deleteSyncSettings: apiMock.deleteSyncSettings,
   getSyncStatus: apiMock.getSyncStatus,
   listSyncConflicts: apiMock.listSyncConflicts,
   dismissSyncConflict: apiMock.dismissSyncConflict,
@@ -110,11 +117,30 @@ beforeEach(() => {
     total: 1,
   });
   apiMock.updateSyncSettings.mockResolvedValue({ ...SETTINGS });
+  apiMock.deleteSyncSettings.mockResolvedValue({
+    enabled: false,
+    server_url: "",
+    device_name: "",
+    key_prefix: null,
+    device_id: null,
+    configured: false,
+  });
   apiMock.dismissSyncConflict.mockResolvedValue({ dismissed: true });
   apiMock.runSync.mockResolvedValue({
-    status: "captured",
+    status: "idle",
     captured: 2,
+    pushed: 1,
+    pulled: 3,
+    applied: 2,
     message: null,
+  });
+  apiMock.testSync.mockResolvedValue({
+    status: "ok",
+    captured: 0,
+    pushed: 0,
+    pulled: 0,
+    applied: 0,
+    message: "Board · Desk · protocol 1 · cursor 7",
   });
 });
 
@@ -122,22 +148,27 @@ afterEach(() => {
   activeWrapper?.unmount();
   activeWrapper = undefined;
   document.body.innerHTML = "";
-  window.localStorage.removeItem("lighthouse.sync.dev");
 });
 
 describe("SyncSettings", () => {
-  it("shows the masked key, status, and conflicts", async () => {
+  it("shows the masked key, state, counters, and conflicts", async () => {
     const page = mountSettings();
     await settle();
 
     expect(apiMock.getSyncSettings).toHaveBeenCalled();
-    expect(page.text()).toContain("本地捕获中");
-    expect(page.text()).toContain("已保存密钥：lstb_01932f…");
-    expect(page.text()).toContain("最近冲突");
+    expect(page.get('[data-test="sync-state-badge"]').text()).toBe("已同步");
+    expect(page.get('[data-test="sync-key-mask"]').text()).toContain(
+      "已保存密钥：lstb_01932f…",
+    );
     const key = page.get('[data-test="sync-key"]').element as HTMLInputElement;
     expect(key.value).toBe("");
     expect(key.placeholder).toContain("lstb_01932f");
-    expect(page.get('[data-test="sync-status"]').text()).toContain("待推送");
+    const status = page.get('[data-test="sync-status"]').text();
+    expect(status).toContain("待推送");
+    expect(status).toContain("3");
+    expect(status).toContain("SSE 已连接");
+    expect(status).toContain("2026-12-11T00:00:05Z");
+    expect(page.get('[data-test="sync-conflicts"]').text()).toContain("最近冲突");
   });
 
   it("omits the key when the field is left empty", async () => {
@@ -188,7 +219,128 @@ describe("SyncSettings", () => {
     expect(page.text()).toContain("修改服务器地址需要重新输入密钥");
   });
 
-  it("captures local changes with the run button", async () => {
+  it("confirms before discarding a non-empty outbox on a server switch", async () => {
+    apiMock.updateSyncSettings
+      .mockRejectedValueOnce(
+        new ApiError({
+          status: 409,
+          code: "sync_outbox_not_empty",
+          message: "outbox",
+          fields: {},
+        }),
+      )
+      .mockResolvedValueOnce({ ...SETTINGS, server_url: "https://other.example.com" });
+    const page = mountSettings();
+    await settle();
+
+    await page.get('[data-test="sync-url"]').setValue("https://other.example.com");
+    await page.get('[data-test="sync-form"]').trigger("submit");
+    await settle();
+
+    expect(page.get('[data-test="sync-confirm"]').text()).toContain(
+      "3 条尚未推送",
+    );
+    await page.get('[data-test="sync-confirm-yes"]').trigger("click");
+    await settle();
+
+    expect(apiMock.updateSyncSettings).toHaveBeenCalledTimes(2);
+    expect(apiMock.updateSyncSettings.mock.calls[1][0]).toMatchObject({
+      force: true,
+      server_url: "https://other.example.com",
+    });
+    expect(page.text()).toContain("已切换服务器配置");
+  });
+
+  it("guides a seed device through bootstrap with confirmation", async () => {
+    apiMock.getSyncStatus.mockResolvedValue({
+      ...STATUS,
+      state: "needs_bootstrap",
+      lease_owner: true,
+    });
+    apiMock.bootstrapSync.mockResolvedValue({
+      status: "bootstrapped",
+      captured: 0,
+      pushed: 0,
+      pulled: 0,
+      applied: 12,
+      message: "上传 12 个实体；服务器游标 12",
+    });
+    const page = mountSettings();
+    await settle();
+
+    expect(page.get('[data-test="sync-guide"]').text()).toContain("服务器工作区为空");
+    await page.get('[data-test="sync-bootstrap"]').trigger("click");
+    expect(page.find('[data-test="sync-confirm"]').exists()).toBe(true);
+    await page.get('[data-test="sync-confirm-yes"]').trigger("click");
+    await settle();
+
+    expect(apiMock.bootstrapSync).toHaveBeenCalledTimes(1);
+    expect(page.text()).toContain("上传 12 个实体");
+  });
+
+  it("guides an empty device through restore with confirmation", async () => {
+    apiMock.getSyncStatus.mockResolvedValue({
+      ...STATUS,
+      state: "needs_restore",
+    });
+    apiMock.restoreSync.mockResolvedValue({
+      status: "restored",
+      captured: 0,
+      pushed: 0,
+      pulled: 0,
+      applied: 20,
+      message: "恢复 20 个实体",
+    });
+    const page = mountSettings();
+    await settle();
+
+    expect(page.get('[data-test="sync-guide"]').text()).toContain("从服务器下载快照");
+    await page.get('[data-test="sync-restore"]').trigger("click");
+    await page.get('[data-test="sync-confirm-yes"]').trigger("click");
+    await settle();
+
+    expect(apiMock.restoreSync).toHaveBeenCalledTimes(1);
+    expect(page.text()).toContain("恢复 20 个实体");
+  });
+
+  it("shows the key rotation hint when the device was revoked", async () => {
+    apiMock.getSyncStatus.mockResolvedValue({
+      ...STATUS,
+      state: "auth_failed",
+      last_error: "sync server revoked this device",
+    });
+    const page = mountSettings();
+    await settle();
+
+    expect(page.get('[data-test="sync-state-badge"]').text()).toBe("密钥被吊销");
+    expect(page.text()).toContain("sync-server key rotate");
+  });
+
+  it("clears the configuration only after confirmation", async () => {
+    const page = mountSettings();
+    await settle();
+
+    await page.get('[data-test="sync-clear"]').trigger("click");
+    expect(page.get('[data-test="sync-confirm"]').text()).toContain("3 条");
+    await page.get('[data-test="sync-confirm-yes"]').trigger("click");
+    await settle();
+
+    expect(apiMock.deleteSyncSettings).toHaveBeenCalledWith(true);
+    expect(page.text()).toContain("已断开并清除同步配置");
+  });
+
+  it("keeps the local data untouched when the clear confirmation is cancelled", async () => {
+    const page = mountSettings();
+    await settle();
+
+    await page.get('[data-test="sync-clear"]').trigger("click");
+    await page.get('[data-test="sync-confirm-no"]').trigger("click");
+    await settle();
+
+    expect(apiMock.deleteSyncSettings).not.toHaveBeenCalled();
+  });
+
+  it("runs a round and reports captured, pushed, and pulled counts", async () => {
     const page = mountSettings();
     await settle();
 
@@ -196,41 +348,41 @@ describe("SyncSettings", () => {
     await settle();
 
     expect(apiMock.runSync).toHaveBeenCalledTimes(1);
-    expect(page.text()).toContain("已捕获 2 条变更");
+    expect(page.text()).toContain("捕获 2 · 推送 1 · 拉取 3 · 应用 2");
   });
 
-  it("dismisses a conflict", async () => {
-    const page = mountSettings();
-    await settle();
-
-    await page.get('[data-test="sync-conflict"] .dismiss').trigger("click");
-    await settle();
-
-    expect(apiMock.dismissSyncConflict).toHaveBeenCalledWith("conflict-1");
-    expect(page.text()).toContain("已忽略该冲突");
-  });
-
-  it("reports that connection testing arrives in M5", async () => {
-    apiMock.testSync.mockRejectedValue(
-      new ApiError({
-        status: 501,
-        code: "not_wired",
-        message: "sync transport is not wired until M5",
-      }),
-    );
+  it("shows the workspace name from a successful connection test", async () => {
     const page = mountSettings();
     await settle();
 
     await page.get('[data-test="sync-test"]').trigger("click");
     await settle();
 
-    expect(page.text()).toContain("M5 接入");
+    expect(page.get('[data-test="sync-test-message"]').text()).toContain(
+      "Board · Desk · protocol 1",
+    );
   });
 
-  it("is hidden unless the development flag is set", () => {
-    window.localStorage.removeItem("lighthouse.sync.dev");
-    expect(isSyncUiEnabled()).toBe(false);
-    window.localStorage.setItem("lighthouse.sync.dev", "1");
-    expect(isSyncUiEnabled()).toBe(true);
+  it("dismisses a conflict from the list", async () => {
+    const page = mountSettings();
+    await settle();
+
+    await page.get('[data-test="sync-conflict"] [data-test="sync-conflict-dismiss"]').trigger(
+      "click",
+    );
+    await settle();
+
+    expect(apiMock.dismissSyncConflict).toHaveBeenCalledWith("conflict-1");
+    expect(page.text()).toContain("已忽略该冲突");
+  });
+
+  it("shows an empty state when there are no conflicts", async () => {
+    apiMock.listSyncConflicts.mockResolvedValue({ items: [], total: 0 });
+    const page = mountSettings();
+    await settle();
+
+    expect(page.get('[data-test="sync-conflicts-empty"]').text()).toContain(
+      "没有冲突",
+    );
   });
 });

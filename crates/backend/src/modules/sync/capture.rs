@@ -25,6 +25,9 @@ use crate::{
 
 pub(crate) const LAST_HLC_KEY: &str = "last_hlc";
 pub(crate) const LAST_CAPTURE_KEY: &str = "last_capture_at";
+pub(crate) const LAST_PULL_CURSOR_KEY: &str = "last_pull_cursor";
+pub(crate) const LAST_SYNC_AT_KEY: &str = "last_sync_at";
+pub(crate) const CLOCK_OFFSET_KEY: &str = "clock_offset_ms";
 
 const DELETE_SENTINEL: &str = "__deleted__";
 const ALL_FIELDS: &str = "*";
@@ -53,7 +56,16 @@ pub async fn capture_in_tx(
     conn: &mut SqliteConnection,
     device_id: Uuid,
 ) -> Result<usize, AppError> {
-    let now_ms = lease::now_ms();
+    capture_in_tx_at(conn, device_id, 0).await
+}
+
+/// [`capture_in_tx`] with the hub's clock correction applied to new HLCs.
+pub(crate) async fn capture_in_tx_at(
+    conn: &mut SqliteConnection,
+    device_id: Uuid,
+    clock_offset_ms: i64,
+) -> Result<usize, AppError> {
+    let now_ms = corrected_now_ms(clock_offset_ms);
     let now = now_rfc3339()?;
     let mut dirty = Vec::new();
     for mut row in load_dirty(conn).await? {
@@ -373,6 +385,11 @@ async fn read_last_hlc(conn: &mut SqliteConnection) -> Result<Option<Hlc>, AppEr
             Ok(None)
         }
     }
+}
+
+/// Local wall clock adjusted by the measured server offset.
+pub(crate) fn corrected_now_ms(clock_offset_ms: i64) -> u64 {
+    lease::now_ms().saturating_add_signed(clock_offset_ms)
 }
 
 #[cfg(test)]

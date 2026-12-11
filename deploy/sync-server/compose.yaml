@@ -1,0 +1,38 @@
+name: lighthouse-sync
+
+services:
+  sync-server:
+    build:
+      context: ../..
+      dockerfile: deploy/sync-server/Dockerfile
+    restart: unless-stopped
+    environment:
+      SYNC_LOG: ${SYNC_LOG:-info}
+      # Warn in the logs and health response below this free-space watermark.
+      SYNC_MIN_FREE_BYTES: ${SYNC_MIN_FREE_BYTES:-1073741824}
+    volumes:
+      - sync-data:/data
+    # No published port: only Caddy on the compose network can reach the hub.
+    expose:
+      - "17830"
+
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      - sync-server
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SYNC_DOMAIN: ${SYNC_DOMAIN:?set SYNC_DOMAIN to the host name clients use}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  sync-data:
+  caddy-data:
+  caddy-config:

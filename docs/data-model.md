@@ -332,6 +332,33 @@ GUI 启动的应用继承的 `PATH` 很窄；NULL 表示下次探测/测试时�
 sqlx 自动维护 `_sqlx_migrations`（版本、校验和、执行时间）。迁移文件在编译期
 嵌入二进制，校验和随内容固定；升级构建后不会因文件时间戳变化而误判。
 
+### 2.15 同步表（`0011_sync.sql`，默认不启用）
+
+迁移只建表；业务触发器由 `modules/sync/triggers.rs` 在启用同步且拿到租约后
+安装，关闭同步时删除。未启用时业务写入不产生任何同步开销。
+
+| 表 | 作用 |
+| --- | --- |
+| `sync_meta` | 键值元数据：`last_hlc`、`last_pull_cursor`、`clock_offset`、`last_sync_at`、`triggers_installed` 等 |
+| `sync_dirty` | 触发器记录的待捕获实体/字段；`fields` 是 JSON 数组，`["*"]` 为整条，`["__deleted__"]` 为删除哨兵 |
+| `sync_outbox` | 已捕获、等待推送的变更；`op_id` 唯一，服务器按它幂等；离线时只增不减 |
+| `sync_entity_state` | 每个实体已知的字段 HLC 与墓碑；`deleted = 1` 阻止迟到的 upsert 复活实体 |
+| `sync_conflict` | 仅本地保存的冲突记录（远端胜出时的本地旧值），不参与同步 |
+| `sync_number_block` | 从服务器预留的号码段及 `next_number` |
+| `sync_lease` | 单行租约：`owner` 为进程实例 UUID，`renewed_at` 为毫秒时间戳；60 秒未续期可被接管 |
+| `sync_guard` | 单行 `applying` 标志，应用远端变更时抑制业务触发器；与写事务同提交 |
+
+约束与生命周期：
+
+- 每实体一行 `sync_entity_state`；`sync_dirty` 通常只有几行，`sync_outbox` 只在
+  离线时增长。
+- 进程正常退出会释放租约但保留触发器；崩溃后租约在 60 秒后过期，新进程接管
+  时用 `CREATE TRIGGER IF NOT EXISTS` 复用触发器并继续消费 outbox，不丢变更。
+- 关闭同步（或清除配置）时只有租约持有者删除触发器，并把本地编号计数器推进到
+  `max(number)+1`；非持有者不碰别人的触发器。
+- 清除配置不会删除同步表和 outbox；重新接入同一设备可继续消费。切换服务器或
+  设备身份会清空 outbox，非空时本地 API 要求显式 `force`。
+
 ## 3. 关键不变式
 
 1. **租户隔离**：业务表都有 `tenant_id`；跨租户引用由复合外键或触发器拒绝，
@@ -398,6 +425,7 @@ sqlx 自动维护 `_sqlx_migrations`（版本、校验和、执行时间）。�
 | 0008 | `0008_board_revision.sql` | 跨进程看板版本号 |
 | 0009 | `0009_follow_up_run.sql` | `run.parent_run_id` 续聊关联 |
 | 0010 | `0010_project.sql` | 项目、默认项目回填与项目触发器 |
+| 0011 | `0011_sync.sql` | 同步元数据、dirty/outbox/entity state、冲突、号码段、租约与应用守卫（触发器由代码安装） |
 
 迁移是只进不退的：新版本可能写入旧代码不认识的表/列，旧版本启动会因迁移
 校验失败而拒绝打开数据库。升级前请保留迁移自动生成的备份。

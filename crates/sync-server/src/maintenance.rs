@@ -1,9 +1,10 @@
-//! Retention pruning, tombstone cleanup, and periodic VACUUM.
+//! Retention pruning, tombstone cleanup, periodic VACUUM, and disk monitoring.
 //!
-//! Runs hourly from [`spawn_background`] and is also callable directly by tests.
-//! See `docs/sync.md` §7.6 for the retention rules.
+//! Runs hourly from [`spawn_background`] and is also callable directly by tests
+//! and the `sync-server backup` / `sync-server maintain` commands. See
+//! `docs/sync.md` §7.6 and §7.7 for the retention and operations rules.
 
-use std::time::Duration as StdDuration;
+use std::{path::Path, time::Duration as StdDuration};
 
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -22,6 +23,42 @@ pub const TOMBSTONE_RETENTION_DAYS: i64 = 180;
 pub const VACUUM_INTERVAL_DAYS: i64 = 7;
 /// Metadata key tracking the last VACUUM.
 pub const LAST_VACUUM_AT: &str = "last_vacuum_at";
+/// Free-space watermark for the health endpoint; override with
+/// `SYNC_MIN_FREE_BYTES`.
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Environment variable overriding [`DEFAULT_MIN_FREE_BYTES`].
+pub const MIN_FREE_BYTES_ENV: &str = "SYNC_MIN_FREE_BYTES";
+
+/// Storage watermark reported by `GET /api/health`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStatus {
+    /// Free bytes on the data directory, when the platform reports them.
+    pub free_bytes: Option<u64>,
+    /// Whether free space is below the configured watermark.
+    pub low: bool,
+}
+
+/// Reads the free-space watermark, falling back to the default.
+pub fn min_free_bytes() -> u64 {
+    std::env::var(MIN_FREE_BYTES_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MIN_FREE_BYTES)
+}
+
+/// Whether `free` bytes are below `threshold`.
+pub fn is_low_disk(free: u64, threshold: u64) -> bool {
+    free < threshold
+}
+
+/// Reads free space for the data directory. Unknown space never fails health.
+pub fn disk_status(data_dir: &Path) -> DiskStatus {
+    let free_bytes = fs4::available_space(data_dir).ok();
+    DiskStatus {
+        free_bytes,
+        low: free_bytes.is_some_and(|free| is_low_disk(free, min_free_bytes())),
+    }
+}
 
 /// What one pruning pass changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,23 +157,35 @@ pub async fn vacuum_if_due(pool: &DatabasePool) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Runs one retention pass and a due VACUUM; used by `sync-server maintain`.
+pub async fn run_once(pool: &DatabasePool) -> anyhow::Result<(PruneOutcome, bool)> {
+    let outcome = prune(pool).await?;
+    let vacuumed = vacuum_if_due(pool).await?;
+    Ok((outcome, vacuumed))
+}
+
 /// Spawns the hourly maintenance loop; the first pass runs immediately.
-pub fn spawn_background(pool: DatabasePool) {
+pub fn spawn_background(pool: DatabasePool, data_dir: std::path::PathBuf) {
     tokio::spawn(async move {
         loop {
-            match prune(&pool).await {
-                Ok(outcome) => tracing::info!(
+            match run_once(&pool).await {
+                Ok((outcome, vacuumed)) => tracing::info!(
                     changes = outcome.changes_pruned,
                     through = outcome.pruned_through,
                     tombstones = outcome.tombstones_pruned,
-                    "retention pruning finished"
+                    vacuumed,
+                    "retention maintenance finished"
                 ),
-                Err(error) => tracing::warn!(%error, "retention pruning failed"),
+                Err(error) => tracing::warn!(%error, "retention maintenance failed"),
             }
-            match vacuum_if_due(&pool).await {
-                Ok(true) => {}
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "database VACUUM failed"),
+            let disk = disk_status(&data_dir);
+            if disk.low {
+                tracing::warn!(
+                    free_bytes = disk.free_bytes.unwrap_or(0),
+                    threshold = min_free_bytes(),
+                    data_dir = %data_dir.display(),
+                    "sync data directory is low on free space"
+                );
             }
             tokio::time::sleep(PRUNE_INTERVAL).await;
         }
@@ -351,5 +400,31 @@ mod tests {
         let (_temp_dir, pool) = test_pool().await;
         assert!(vacuum_if_due(&pool).await.unwrap());
         assert!(!vacuum_if_due(&pool).await.unwrap());
+    }
+
+    #[test]
+    fn disk_watermark_compares_free_space_to_the_threshold() {
+        assert!(is_low_disk(0, 100));
+        assert!(is_low_disk(99, 100));
+        assert!(!is_low_disk(100, 100));
+        assert!(!is_low_disk(101, 100));
+    }
+
+    #[test]
+    fn disk_status_reports_space_for_a_real_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let status = disk_status(temp_dir.path());
+        assert!(
+            status.free_bytes.is_some_and(|free| free > 0),
+            "the temporary directory should report free space"
+        );
+    }
+
+    #[tokio::test]
+    async fn maintenance_pass_prunes_and_vacuums() {
+        let (_temp_dir, pool) = test_pool().await;
+        let (outcome, vacuumed) = run_once(&pool).await.unwrap();
+        assert_eq!(outcome, PruneOutcome::default());
+        assert!(vacuumed);
     }
 }

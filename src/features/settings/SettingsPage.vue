@@ -4,14 +4,10 @@ import { computed, ref, watch } from "vue";
 import type { CreateAgentInput } from "../../api/agents";
 import type { Agent, ProbeResult, TestResult } from "../../api/schemas";
 import { errorMessage, isApiError } from "../../api/errors";
-import { isSyncUiEnabled } from "../sync/useSync";
 import SyncSettings from "../sync/SyncSettings.vue";
 import { useAgents } from "./useAgents";
 
 const emit = defineEmits<{ close: [] }>();
-
-// The sync card is a development preview until M5 completes the network loop.
-const syncUiEnabled = isSyncUiEnabled();
 
 const { isPending, isRefetching, banner, agents, create, update, remove, probe, test } =
   useAgents();
@@ -643,7 +639,7 @@ async function confirmDelete(): Promise<void> {
           </section>
         </template>
 
-        <SyncSettings v-if="syncUiEnabled" />
+        <SyncSettings />
       </section>
     </div>
   </div>

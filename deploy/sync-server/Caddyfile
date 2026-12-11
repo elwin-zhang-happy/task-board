@@ -1,0 +1,16 @@
+# TLS is terminated here; the hub itself listens on plain HTTP inside the
+# compose network. Point SYNC_DOMAIN's DNS at this host and forward 80/443.
+{$SYNC_DOMAIN} {
+	@events path /api/sync/events
+	@notEvents not path /api/sync/events
+
+	# Compression is fine for JSON snapshots but must never wrap the event
+	# stream, where buffering would hide notifications until the connection ends.
+	encode @notEvents gzip
+
+	reverse_proxy @events sync-server:17830 {
+		flush_interval -1
+	}
+
+	reverse_proxy sync-server:17830
+}

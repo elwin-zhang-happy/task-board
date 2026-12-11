@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetApiConfig } from "./config";
 import { ApiError } from "./errors";
-import { getSyncSettings, runSync, updateSyncSettings } from "./sync";
+import { deleteSyncSettings, getSyncSettings, runSync, updateSyncSettings } from "./sync";
 
 const TENANT = "00000000-0000-0000-0000-000000000001";
 const BASE = "http://127.0.0.1:17820";
@@ -72,6 +72,28 @@ describe("sync API wire format", () => {
       device_name: "Desk",
       key: "lstb_secret",
     });
+  });
+
+  it("deletes the configuration with DELETE and passes force for a pending outbox", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse({
+        enabled: false,
+        server_url: "",
+        device_name: "",
+        key_prefix: null,
+        device_id: null,
+        configured: false,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await deleteSyncSettings(true);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`${BASE}/api/sync/settings?force=true`);
+    expect(init?.method).toBe("DELETE");
+    expect(result.enabled).toBe(false);
+    expect(result.configured).toBe(false);
   });
 
   it("runs capture with POST and no body", async () => {

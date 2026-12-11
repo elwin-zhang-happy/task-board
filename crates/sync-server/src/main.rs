@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use lighthouse_task_board_sync_server::{
     admin::{self, KeyOutcome},
     config::{Config, DEFAULT_BIND, DEFAULT_DATA_DIR, DEFAULT_WORKSPACE_NAME, TlsConfig},
-    serve,
+    db, maintenance, serve,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -44,6 +44,10 @@ enum Command {
     },
     /// Serve the sync API until Ctrl-C.
     Serve(ServeArgs),
+    /// Write a `VACUUM INTO` backup into `<data-dir>/backups` (keeps 10).
+    Backup,
+    /// Run retention pruning and a due VACUUM once, without serving.
+    Maintain,
     /// Create, list, rotate, or revoke device keys.
     Key {
         #[command(subcommand)]
@@ -145,6 +149,25 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve(args) => {
             let config = args.into_config(cli.data_dir)?;
             serve(config).await.context("sync server failed")?;
+        }
+        Command::Backup => {
+            let path = db::backup_now(&cli.data_dir)
+                .await
+                .context("failed to back up the sync database")?;
+            println!("Backup written: {}", path.display());
+        }
+        Command::Maintain => {
+            let pool = db::initialize_data_dir(&cli.data_dir)
+                .await
+                .context("failed to open the sync database")?;
+            let (outcome, vacuumed) = maintenance::run_once(&pool)
+                .await
+                .context("maintenance failed")?;
+            pool.close().await;
+            println!(
+                "Pruned {} changes through {}; {} tombstones; vacuumed: {vacuumed}",
+                outcome.changes_pruned, outcome.pruned_through, outcome.tombstones_pruned
+            );
         }
         Command::Key { command } => match command {
             KeyCommand::Create { name } => {
@@ -255,6 +278,12 @@ mod tests {
                 command: KeyCommand::List
             }
         ));
+    }
+
+    #[test]
+    fn parses_maintenance_commands() {
+        assert!(matches!(parse(&["backup"]).command, Command::Backup));
+        assert!(matches!(parse(&["maintain"]).command, Command::Maintain));
     }
 
     #[test]

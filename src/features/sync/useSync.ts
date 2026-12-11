@@ -1,7 +1,8 @@
 // Local sync queries and actions for the settings card.
 //
-// M4 only exposes local capture: no query in this module performs network I/O
-// against the sync hub. The status query polls the local backend.
+// Every call goes through the local backend; the sync hub is only reached by
+// the backend worker. The status query polls so the settings card follows
+// worker state without an extra event stream.
 
 import { computed, ref } from "vue";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -10,10 +11,13 @@ import { resolveApiConfig } from "../../api/config";
 import { errorMessage } from "../../api/errors";
 import { keys } from "../../api/keys";
 import {
+  bootstrapSync as bootstrapSyncApi,
+  deleteSyncSettings as deleteSyncSettingsApi,
   dismissSyncConflict as dismissSyncConflictApi,
   getSyncSettings,
   getSyncStatus,
   listSyncConflicts,
+  restoreSync as restoreSyncApi,
   runSync as runSyncApi,
   testSync as testSyncApi,
   updateSyncSettings as updateSyncSettingsApi,
@@ -26,26 +30,6 @@ import type {
   SyncSettings,
   SyncStatus,
 } from "../../api/schemas";
-
-/**
- * `localStorage` flag that reveals the sync card during M4.
- *
- * The card stays hidden for everyone else until M5 completes the network
- * loop; set `localStorage.setItem("lighthouse.sync.dev", "1")` to develop it.
- */
-const SYNC_UI_FLAG = "lighthouse.sync.dev";
-
-/** Whether the development-only sync card should render. */
-export function isSyncUiEnabled(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-  try {
-    return window.localStorage.getItem(SYNC_UI_FLAG) === "1";
-  } catch {
-    return false;
-  }
-}
 
 /** Loads sync settings/status/conflicts and exposes write actions. */
 export function useSync() {
@@ -76,7 +60,7 @@ export function useSync() {
     enabled: configReady,
     retry: 1,
     retryDelay: 500,
-    refetchInterval: 5_000,
+    refetchInterval: 3_000,
   });
 
   const conflictsQuery = useQuery({
@@ -116,6 +100,9 @@ export function useSync() {
 
   const saving = ref(false);
   const running = ref(false);
+  const bootstrapping = ref(false);
+  const restoring = ref(false);
+  const clearing = ref(false);
 
   /** Refreshes every sync query after a write. */
   function refresh(): Promise<void> {
@@ -143,7 +130,6 @@ export function useSync() {
     }
   }
 
-  /** Calls `POST /api/sync/test`; M4 returns `not_wired`. */
   function testConnection(input: TestSyncInput): Promise<SyncRunResult> {
     return testSyncApi(input);
   }
@@ -156,6 +142,39 @@ export function useSync() {
       return result;
     } finally {
       running.value = false;
+    }
+  }
+
+  async function bootstrapNow(): Promise<SyncRunResult> {
+    bootstrapping.value = true;
+    try {
+      const result = await bootstrapSyncApi();
+      await refresh();
+      return result;
+    } finally {
+      bootstrapping.value = false;
+    }
+  }
+
+  async function restoreNow(): Promise<SyncRunResult> {
+    restoring.value = true;
+    try {
+      const result = await restoreSyncApi();
+      await refresh();
+      return result;
+    } finally {
+      restoring.value = false;
+    }
+  }
+
+  async function clearConfig(force: boolean): Promise<SyncSettings> {
+    clearing.value = true;
+    try {
+      const cleared = await deleteSyncSettingsApi(force);
+      await refresh();
+      return cleared;
+    } finally {
+      clearing.value = false;
     }
   }
 
@@ -172,9 +191,15 @@ export function useSync() {
     banner,
     saving,
     running,
+    bootstrapping,
+    restoring,
+    clearing,
     save,
     testConnection,
     runNow,
+    bootstrapNow,
+    restoreNow,
+    clearConfig,
     dismissConflict,
   };
 }

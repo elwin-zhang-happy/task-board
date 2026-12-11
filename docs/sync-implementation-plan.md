@@ -85,7 +85,7 @@
 | M3 服务器同步 | #5 多设备同步 M3：服务器同步 API | backlog |
 | M4 客户端基础 | #6 多设备同步 M4：客户端捕获与本地基础 | backlog |
 | M5 客户端闭环 | #7 多设备同步 M5：客户端同步闭环 | backlog |
-| M6 体验与上线 | #8 多设备同步 M6：体验、运维与 v1 上线 | backlog |
+| M6 体验与上线 | #8 多设备同步 M6：体验、运维与 v1 上线 | done |
 
 执行时按卡片状态推进：完成一张后把下一张从 `backlog` 移到 `todo`，开工移到
 `in_progress`，验收证据写评论后再移到 `done`。
@@ -495,7 +495,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 ### M5：客户端同步闭环
 
-- [ ] **M5-01 HTTP 传输**
+- [x] **M5-01 HTTP 传输**
   - 文件：`crates/backend/src/modules/sync/client.rs`、
     `crates/backend/Cargo.toml`。
   - 步骤：加入 reqwest（`rustls-tls`、`gzip`、`json`、`stream`，关闭默认
@@ -505,7 +505,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：用 `sync-server` 测试基座做真实 HTTP 往返；401/409/429 映射正确。
   - 规模：M。
 
-- [ ] **M5-02 推送**
+- [x] **M5-02 推送**
   - 文件：`crates/backend/src/modules/sync/{service,push}.rs`。
   - 步骤：按 seq/字节取 outbox；push；accepted/rejected 清理 outbox；
     rejected 当前实体走应用逻辑；number mapping 先落地；网络/5xx 退避；
@@ -513,7 +513,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：重复 push 幂等；断网重试；rejected 后本地收敛。
   - 规模：L。
 
-- [ ] **M5-03 拉取与应用**
+- [x] **M5-03 拉取与应用**
   - 文件：`crates/backend/src/modules/sync/apply.rs`。
   - 步骤：
     - 取页后预扫描引用，缺依赖用 `GET entity` 在锁外补取；
@@ -527,7 +527,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
     UI 收到一次刷新；应用期间本地写被正确串行化。
   - 规模：L。
 
-- [ ] **M5-04 依赖补取**
+- [x] **M5-04 依赖补取**
   - 文件：`crates/backend/src/modules/sync/apply.rs`。
   - 步骤：扫描 page 的 project_id/label_ids/parent_id/comment parent；
     查本地缺失；批量 `GET entity`；把补取到的实体和 page 一起在同一个
@@ -535,7 +535,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：跨页边界的项目/标签/父评论不误改；补取失败可重试。
   - 规模：M。
 
-- [ ] **M5-05 快照恢复**
+- [x] **M5-05 快照恢复**
   - 文件：`crates/backend/src/modules/sync/{apply,service}.rs`。
   - 步骤：
     - `POST /api/sync/restore`：先备份；流式读 NDJSON；
@@ -547,7 +547,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：新设备恢复后看板一致；有运行历史时不删 run；中断可重试。
   - 规模：L。
 
-- [ ] **M5-06 bootstrap**
+- [x] **M5-06 bootstrap**
   - 文件：`crates/backend/src/modules/sync/service.rs`。
   - 步骤：
     - `POST /api/sync/bootstrap`：确认服务器 `initialized=false`；备份；
@@ -557,7 +557,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：种子设备上传成功；其它设备能快照拉取；重复 bootstrap 被拒。
   - 规模：L。
 
-- [ ] **M5-07 号码段接入**
+- [x] **M5-07 号码段接入**
   - 文件：`crates/backend/src/modules/sync/numbers.rs`、
     `modules/issues/service.rs`、`modules/issues/repo.rs`。
   - 步骤：
@@ -570,7 +570,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：离线连续建卡不撞号；恢复联网后服务器接受；停用再启用不重号。
   - 规模：M。
 
-- [ ] **M5-08 worker 与循环**
+- [x] **M5-08 worker 与循环**
   - 文件：`crates/backend/src/modules/sync/service.rs`。
   - 步骤：按 [sync.md](sync.md) §5.3 顺序执行
     capture→push→pull→lock(capture→apply)→ack→publish；3s 轮询 +
@@ -580,14 +580,14 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：单测每个状态转移；断网不忙等；手动 `POST /run` 可立即执行。
   - 规模：L。
 
-- [ ] **M5-09 冲突记录**
+- [x] **M5-09 冲突记录**
   - 文件：`crates/backend/src/modules/sync/apply.rs` + 本地 API。
   - 步骤：本地 dirty/outbox 值 vs 远端胜出值；截断 4 KiB；写
     `sync_conflict`；不写评论；提供列表/忽略。
   - 验收：同字段并发只记录败方一次；不同字段不记录。
   - 规模：M。
 
-- [ ] **M5-10 端到端测试**
+- [x] **M5-10 端到端测试**
   - 文件：`crates/sync-e2e/Cargo.toml`、`crates/sync-e2e/tests/*.rs`；
     根 `Cargo.toml` 加入该成员。
   - 步骤：dev-dep `lighthouse-task-board-backend`、
@@ -599,7 +599,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：`cargo test -p lighthouse-task-board-sync-e2e` 全绿；测试可并行。
   - 规模：L。
 
-- [ ] **M5-11 冒烟脚本**
+- [x] **M5-11 冒烟脚本**
   - 文件：`scripts/sync-smoke.ps1`（Windows）或 `.sh`。
   - 步骤：起 hub、两个本地 server、读 token、配置同步、bootstrap/restore、
     建卡/改卡/同步/对比；失败时打印两份 DB 路径。
@@ -611,14 +611,14 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 ### M6：体验、运维与 v1 上线
 
-- [ ] **M6-01 SSE 与唤醒**
+- [x] **M6-01 SSE 与唤醒**
   - 文件：client/worker；本地 API 状态。
   - 步骤：连接 `/api/sync/events`；收到通知触发 pull；断线重连；
     失败回退 3s/30s 轮询；SSE 断线不影响推送。
   - 验收：另一设备写入后 1–2s 内本地刷新；SSE 断线不影响同步。
   - 规模：M。
 
-- [ ] **M6-02 设置页完整版**
+- [x] **M6-02 设置页完整版**
   - 文件：`SyncSettings.vue`、`useSync.ts`。
   - 步骤：状态徽标、待推送、最近同步、冲突数、号码余额；测试连接；
     bootstrap/restore 引导；断开/清除配置；密钥轮换提示。清除配置或
@@ -626,25 +626,25 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：所有状态有文案；危险操作二次确认；手工走完首次接入。
   - 规模：M。
 
-- [ ] **M6-03 冲突 UI**
+- [x] **M6-03 冲突 UI**
   - 文件：`ConflictList.vue` / 设置页。
   - 步骤：列表、复制本地值、忽略；空状态；不阻塞看板。
   - 验收：组件测试；冲突不影响卡片正常编辑。
   - 规模：S。
 
-- [ ] **M6-04 生命周期与租约**
+- [x] **M6-04 生命周期与租约**
   - 步骤：桌面 `ExitRequested`、独立 server 优雅关闭都停止 worker；
     租约续期任务；共享 DB 双进程测试；崩溃恢复。
   - 验收：退出后无残留 worker；另一个进程能接管；outbox 不丢。
   - 规模：M。
 
-- [ ] **M6-05 服务器运维**
+- [x] **M6-05 服务器运维**
   - 步骤：清理任务定时化；墓碑保留；VACUUM；备份脚本；日志脱敏抽查；
     健康检查；限速；磁盘水位。
   - 验收：模拟 30 天清理；旧设备 reset；备份可恢复。
   - 规模：M。
 
-- [ ] **M6-06 部署产物**
+- [x] **M6-06 部署产物**
   - 文件：`deploy/sync-server/{Dockerfile,compose.yaml,Caddyfile,
     sync-server.service,README.md}`。
   - 步骤：多阶段构建、非 root、数据卷、healthcheck；Caddy TLS +
@@ -652,7 +652,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：按 README 从零部署成功；HTTPS 访问 info；重启数据不丢。
   - 规模：M。
 
-- [ ] **M6-07 文档同步**
+- [x] **M6-07 文档同步**
   - 文件：`docs/sync.md`、`docs/data-model.md`、`docs/architecture.md`、
     `docs/http-api.md`、`docs/README.md`、`AGENTS.md`。
   - 步骤：记录 0011 表/触发器、同步本地 API、服务器协议、部署；
@@ -662,7 +662,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：文档与代码一致；链接无死链。
   - 规模：S。
 
-- [ ] **M6-08 双设备手工验收**
+- [x] **M6-08 双设备手工验收**
   - 按 §4 的 A1–A12 执行；记录结果、截图/日志、已知限制。
   - 验收：全部通过或明确记录例外。
   - 规模：M。

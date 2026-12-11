@@ -305,6 +305,7 @@ export const syncStatusSchema = z.object({
   state: z.string(),
   enabled: z.boolean(),
   lease_owner: z.boolean(),
+  sse_connected: z.boolean().default(false),
   device_id: z.string().nullable(),
   pending_outbox: z.number(),
   pending_dirty: z.number(),
@@ -312,6 +313,7 @@ export const syncStatusSchema = z.object({
   cursor: z.number(),
   number_balance: z.number(),
   last_capture_at: z.string().nullable(),
+  last_sync_at: z.string().nullable().default(null),
   last_error: z.string().nullable(),
 });
 
@@ -338,6 +340,9 @@ export const syncConflictListSchema = z.object({
 export const syncRunResultSchema = z.object({
   status: z.string(),
   captured: z.number(),
+  pushed: z.number().default(0),
+  pulled: z.number().default(0),
+  applied: z.number().default(0),
   message: z.string().nullable(),
 });
 

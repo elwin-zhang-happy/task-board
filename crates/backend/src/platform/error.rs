@@ -65,6 +65,10 @@ pub enum AppError {
     #[error("{message}")]
     NotWired { message: &'static str },
 
+    /// An external service (the sync hub) could not satisfy the request.
+    #[error("sync server request failed: {message}")]
+    Upstream { message: String },
+
     /// A database operation failed.
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
@@ -116,6 +120,11 @@ impl IntoResponse for AppError {
             ),
             Self::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found", "Resource not found"),
             Self::NotWired { message } => (StatusCode::NOT_IMPLEMENTED, "not_wired", *message),
+            Self::Upstream { message } => (
+                StatusCode::BAD_GATEWAY,
+                "sync_unavailable",
+                message.as_str(),
+            ),
             Self::Database(_) | Self::Unexpected(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",

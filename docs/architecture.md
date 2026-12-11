@@ -95,6 +95,9 @@ flowchart LR
 | 数据库、迁移、位置算法 | `crates/backend/src/platform/{db,position}.rs`、`crates/backend/migrations/` |
 | 运行队列、执行器、worktree | `crates/backend/src/modules/runs/{service,claude,worktree,event_store}.rs` |
 | SSE、跨进程同步 | `crates/backend/src/modules/runs/stream.rs` |
+| 多设备同步捕获、推送、应用、租约、SSE 客户端 | `crates/backend/src/modules/sync/` |
+| 同步服务器与运维 | `crates/sync-server/src/`、`deploy/sync-server/` |
+| 同步设置与冲突 UI | `src/features/sync/` |
 | 前端 API、缓存、SSE | `src/api/`、`src/features/board/useBoard.ts`、`src/features/runs/useRuns.ts` |
 | 桌面宿主 | `src-tauri/src/{lib,httpd,tray,state,cli_install}.rs` |
 | CLI 与技能 | `crates/tb/src/main.rs`、`skills/lighthouse-task-board/` |
@@ -105,6 +108,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | 桌面应用 | 单个 Tauri 进程 | `tauri-plugin-httpd` 内嵌 Axum | 应用数据目录 | 日常使用、agent 常驻 |
 | 独立服务器 | `server` 二进制 | `axum::serve` | `--db` 指定 | 无界面/守护进程/CI |
+| 同步中继 | `sync-server` 二进制/容器 | `axum-server`（可选内置 TLS） | 独立 `sync-server.db` | 多设备同步，通常由 Caddy/Nginx 终止 TLS |
 | 浏览器调试 | Vite + `server` | 独立服务器 | 独立服务器 | 前端开发 |
 | CLI 客户端 | 短命 `tb` 进程 | 无 | 无 | agent 读写看板 |
 
@@ -261,6 +265,26 @@ stateDiagram-v2
   `lastSeq` 继续读取运行日志。
 - 桌面窗口在托盘中可能被 WebView 挂起，恢复焦点时前端全量失效一次。
 
+### 5.6 多设备同步
+
+每个设备保留完整本地副本；`sync-server` 只中继一个工作区，不合并业务规则。
+同步默认关闭，启用后：
+
+1. 触发器把业务写入记入 `sync_dirty`；worker 在应用写锁内把 dirty 行捕获成
+   `sync_outbox`，提交后不 bump `board_revision`；
+2. 推送按 `op_id` 幂等，服务器按字段 HLC 合并并返回 rejected/号码重排；
+3. 拉取按游标分页应用，应用事务内抑制业务触发器、每页只 bump 一次
+   `board_revision`，因此前端仍通过既有 2 秒轮询刷新；
+4. `/api/sync/events` 的 `sync.available` 通知唤醒 worker；SSE 断开时回退 3 秒
+   轮询，推送不受影响；
+5. 同一数据库只有一个进程持有租约（20 秒续期、60 秒过期），负责捕获、推送、
+   拉取与应用；非持有者只写业务表；
+6. 离线时 outbox 只增不减；崩溃恢复后继续消费。历史被清理返回
+   `reset_required`，先用快照恢复并重放导出的 outbox。
+
+协议、合并语义与错误码见 [sync.md](sync.md) §7–§10；部署见
+[deploy/sync-server/README.md](../deploy/sync-server/README.md)。
+
 ## 6. 一致性与并发模型
 
 | 场景 | 机制 |
@@ -320,6 +344,7 @@ stateDiagram-v2
 | 请求体 | 1 MiB 上限，统一 400 |
 | 运行输出 | 落盘与广播前脱敏 token、密钥、认证头；原始未脱敏内容不落地 |
 | 子进程 | 不经过 shell；任务文本作为独立参数或 stdin；环境变量白名单 |
+| 同步中继 | 每设备 256-bit 密钥，服务端只存 SHA-256；失败按 IP 限速；默认要求 TLS，回环明文需显式开关；日志不含密钥/Authorization/payload；服务器数据为明文，磁盘与备份需加密或受控 |
 | 归档 | CLI/技能拒绝归档；服务端归档是软删除，设计上由人在桌面执行 |
 
 ## 9. 可靠性与恢复
@@ -375,9 +400,22 @@ agent 运行可能持续数十分钟；关窗即隐藏让 API 与运行队列常
   backups/
   logs/
   bin/tb[.exe]
+  sync.json                        # 同步开关、服务器地址、设备名（0600）
+  sync-key                         # 完整设备密钥（0600，不写库、不进日志）
+  sync-recovery-<ts>.json          # reset/restore 前导出的未推送变更
   tenants/<tenant_id>/
     worktrees/<run_id>/
     runs/<run_id>/{stdout.ndjson,stderr.log,run.json,changes.patch}
+```
+
+同步服务器数据目录（`deploy/sync-server/README.md`）：
+
+```text
+/var/lib/lighthouse-sync/
+  sync-server.db
+  sync-server.db-wal
+  backups/                         # VACUUM INTO，保留 10 份
+  logs/                            # 由 journald/容器日志收集
 ```
 
 平台路径：
@@ -400,6 +438,7 @@ agent 运行可能持续数十分钟；关窗即隐藏让 API 与运行队列常
 - 迁移只进不退：升级后旧版本会拒绝启动，回退依赖迁移前备份。
 - 跨进程运行状态：运行队列写入不自增 `board_revision`，另一进程主要感知
   API 写入；同一数据库上的运行建议只由一个进程负责。
-- 多设备同步尚未实现。已有一版设计：本地保留完整副本，新增独立的
-  `sync-server` 作为变更中继，按字段级 HLC 合并，设备使用可吊销的密钥接入。
-  设计、协议与部署见 [sync.md](sync.md)。
+- 多设备同步已实现 v1：本地保留完整副本，独立的 `sync-server` 作为变更中继，
+  按字段级 HLC 合并，设备使用可吊销的密钥接入。M6-09“两台已有数据设备自动
+  合并”推迟到 v1.1；v1 支持种子设备 bootstrap + 空设备 restore。设计、协议与
+  部署见 [sync.md](sync.md) 和 [deploy/sync-server/README.md](../deploy/sync-server/README.md)。

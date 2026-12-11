@@ -118,6 +118,7 @@ impl AppState {
             pool.clone(),
             Arc::clone(&write_lock),
             config.data_dir(),
+            events.clone(),
         ));
         Self {
             pool,

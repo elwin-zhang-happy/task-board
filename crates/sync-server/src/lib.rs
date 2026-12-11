@@ -52,7 +52,7 @@ pub fn router(state: AppState) -> Router {
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let state = AppState::initialize(config).await?;
     let bind = state.config.bind;
-    maintenance::spawn_background(state.pool.clone());
+    maintenance::spawn_background(state.pool.clone(), state.config.data_dir.clone());
     tracing::info!(
         %bind,
         tls = state.config.tls.is_some(),

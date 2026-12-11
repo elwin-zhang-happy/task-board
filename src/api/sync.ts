@@ -21,6 +21,8 @@ export interface UpdateSyncSettingsInput {
   server_url?: string;
   device_name?: string;
   key?: string;
+  /** Confirms a URL/identity switch that discards a non-empty outbox. */
+  force?: boolean;
 }
 
 /** Temporary credentials accepted by `POST /api/sync/test` (M5). */
@@ -46,6 +48,17 @@ export function updateSyncSettings(
   return apiFetch("/api/sync/settings", {
     method: "PUT",
     body: input,
+    schema: syncSettingsSchema,
+  });
+}
+
+/**
+ * Stops synchronization and removes the stored key and settings files.
+ * A non-empty outbox requires `force` after the user confirms the loss.
+ */
+export function deleteSyncSettings(force = false): Promise<SyncSettings> {
+  return apiFetch(`/api/sync/settings${force ? "?force=true" : ""}`, {
+    method: "DELETE",
     schema: syncSettingsSchema,
   });
 }

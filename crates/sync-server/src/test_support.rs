@@ -319,6 +319,7 @@ mod tests {
         let response = hub.get("/api/health", None).await;
         assert_eq!(response.status, 200);
         assert_eq!(response.json()["status"], "ok");
+        assert_eq!(response.json()["storage"], "ok");
         assert!(response.request_id().is_some());
         hub.shutdown().await;
     }
