@@ -149,6 +149,71 @@ pub async fn list_page(
     rows.iter().map(row_to_entity).collect()
 }
 
+/// Iterates live entities of one type in `entity_id` order for snapshots.
+///
+/// Snapshot output must group types in dependency order (project, label,
+/// issue, comment, activity), so callers page each type separately.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be queried or a stored value is
+/// invalid.
+pub async fn list_live_by_type_page(
+    connection: &mut SqliteConnection,
+    entity_type: EntityType,
+    after_id: Option<&str>,
+    limit: u32,
+) -> Result<Vec<Entity>, sqlx::Error> {
+    let limit = i64::from(limit.max(1));
+    let rows = match after_id {
+        Some(after_id) => sqlx::query::query(
+            "SELECT entity_type, entity_id, deleted, payload, field_hlcs, updated_hlc, updated_at
+             FROM entity
+             WHERE entity_type = ? AND deleted = 0 AND entity_id > ?
+             ORDER BY entity_id
+             LIMIT ?",
+        )
+        .bind(entity_type.as_str())
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?,
+        None => sqlx::query::query(
+            "SELECT entity_type, entity_id, deleted, payload, field_hlcs, updated_hlc, updated_at
+             FROM entity
+             WHERE entity_type = ? AND deleted = 0
+             ORDER BY entity_id
+             LIMIT ?",
+        )
+        .bind(entity_type.as_str())
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?,
+    };
+
+    rows.iter().map(row_to_entity).collect()
+}
+
+/// Deletes tombstones last updated before `cutoff` and returns how many were
+/// removed.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be written.
+pub async fn prune_tombstones(
+    connection: &mut SqliteConnection,
+    cutoff: &str,
+) -> Result<u64, sqlx::Error> {
+    let result = query(
+        "DELETE FROM entity
+         WHERE deleted = 1 AND julianday(updated_at) < julianday(?)",
+    )
+    .bind(cutoff)
+    .execute(&mut *connection)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Number of stored entities, tombstones included.
 ///
 /// # Errors

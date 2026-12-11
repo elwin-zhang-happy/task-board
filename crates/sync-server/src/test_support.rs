@@ -136,6 +136,10 @@ impl TestHub {
         self.temp_dir.path()
     }
 
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     pub fn key(&self, name: &str) -> &str {
         self.keys
             .iter()

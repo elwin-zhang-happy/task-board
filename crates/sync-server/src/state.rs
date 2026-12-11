@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use crate::{config::Config, db, rate_limit::FailureLimiter};
+use crate::{config::Config, db, rate_limit::FailureLimiter, sse::EventHub};
 
-/// Database pool, validated configuration, and failed-auth throttle.
+/// Database pool, validated configuration, failed-auth throttle, and the SSE
+/// notification hub.
 #[derive(Clone)]
 pub struct AppState {
     pub pool: db::DatabasePool,
     pub config: Arc<Config>,
     pub auth_failures: Arc<FailureLimiter>,
+    pub events: Arc<EventHub>,
 }
 
 impl AppState {
@@ -18,6 +20,7 @@ impl AppState {
             pool,
             config: Arc::new(config),
             auth_failures: Arc::new(FailureLimiter::default()),
+            events: Arc::new(EventHub::new()),
         }
     }
 

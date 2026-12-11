@@ -286,7 +286,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 ### M3：服务器同步 API
 
-- [ ] **M3-01 push**
+- [x] **M3-01 push**
   - 文件：`crates/sync-server/src/api/push.rs`、`merge.rs`。
   - 步骤：
     - 校验 `base_cursor`、协议、批量/字节限额；
@@ -299,26 +299,26 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：新/改/stale/相等/deleted/幂等/号码重排/base_cursor reset/多条目。
   - 规模：L。
 
-- [ ] **M3-02 pull**
+- [x] **M3-02 pull**
   - 文件：`crates/sync-server/src/api/pull.rs`。
   - 步骤：`since` 校验、`pruned_through` 409、按 seq 分页、字节截断、
     `has_more/latest_cursor`。
   - 验收：游标连续拉取、边界、删除载荷为 null。
   - 规模：M。
 
-- [ ] **M3-03 ack 与单实体读取**
+- [x] **M3-03 ack 与单实体读取**
   - 文件：`crates/sync-server/src/api/{ack,entity}.rs`。
   - 步骤：ack 单调更新；entity 返回当前文档/墓碑/404。
   - 验收：ack 不回退；entity 已删除返回 `deleted=true`。
   - 规模：S。
 
-- [ ] **M3-04 号码段**
+- [x] **M3-04 号码段**
   - 文件：`crates/sync-server/src/api/numbers.rs`、`store/numbers.rs`。
   - 步骤：`reserve` 幂等、事务内推进 counter、写 block；`count` 1–1000。
   - 验收：重复 reservation_id 返回同一段；并发预留不重叠。
   - 规模：S。
 
-- [ ] **M3-05 快照**
+- [x] **M3-05 快照**
   - 文件：`crates/sync-server/src/api/snapshot.rs`。
   - 步骤：只读事务取 cursor，按 project→label→issue→comment→activity
     流式 NDJSON；最后 `end {cursor,next_number}`；客户端断开中止；
@@ -326,7 +326,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：大快照流式测试；快照期间写入不被包含但随后可 pull。
   - 规模：L。
 
-- [ ] **M3-06 bootstrap**
+- [x] **M3-06 bootstrap**
   - 文件：`crates/sync-server/src/api/bootstrap.rs`。
   - 步骤：仅空工作区；NDJSON 流式解析；单事务写 entity/change；导入
     issue_number、counter=max+1、`meta.initialized_at`；服务器生成 op_id；
@@ -334,21 +334,21 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：空工作区成功；非空 409；中途断开回滚；大数据流式。
   - 规模：L。
 
-- [ ] **M3-07 SSE**
+- [x] **M3-07 SSE**
   - 文件：`crates/sync-server/src/{sse,api/events}.rs`。
   - 步骤：`broadcast::Sender<u64>`；push 提交后 200ms 去抖广播；
     事件 `sync.available {cursor}`；15s 心跳；慢消费者只丢通知。
   - 验收：两个连接都能收到；断开不阻塞 push。
   - 规模：S。
 
-- [ ] **M3-08 清理与保留**
+- [x] **M3-08 清理与保留**
   - 文件：`crates/sync-server/src/store/changes.rs` + 后台任务。
   - 步骤：活跃设备 ack 最小值、7 天保护、`pruned_through` 更新；
     墓碑保留 180 天；定期 VACUUM（手动/每周）。
   - 验收：清理后旧游标 pull/push 返回 409；活跃设备不受影响。
   - 规模：M。
 
-- [ ] **M3-09 限额、限速与日志**
+- [x] **M3-09 限额、限速与日志**
   - 文件：`crates/sync-server/src/{auth,api/*}.rs`。
   - 步骤：push 500 条/4 MiB、文档 256 KiB、pull 500 条/4 MiB；
     失败认证 20 次/分钟/IP（`--trust-proxy` 才读 XFF）；日志带
@@ -356,7 +356,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：超限 413/429；日志抽查无敏感内容。
   - 规模：S。
 
-- [ ] **M3-10 服务器集成测试与 curl 验收**
+- [x] **M3-10 服务器集成测试与 curl 验收**
   - 文件：`crates/sync-server/tests/` 或模块测试。
   - 步骤：覆盖 M3-01~09；提供一组 curl 命令：
     health → info → reserve → push → pull → ack → snapshot → bootstrap。
@@ -366,6 +366,12 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 **M3 出口**：服务器可以独立完成一整套同步；不依赖客户端代码；测试覆盖
 幂等、stale、删除、号码、快照、清理。
+
+> 2026-12-11 完成：`crates/sync-server` 已提供 push（幂等/合并/号码重排/
+> base_cursor）、pull（分页/字节上限）、ack、entity、numbers/reserve、
+> snapshot（NDJSON 流式）、bootstrap（单事务导入）、SSE（200ms 去抖 +
+> 15s 心跳）、保留清理与 VACUUM；整批写入使用 `BEGIN IMMEDIATE`。
+> `tests/sync_api.rs` 覆盖上述路径；M2 的 63 项测试扩到 84 项。
 
 ### M4：客户端基础（同步仍默认关闭）
 

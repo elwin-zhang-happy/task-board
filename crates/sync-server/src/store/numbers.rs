@@ -140,6 +140,47 @@ pub async fn reserve(
     })
 }
 
+/// True when `number` falls inside a block reserved by `device_id`.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be queried.
+pub async fn number_in_device_block(
+    connection: &mut SqliteConnection,
+    device_id: Uuid,
+    number: u64,
+) -> Result<bool, sqlx::Error> {
+    let number = i64::try_from(number).unwrap_or(i64::MAX);
+    let found: Option<i64> = sqlx::query_scalar::query_scalar(
+        "SELECT 1 FROM number_block
+         WHERE device_id = ? AND start_number <= ? AND end_number >= ?",
+    )
+    .bind(device_id.to_string())
+    .bind(number)
+    .bind(number)
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Allocates the next free server-owned number and advances the counter.
+///
+/// The push path holds `BEGIN IMMEDIATE` around this call, so the number cannot
+/// race another push or reservation. Starting above the highest occupied number
+/// guarantees the returned value is free even if the counter fell behind.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be read or written.
+pub async fn allocate(connection: &mut SqliteConnection) -> Result<u64, sqlx::Error> {
+    let next = next_number(&mut *connection)
+        .await?
+        .max(max_number(&mut *connection).await?.saturating_add(1))
+        .max(1);
+    set_next_number(&mut *connection, next.saturating_add(1)).await?;
+    Ok(next)
+}
+
 /// Claims an issue number for an entity. Returns `false` when either the
 /// number or the entity already has a row.
 ///

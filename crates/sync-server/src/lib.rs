@@ -9,8 +9,10 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod maintenance;
 pub mod rate_limit;
 pub mod request_id;
+pub mod sse;
 pub mod state;
 pub mod store;
 pub mod test_support;
@@ -50,6 +52,7 @@ pub fn router(state: AppState) -> Router {
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let state = AppState::initialize(config).await?;
     let bind = state.config.bind;
+    maintenance::spawn_background(state.pool.clone());
     tracing::info!(
         %bind,
         tls = state.config.tls.is_some(),

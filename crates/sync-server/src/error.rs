@@ -36,6 +36,12 @@ pub enum ApiError {
     #[error("invalid document")]
     InvalidDocument { fields: BTreeMap<String, Value> },
 
+    #[error("cursor is older than the pruned history; take a snapshot")]
+    ResetRequired { pruned_through: u64, latest: u64 },
+
+    #[error("this workspace already contains data")]
+    WorkspaceInitialized,
+
     #[error("{message}")]
     Conflict { code: &'static str, message: String },
 
@@ -108,6 +114,24 @@ impl IntoResponse for ApiError {
                 error_code::INVALID_DOCUMENT,
                 "invalid document".to_owned(),
                 fields.clone(),
+            ),
+            Self::ResetRequired {
+                pruned_through,
+                latest,
+            } => (
+                StatusCode::CONFLICT,
+                error_code::RESET_REQUIRED,
+                "cursor is older than the pruned history; take a snapshot".to_owned(),
+                BTreeMap::from([
+                    ("pruned_through".to_owned(), Value::from(*pruned_through)),
+                    ("latest".to_owned(), Value::from(*latest)),
+                ]),
+            ),
+            Self::WorkspaceInitialized => (
+                StatusCode::CONFLICT,
+                error_code::WORKSPACE_INITIALIZED,
+                "this workspace already contains data".to_owned(),
+                BTreeMap::new(),
             ),
             Self::Conflict { code, message } => (
                 StatusCode::CONFLICT,

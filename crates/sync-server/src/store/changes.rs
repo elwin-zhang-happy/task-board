@@ -52,6 +52,64 @@ pub async fn append(
     Ok(u64::try_from(seq).unwrap_or(0))
 }
 
+/// True when a change with this client idempotency key is already stored.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be queried.
+pub async fn exists_op_id(
+    connection: &mut SqliteConnection,
+    op_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<i64> =
+        sqlx::query_scalar::query_scalar("SELECT 1 FROM change WHERE op_id = ?")
+            .bind(op_id.to_string())
+            .fetch_optional(&mut *connection)
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Deletes changes at or below `through_seq` older than `cutoff` and returns
+/// the highest deleted sequence number plus the number of rows removed (both
+/// zero when nothing matched).
+///
+/// `cutoff` is an RFC 3339 timestamp; SQLite's `julianday` parses both sides so
+/// mixed fractional-second formats compare correctly.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be read or written.
+pub async fn prune_before(
+    connection: &mut SqliteConnection,
+    through_seq: u64,
+    cutoff: &str,
+) -> Result<(u64, u64), sqlx::Error> {
+    let through = i64::try_from(through_seq).unwrap_or(i64::MAX);
+    let highest: Option<i64> = sqlx::query_scalar::query_scalar(
+        "SELECT MAX(seq) FROM change
+         WHERE seq <= ? AND julianday(received_at) < julianday(?)",
+    )
+    .bind(through)
+    .bind(cutoff)
+    .fetch_one(&mut *connection)
+    .await?;
+
+    let Some(highest) = highest else {
+        return Ok((0, 0));
+    };
+
+    let result = query(
+        "DELETE FROM change
+         WHERE seq <= ? AND julianday(received_at) < julianday(?)",
+    )
+    .bind(through)
+    .bind(cutoff)
+    .execute(&mut *connection)
+    .await?;
+
+    Ok((u64::try_from(highest).unwrap_or(0), result.rows_affected()))
+}
+
 /// Reads changes with `seq > since`, oldest first.
 ///
 /// # Errors

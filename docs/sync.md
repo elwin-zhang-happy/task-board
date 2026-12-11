@@ -766,7 +766,7 @@ CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
--- meta: pruned_through / initialized_at / retention_days
+-- meta: pruned_through / initialized_at / retention_days / last_vacuum_at
 ```
 
 说明：
@@ -883,6 +883,10 @@ sync-server serve --data-dir <dir> --bind 127.0.0.1:17830
 {"entity_type":"activity","entity_id":"…","payload":{…},"field_hlcs":{…}}
 ```
 
+每行可以带可选的 `hlc`（node 必须等于推送设备 id）；省略时服务器取该行
+`field_hlcs` 的最大值，若为空则按当前时间生成。所有 HLC 的 node 必须等于
+设备 id。
+
 服务器在一个事务里逐行校验、写入 `entity` 和 `change`，把所有卡片号码写入
 `issue_number`，`number_counter = max(number) + 1`，设置
 `meta.initialized_at`。bootstrap 的 `change.op_id` 由服务器生成（UUID v7），
@@ -942,7 +946,9 @@ bootstrap 的 HLC 由客户端按本机实体的 `updated_at` 或当前时间生
 }
 ```
 
-- 一批最多 500 条 / 4 MiB；一条文档最多 256 KiB。
+- 一批最多 500 条 / 4 MiB；整个请求体超过 4 MiB 返回 `413 payload_too_large`。
+  单条文档最多 256 KiB，超限的那一条以 `invalid` 拒绝（HTTP 仍为 200），不影响
+  同批其它条目。
 - `base_cursor` 是客户端已应用到的服务器游标；小于 `pruned_through` 时返回
   `409 reset_required`，避免基于已清理历史继续推送。缺省时退回
   `device.last_ack_seq`。
@@ -991,7 +997,9 @@ bootstrap 的 HLC 由客户端按本机实体的 `updated_at` 或当前时间生
 ```
 
 更新 `device.last_ack_seq = max(last_ack_seq, cursor)`，返回
-`{"pruned_through": 0, "latest": 58}`。ack 只用于清理和可观测性，不参与合并。
+`{"pruned_through": 0, "latest": 58}`。`cursor` 大于服务器最新游标时按最新
+游标计，避免伪造的 ack 削弱其它设备的清理保护。ack 只用于清理和可观测性，
+不参与合并。
 
 #### `GET /api/sync/snapshot`
 
@@ -1103,12 +1111,14 @@ SELECT * FROM change WHERE seq > ? ORDER BY seq LIMIT ?
 清理（后台每小时或启动时）：
 
 1. 计算活跃设备：最近 `retention_days`（默认 30 天）内 `last_seen_at` 非空；
+   已吊销设备不参与计算（它们不会再 ack）；
 2. `prune_before = MIN(active.last_ack_seq)`；没有活跃设备时保留最近 7 天；
 3. 删除 `change` 中 `seq <= prune_before` 且 `received_at < now - 7 days`
    的行；
 4. 把 `meta.pruned_through` 更新为已删除的最大 seq；
 5. 墓碑 `entity.deleted = 1` 保留 180 天；
-6. 定期 `VACUUM`（例如每周）回收文件空间。
+6. 定期 `VACUUM`（例如每周）回收文件空间；上次执行时间记录在
+   `meta.last_vacuum_at`。
 
 游标低于 `pruned_through` 的设备，`pull` 和 `push` 都返回 409
 `reset_required`；客户端必须快照重建。设备离线超过保留期后回来就是这条路径。
@@ -1195,6 +1205,7 @@ WantedBy=multi-user.target
 | 409 | `workspace_initialized` | bootstrap 时工作区已初始化 |
 | 409 | `stale` | push 单条：远端更新 |
 | 409 | `deleted` | push 单条：实体已删除 |
+| 409 | `reservation_conflict` | 号码段的 `reservation_id` 已被其它设备使用 |
 | 413 | `payload_too_large` | 请求体/文档超限 |
 | 422 | `invalid_document` | 字段缺失/类型/长度非法 |
 | 426 | `protocol_mismatch` | 协议版本不支持 |
