@@ -249,6 +249,14 @@ function errorFor(field: string): string | undefined {
   transition: border-color 120ms ease;
 }
 
+/* The whole card is the drag handle. A press must not start a text selection,
+   or dragging sweeps one across neighbouring cards. The inline editor keeps
+   its text selectable. */
+.card:not(.editor) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .card-head {
   display: flex;
   align-items: center;
