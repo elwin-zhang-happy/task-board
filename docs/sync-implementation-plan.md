@@ -204,7 +204,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 ### M2：服务器基础
 
-- [ ] **M2-01 服务器配置与 CLI**
+- [x] **M2-01 服务器配置与 CLI**
   - 文件：`crates/sync-server/src/{main,config}.rs`。
   - 步骤：clap 子命令 `init`、`serve`、`key create|list|rotate|revoke`；
     参数 `--data-dir`、`--bind`（默认 `127.0.0.1:17830`）、
@@ -213,7 +213,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：`--help` 完整；无 TLS 绑定非回环地址时拒绝启动（除非显式开关）。
   - 规模：S。
 
-- [ ] **M2-02 数据库与迁移**
+- [x] **M2-02 数据库与迁移**
   - 文件：`crates/sync-server/src/db.rs`、`migrations/0001_init.sql`。
   - 步骤：
     - SQLite 连接：WAL、`synchronous=NORMAL`、外键、5s busy timeout；
@@ -225,7 +225,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：临时目录重复启动幂等；备份/恢复测试；`PRAGMA journal_mode=wal`。
   - 规模：M。
 
-- [ ] **M2-03 设备与密钥存储**
+- [x] **M2-03 设备与密钥存储**
   - 文件：`crates/sync-server/src/store/devices.rs`、`auth.rs`。
   - 步骤：
     - 密钥格式 `lstb_<device_uuid>_<64 hex>`；生成 32 字节随机数；
@@ -235,7 +235,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：创建/轮换/吊销测试；哈希不存明文；错误密钥不泄露设备是否存在。
   - 规模：M。
 
-- [ ] **M2-04 实体、变更与元数据存储**
+- [x] **M2-04 实体、变更与元数据存储**
   - 文件：`crates/sync-server/src/store/{entities,changes,meta,numbers}.rs`。
   - 步骤：
     - `entity` 读取/写入/软删除/快照分页；
@@ -245,7 +245,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：SQL 单测 + 并发写（单写者）测试；游标分页无重复/遗漏。
   - 规模：M。
 
-- [ ] **M2-05 鉴权中间件与错误模型**
+- [x] **M2-05 鉴权中间件与错误模型**
   - 文件：`crates/sync-server/src/{auth,error}.rs`。
   - 步骤：Bearer 解析、设备查找、哈希比较、吊销检查、失败限速；
     统一 `{"error":{"code","message","request_id"}}`；请求 ID 中间件；
@@ -253,14 +253,14 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：401/401 revoked/429 测试；错误体不含内部细节。
   - 规模：M。
 
-- [ ] **M2-06 基础路由**
+- [x] **M2-06 基础路由**
   - 文件：`crates/sync-server/src/{lib,api/mod,api/health,api/info,api/device}.rs`。
   - 步骤：`GET /api/health` 公开；`GET /api/sync/info`；
     `PATCH /api/sync/device`；`router(state)` 统一装配。
   - 验收：`curl` 健康检查/带密钥 info/无密钥 401/改名成功。
   - 规模：S。
 
-- [ ] **M2-07 管理 CLI**
+- [x] **M2-07 管理 CLI**
   - 文件：`crates/sync-server/src/admin.rs`。
   - 步骤：直接打开同一 SQLite；`key create` 只打印一次完整密钥；
     `key list` 打印 id/名称/前缀/最后在线/ack/是否吊销；`key rotate` 保留
@@ -268,7 +268,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：CLI 测试 + 手工验证服务器运行中创建/吊销密钥后请求立即变化。
   - 规模：S。
 
-- [ ] **M2-08 服务器测试基座**
+- [x] **M2-08 服务器测试基座**
   - 文件：`crates/sync-server/src/test_support.rs`（公开 feature
     `test-support` 或 `pub` 测试辅助）。
   - 步骤：临时 DB、创建设备/密钥、`oneshot` 请求、JSON 解析；
@@ -279,6 +279,10 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 **M2 出口**：`sync-server` 能启动、签发/吊销密钥、返回 info；数据库
 迁移/备份可用；鉴权测试全绿。
+
+> 2026-12-11 完成：`crates/sync-server` 已提供 CLI、SQLite 迁移/备份、
+> 设备密钥、鉴权、`health/info/device` 与 `TestHub`；内置 TLS 可选。
+> push/pull/snapshot 等数据面接口留到 M3。
 
 ### M3：服务器同步 API
 

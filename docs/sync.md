@@ -826,7 +826,8 @@ sync-server serve --data-dir <dir> --bind 127.0.0.1:17830
 ### 7.4 API 一览
 
 所有路径以 `/api/sync` 为前缀；除 `/api/health` 外都要求 Bearer 密钥。
-协议版本用 `X-Sync-Protocol: 1` 头；不匹配返回 `426 protocol_mismatch`。
+协议版本用 `X-Sync-Protocol: 1` 头；出现且不等于 `1` 时返回
+`426 protocol_mismatch`，缺失时按当前版本处理（便于简单探活）。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
