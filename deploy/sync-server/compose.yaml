@@ -17,7 +17,8 @@ services:
       - "17830"
 
   caddy:
-    image: caddy:2.9-alpine
+    # 2.10.2+ is required for Let's Encrypt IP address certificates.
+    image: caddy:2.11-alpine
     restart: unless-stopped
     depends_on:
       - sync-server
@@ -26,7 +27,7 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      SYNC_DOMAIN: ${SYNC_DOMAIN:?set SYNC_DOMAIN to the host name clients use}
+      SYNC_HOST: ${SYNC_HOST:?set SYNC_HOST to the public IP or host name clients use}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

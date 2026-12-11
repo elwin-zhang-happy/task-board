@@ -1,6 +1,15 @@
 # TLS is terminated here; the hub itself listens on plain HTTP inside the
-# compose network. Point SYNC_DOMAIN's DNS at this host and forward 80/443.
-{$SYNC_DOMAIN} {
+# compose network. SYNC_HOST is the public IP (or host name) clients use and
+# must be reachable on 80/443. Let's Encrypt IP certificates are only issued
+# with the shortlived profile (about six days); Caddy renews them and serves
+# them even though clients cannot send SNI for an IP address.
+{$SYNC_HOST} {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+
 	@events path /api/sync/events
 	@notEvents not path /api/sync/events
 
