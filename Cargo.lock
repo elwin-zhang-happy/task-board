@@ -2536,6 +2536,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "libc",
+ "lighthouse-task-board-sync-core",
  "serde",
  "serde_json",
  "sqlx-core",

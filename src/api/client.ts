@@ -13,7 +13,7 @@ import { newRequestId } from "./requestId";
 /** Options accepted by `apiFetch`. */
 export interface ApiRequestOptions<T> {
   /** HTTP method; defaults to `GET`. */
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** JSON body; serialized and sent with `Content-Type: application/json`. */
   body?: unknown;
   /** Schema used to validate the successful response. */

@@ -57,6 +57,39 @@ vi.mock("../../api/config", () => ({
   resetApiConfig: vi.fn(),
 }));
 
+// The sync card is mounted behind a development flag; keep its queries local
+// so the visibility test never touches a real backend.
+vi.mock("../../api/sync", () => ({
+  getSyncSettings: vi.fn(async () => ({
+    enabled: false,
+    server_url: "",
+    device_name: "",
+    key_prefix: null,
+    device_id: null,
+    configured: false,
+  })),
+  getSyncStatus: vi.fn(async () => ({
+    state: "disabled",
+    enabled: false,
+    lease_owner: false,
+    device_id: null,
+    pending_outbox: 0,
+    pending_dirty: 0,
+    conflicts: 0,
+    cursor: 0,
+    number_balance: 0,
+    last_capture_at: null,
+    last_error: null,
+  })),
+  listSyncConflicts: vi.fn(async () => ({ items: [], total: 0 })),
+  updateSyncSettings: vi.fn(),
+  dismissSyncConflict: vi.fn(),
+  runSync: vi.fn(),
+  testSync: vi.fn(),
+  bootstrapSync: vi.fn(),
+  restoreSync: vi.fn(),
+}));
+
 let activeWrapper: VueWrapper | undefined;
 
 function mountPage() {
@@ -74,6 +107,7 @@ function mountPage() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  window.localStorage.removeItem("lighthouse.sync.dev");
   apiMock.resolveApiConfig.mockResolvedValue({
     baseUrl: "http://127.0.0.1:17820",
     token: "test-token",
@@ -105,6 +139,7 @@ afterEach(() => {
   activeWrapper?.unmount();
   activeWrapper = undefined;
   document.body.innerHTML = "";
+  window.localStorage.removeItem("lighthouse.sync.dev");
 });
 
 async function settle(): Promise<void> {
@@ -295,5 +330,21 @@ describe("SettingsPage", () => {
     await flushPromises();
 
     expect(page.text()).toContain("不是 git 仓库");
+  });
+
+  it("keeps the sync preview hidden unless the development flag is set", async () => {
+    const page = mountPage();
+    await settle();
+
+    expect(page.find('[data-test="sync-settings"]').exists()).toBe(false);
+  });
+
+  it("mounts the sync preview when the development flag is set", async () => {
+    window.localStorage.setItem("lighthouse.sync.dev", "1");
+
+    const page = mountPage();
+    await settle();
+
+    expect(page.find('[data-test="sync-settings"]').exists()).toBe(true);
   });
 });

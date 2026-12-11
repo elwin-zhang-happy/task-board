@@ -17,7 +17,7 @@ use std::{
 
 use backend::{
     AppState,
-    modules::runs::RunService,
+    modules::{runs::RunService, sync::service::SyncService},
     platform::{auth::ApiToken, config::AppConfig, tenant::LOCAL_TENANT_ID},
 };
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
@@ -246,18 +246,27 @@ pub fn run() {
 /// Startup recovery covers hard kills; this makes a graceful exit produce the
 /// same state immediately.
 fn shutdown_runs(app: &AppHandle) {
-    let Some(runs) = app.try_state::<Arc<RunService>>() else {
-        return;
-    };
-    let manager = Arc::clone(&runs);
-    let reconciled = tauri::async_runtime::block_on(async {
-        tokio::time::timeout(Duration::from_secs(6), manager.shutdown()).await
-    });
+    if let Some(runs) = app.try_state::<Arc<RunService>>() {
+        let manager = Arc::clone(&runs);
+        let reconciled = tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(6), manager.shutdown()).await
+        });
 
-    match reconciled {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "failed to reconcile runs on exit"),
-        Err(_) => tracing::warn!("timed out reconciling runs on exit"),
+        match reconciled {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "failed to reconcile runs on exit"),
+            Err(_) => tracing::warn!("timed out reconciling runs on exit"),
+        }
+    }
+
+    if let Some(sync) = app.try_state::<Arc<SyncService>>() {
+        let manager = Arc::clone(&sync);
+        let stopped = tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(6), manager.shutdown()).await
+        });
+        if stopped.is_err() {
+            tracing::warn!("timed out stopping sync on exit");
+        }
     }
 }
 
@@ -272,6 +281,7 @@ async fn start_api(app: &AppHandle, config: AppConfig) -> Result<ApiConfig, Stri
         .map_err(|error| format!("failed to initialize backend: {error:#}"))?;
     let token = backend_state.api_token().expose().to_owned();
     app.manage(Arc::clone(&backend_state.runs));
+    app.manage(Arc::clone(&backend_state.sync));
     let port = httpd::start(app, backend::router(backend_state)).await?;
 
     Ok(ApiConfig::new(port, token, LOCAL_TENANT_ID.to_string()))

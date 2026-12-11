@@ -25,4 +25,7 @@ export const keys = {
     ["runs", tenantId, "issue", issueId] as const,
   search: (tenantId: string, q: string, limit: number) =>
     ["search", tenantId, q, limit] as const,
+  syncSettings: (tenantId: string) => ["sync-settings", tenantId] as const,
+  syncStatus: (tenantId: string) => ["sync-status", tenantId] as const,
+  syncConflicts: (tenantId: string) => ["sync-conflicts", tenantId] as const,
 };

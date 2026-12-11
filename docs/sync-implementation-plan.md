@@ -375,7 +375,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 ### M4：客户端基础（同步仍默认关闭）
 
-- [ ] **M4-01 本地迁移 0011**
+- [x] **M4-01 本地迁移 0011**
   - 文件：`crates/backend/migrations/0011_sync.sql`。
   - 步骤：建 `sync_meta/sync_dirty/sync_outbox/sync_entity_state/
     sync_conflict/sync_number_block/sync_lease/sync_guard`；索引；
@@ -383,7 +383,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：迁移测试；旧库升级后现有测试全绿；重复启动无备份。
   - 规模：M。
 
-- [ ] **M4-02 配置与密钥文件**
+- [x] **M4-02 配置与密钥文件**
   - 文件：`crates/backend/src/modules/sync/{config,dto}.rs`。
   - 步骤：`sync.json`（enabled/server_url/device_name）、`sync-key`
     （单行完整密钥）；0600；读取失败降级为 disabled；Debug 掩码；
@@ -391,7 +391,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：权限、掩码、损坏文件、无配置不启动同步。
   - 规模：S。
 
-- [ ] **M4-03 文档构建与应用**
+- [x] **M4-03 文档构建与应用**
   - 文件：`crates/backend/src/modules/sync/documents.rs`。
   - 步骤：
     - 行 → JSON：project/label/issue(+label_ids)/comment/activity；
@@ -405,7 +405,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：每类实体 roundtrip；字段不被多写/漏写；本地元数据不丢。
   - 规模：L。
 
-- [ ] **M4-04 触发器安装/卸载**
+- [x] **M4-04 触发器安装/卸载**
   - 文件：`crates/backend/src/modules/sync/triggers.rs`。
   - 步骤：
     - 按设计 §5.1 安装触发器：`issue` INSERT/UPDATE；`issue_label`
@@ -418,7 +418,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
     `applying=1` 时远端应用不产生脏记录；关闭后触发器不存在。
   - 规模：L。
 
-- [ ] **M4-05 捕获与 outbox**
+- [x] **M4-05 捕获与 outbox**
   - 文件：`crates/backend/src/modules/sync/capture.rs`。
   - 步骤：
     - 提供 `capture_in_tx(tx)`（可嵌在 apply 事务里）和
@@ -433,14 +433,14 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
     outbox 不重复；`capture_in_tx` 在 apply 事务内不额外提交。
   - 规模：L。
 
-- [ ] **M4-06 租约**
+- [x] **M4-06 租约**
   - 文件：`crates/backend/src/modules/sync/lease.rs`。
   - 步骤：进程实例 UUID；`acquire/renew/release`；20s 续期，60s 过期；
     非持有者不捕获/推送/拉取/装触发器。
   - 验收：两个 `AppState` 共库时只有一个 owner；owner 崩溃/超时后可接管。
   - 规模：M。
 
-- [ ] **M4-07 AppState 与生命周期**
+- [x] **M4-07 AppState 与生命周期**
   - 文件：`crates/backend/src/lib.rs`、`modules/sync/{mod,service}.rs`。
   - 步骤：
     - `AppState` 加 `pub sync: Arc<SyncService>`；
@@ -454,7 +454,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：现有后端测试全绿；开关关闭时无触发器/线程/网络；关闭时无泄漏。
   - 规模：M。
 
-- [ ] **M4-08 本地同步 API**
+- [x] **M4-08 本地同步 API**
   - 文件：`crates/backend/src/modules/sync/{api,dto}.rs`，注册到 `router`。
   - 步骤：`GET/PUT /api/sync/settings`、`POST /test`、`POST /bootstrap`、
     `POST /restore`、`POST /run`、`GET /status`、`GET /conflicts`、
@@ -463,7 +463,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：API 测试；无密钥返回掩码；URL 变更缺 key 返回 422。
   - 规模：M。
 
-- [ ] **M4-09 前端 API 与组合式函数**
+- [x] **M4-09 前端 API 与组合式函数**
   - 文件：`src/api/sync.ts`、`src/api/schemas.ts`、`src/api/keys.ts`、
     `src/features/sync/useSync.ts`。
   - 步骤：zod schema、`apiFetch` 调用、query key、mutation、
@@ -471,7 +471,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：Vitest 覆盖 schema/请求/错误映射。
   - 规模：M。
 
-- [ ] **M4-10 设置页骨架**
+- [x] **M4-10 设置页骨架**
   - 文件：`src/features/settings/SettingsPage.vue` 或
     `src/features/sync/SyncSettings.vue`。
   - 步骤：服务器地址、密钥（password）、设备名、测试连接、启用开关、
@@ -479,7 +479,7 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
   - 验收：组件测试；手工打开设置页不报错；关闭时无同步请求。
   - 规模：M。
 
-- [ ] **M4-11 M4 回归测试**
+- [x] **M4-11 M4 回归测试**
   - 步骤：跑后端全量测试、前端测试/构建；手工确认开关关闭时看板/运行/
     CLI 全部正常；开启后本地写产生 outbox（不联网）。
   - 验收：零回归；无网络请求；outbox 行数随编辑增长。
@@ -487,6 +487,11 @@ M4 可以在 M3 后半段并行开始（客户端只依赖 `sync-core` 和协议
 
 **M4 出口**：同步仍默认关闭；开启后本地捕获链路完整，但还没有真正的
 推送/拉取。此阶段可以合并，不影响用户。
+
+> 完成（2026-12-11）：迁移 0011、配置/密钥、文档构建与应用、14 个触发器、
+> dirty → outbox 捕获、租约、AppState 生命周期、本地 API 与前端开发预览卡片
+> 全部落地；后端 263 测试、前端 253 测试与两端构建通过。网络传输、
+> bootstrap/snapshot、号码段接入卡片创建仍属于 M5。
 
 ### M5：客户端同步闭环
 

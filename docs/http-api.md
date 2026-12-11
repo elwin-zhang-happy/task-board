@@ -801,3 +801,59 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" -H "X-Tenant-ID: $TENANT" \
   tb GET "issues?status=todo"
   tb POST issues '{"title":"..."}'
   ```
+
+## 16. 数据同步（本地，M4）
+
+同步默认关闭；下列接口只读写本机配置、状态与冲突，不会向同步服务器发起网络
+请求。设计见 `docs/sync.md` §8。
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/sync/settings` | 读取配置；密钥只返回 12 字符掩码 `key_prefix` |
+| PUT | `/api/sync/settings` | 保存 `enabled` / `server_url` / `device_name` / `key` |
+| GET | `/api/sync/status` | 状态、outbox/dirty/冲突数量、游标、号码余额 |
+| GET | `/api/sync/conflicts` | 最近 100 条本地冲突 |
+| POST | `/api/sync/conflicts/{id}/dismiss` | 删除一条冲突记录 |
+| POST | `/api/sync/test` | M4 返回 `501 not_wired`（M5 接入网络） |
+| POST | `/api/sync/bootstrap` | 同上 |
+| POST | `/api/sync/restore` | 同上 |
+| POST | `/api/sync/run` | 立即把本地 dirty 行捕获到 outbox；不联网 |
+
+`PUT /api/sync/settings` 请求体（全部可选，缺省保持原值）：
+
+```json
+{
+  "enabled": true,
+  "server_url": "https://sync.example.com",
+  "device_name": "工作笔记本",
+  "key": "lstb_..."
+}
+```
+
+- 修改非空 `server_url` 时必须同时提供 `key`，否则返回 422 且
+  `error.fields.server_url = "key_required"`。
+- 启用时若地址或密钥缺失，返回 422 且 `error.fields.enabled = "not_configured"`。
+- `key` 只在写入时接受；任何响应都不会回传完整密钥。
+- 配置文件为 `<data_dir>/sync.json` 与 `<data_dir>/sync-key`（0600）。
+
+`GET /api/sync/status` 返回：
+
+```json
+{
+  "state": "idle",
+  "enabled": true,
+  "lease_owner": true,
+  "device_id": "01932f7c-0000-7000-8000-000000000001",
+  "pending_outbox": 3,
+  "pending_dirty": 0,
+  "conflicts": 0,
+  "cursor": 0,
+  "number_balance": 100,
+  "last_capture_at": "2026-12-11T00:00:00Z",
+  "last_error": null
+}
+```
+
+`state` 取值：`disabled`、`connecting`、`idle`、`syncing`（M5）、`config_error`。
+`POST /api/sync/run` 返回 `{"status":"captured","captured":3,"message":"..."}`；
+未启用时返回 `{"status":"disabled","captured":0,...}`。

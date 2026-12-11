@@ -61,6 +61,10 @@ pub enum AppError {
     #[error("{resource} not found")]
     NotFound { resource: &'static str },
 
+    /// The endpoint exists but its implementation lands in a later milestone.
+    #[error("{message}")]
+    NotWired { message: &'static str },
+
     /// A database operation failed.
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
@@ -111,6 +115,7 @@ impl IntoResponse for AppError {
                 "Tenant not found",
             ),
             Self::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found", "Resource not found"),
+            Self::NotWired { message } => (StatusCode::NOT_IMPLEMENTED, "not_wired", *message),
             Self::Database(_) | Self::Unexpected(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",

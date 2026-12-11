@@ -35,6 +35,7 @@ use crate::{
         executor::{HoldExecutor, RunExecutor},
         spawn_external_watch,
     },
+    modules::sync::service::SyncService,
     platform::{
         auth::{ApiToken, require_auth},
         config::AppConfig,
@@ -68,6 +69,8 @@ pub struct AppState {
     pub write_lock: Arc<Mutex<()>>,
     /// Persistent run queue and its in-memory scheduler.
     pub runs: Arc<RunService>,
+    /// Local sync capture service (disabled unless the user enables it).
+    pub sync: Arc<SyncService>,
     /// Broadcast bus behind the SSE stream.
     events: EventBus,
     config: AppConfig,
@@ -111,12 +114,18 @@ impl AppState {
             executor,
             events.clone(),
         );
+        let sync = Arc::new(SyncService::new(
+            pool.clone(),
+            Arc::clone(&write_lock),
+            config.data_dir(),
+        ));
         Self {
             pool,
             api_token,
             local_tenant: LOCAL_TENANT_ID,
             write_lock,
             runs,
+            sync,
             events,
             config,
         }
@@ -160,6 +169,14 @@ impl AppState {
         // API starts serving; queued runs are picked up by the scheduler.
         state.runs.recover().await?;
 
+        // Reading local sync configuration and installing triggers does not
+        // touch the network. Configuration errors degrade to disabled and must
+        // never keep the board from starting.
+        if let Err(error) = state.sync.prepare().await {
+            tracing::warn!(%error, "failed to prepare local sync");
+        }
+        state.sync.start().await;
+
         // Resolve each enabled CLI in the background so the first run does not
         // depend on the user opening settings. Failures are logged per agent.
         let probe_state = state.clone();
@@ -189,6 +206,16 @@ impl AppState {
     ///
     /// Hosts call this on graceful shutdown; startup recovery covers crashes.
     pub async fn shutdown_runs(&self) -> Result<(), AppError> {
+        self.runs.shutdown().await
+    }
+
+    /// Stops background work and releases the sync lease.
+    ///
+    /// Trigger installation is deliberately left alone while sync stays
+    /// enabled: the next process to take the lease keeps capturing without a
+    /// gap that would miss writes.
+    pub async fn shutdown(&self) -> Result<(), AppError> {
+        self.sync.shutdown().await;
         self.runs.shutdown().await
     }
 
@@ -224,6 +251,16 @@ impl AppState {
         Ok(value)
     }
 
+    /// Runs an internal write (capture, outbox, entity state) without bumping
+    /// `board_revision`, so sync bookkeeping does not look like a board change.
+    pub async fn with_internal_write_tx<T, F>(&self, operation: F) -> Result<T, AppError>
+    where
+        F: for<'a> FnOnce(&'a mut SqliteTransaction<'static>) -> WriteTransactionFuture<'a, T>,
+    {
+        let _guard = self.write_lock.lock().await;
+        run_write_tx(&self.pool, operation).await
+    }
+
     /// Returns the configuration used by this application instance.
     pub fn config(&self) -> &AppConfig {
         &self.config
@@ -244,6 +281,7 @@ impl fmt::Debug for AppState {
             .field("local_tenant", &self.local_tenant)
             .field("write_lock", &self.write_lock)
             .field("runs", &self.runs)
+            .field("sync", &self.sync)
             .field("events", &"EventBus")
             .field("config", &self.config)
             .finish()
@@ -283,6 +321,7 @@ pub fn router(state: AppState) -> Router {
         .merge(modules::activity::api::routes())
         .merge(modules::runs::api::routes())
         .merge(modules::search::api::routes())
+        .merge(modules::sync::api::routes())
         .layer(axum::extract::DefaultBodyLimit::max(1_048_576))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -326,6 +365,7 @@ fn cors_layer() -> CorsLayer {
         .allow_methods([
             Method::GET,
             Method::POST,
+            Method::PUT,
             Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
@@ -391,8 +431,8 @@ pub async fn serve_with_token(config: AppConfig, api_token: ApiToken) -> anyhow:
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
-    if let Err(error) = state.shutdown_runs().await {
-        tracing::warn!(%error, "failed to reconcile runs during shutdown");
+    if let Err(error) = state.shutdown().await {
+        tracing::warn!(%error, "failed to stop background work during shutdown");
     }
 
     tracing::info!("backend stopped");

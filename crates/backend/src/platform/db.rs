@@ -675,6 +675,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_migration_upgrades_existing_data_without_creating_triggers() {
+        use crate::platform::tenant::LOCAL_TENANT_ID;
+
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
+        let migrations_dir = temp_dir.path().join("migrations");
+        fs::create_dir_all(&migrations_dir).expect("migrations directory should be created");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in fs::read_dir(&source).expect("bundled migrations should be readable") {
+            let entry = entry.expect("migration entry should be readable");
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("0011") {
+                continue;
+            }
+            fs::copy(entry.path(), migrations_dir.join(&name))
+                .expect("prior migration should be copied");
+        }
+
+        let database_path = temp_dir.path().join("lighthouse-task-board.db");
+        let database_url = format!("sqlite://{}", database_path.display());
+        let before = Migrator::new(migrations_dir.clone())
+            .await
+            .expect("pre-sync migrator should build");
+        let pool = initialize_database_with_migrator(&database_url, &before)
+            .await
+            .expect("pre-sync database should initialize");
+        query(
+            "INSERT INTO issue (id, tenant_id, number, title, status, position, project_id, created_at, updated_at)
+             VALUES ('legacy', ?1, 1, 'Legacy card', 'backlog', 1024, ?2, ?3, ?3)",
+        )
+        .bind(LOCAL_TENANT_ID.to_string())
+        .bind(format!("default-{LOCAL_TENANT_ID}"))
+        .bind("2026-12-01T00:00:00Z")
+        .execute(&pool)
+        .await
+        .expect("legacy issue should insert");
+        pool.close().await;
+
+        fs::copy(
+            source.join("0011_sync.sql"),
+            migrations_dir.join("0011_sync.sql"),
+        )
+        .expect("sync migration should be copied");
+        let after = Migrator::new(migrations_dir)
+            .await
+            .expect("post-sync migrator should build");
+        let pool = initialize_database_with_migrator(&database_url, &after)
+            .await
+            .expect("sync migration should apply to existing data");
+
+        let tables = query_scalar::<_, String>(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' \
+             AND name LIKE 'sync\\_%' ESCAPE '\\' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("sync tables should be readable");
+        assert_eq!(tables.len(), 8, "tables: {tables:?}");
+
+        let guard: i64 = query_scalar("SELECT applying FROM sync_guard WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("guard row should exist");
+        assert_eq!(guard, 0);
+
+        let triggers: i64 = query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' \
+             AND name LIKE 'sync\\_%' ESCAPE '\\'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("trigger count should be readable");
+        assert_eq!(triggers, 0, "the migration must not install triggers");
+
+        let issues: i64 = query_scalar("SELECT COUNT(*) FROM issue WHERE id = 'legacy'")
+            .fetch_one(&pool)
+            .await
+            .expect("legacy issue should survive");
+        assert_eq!(issues, 1);
+        pool.close().await;
+
+        assert_eq!(
+            backups(&database_path).len(),
+            1,
+            "the pending migration should be backed up once"
+        );
+        let reopened = initialize_database_with_migrator(&database_url, &after)
+            .await
+            .expect("database without pending migrations should reopen");
+        assert_eq!(
+            backups(&database_path).len(),
+            1,
+            "reopening must not create another backup"
+        );
+        reopened.close().await;
+    }
+
+    #[tokio::test]
     async fn write_transaction_rolls_back_on_error() {
         let (_temp_dir, _database_path, pool) = create_database().await;
 

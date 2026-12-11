@@ -290,6 +290,62 @@ export const runEventListSchema = z.object({
   total: z.number(),
 });
 
+/** Local sync configuration; the key itself is never returned. */
+export const syncSettingsSchema = z.object({
+  enabled: z.boolean(),
+  server_url: z.string(),
+  device_name: z.string(),
+  key_prefix: z.string().nullable(),
+  device_id: z.string().nullable(),
+  configured: z.boolean(),
+});
+
+/** Sync runtime status returned by `GET /api/sync/status`. */
+export const syncStatusSchema = z.object({
+  state: z.string(),
+  enabled: z.boolean(),
+  lease_owner: z.boolean(),
+  device_id: z.string().nullable(),
+  pending_outbox: z.number(),
+  pending_dirty: z.number(),
+  conflicts: z.number(),
+  cursor: z.number(),
+  number_balance: z.number(),
+  last_capture_at: z.string().nullable(),
+  last_error: z.string().nullable(),
+});
+
+/** One locally recorded conflict. */
+export const syncConflictSchema = z.object({
+  id: z.string(),
+  entity_type: z.string(),
+  entity_id: z.string(),
+  field: z.string().nullable(),
+  local_value: z.string().nullable(),
+  remote_value: z.string().nullable(),
+  winner: z.string(),
+  remote_device: z.string().nullable(),
+  detected_at: z.string(),
+});
+
+/** Conflict list response. */
+export const syncConflictListSchema = z.object({
+  items: z.array(syncConflictSchema),
+  total: z.number(),
+});
+
+/** Result of a capture-only sync run or a network endpoint placeholder. */
+export const syncRunResultSchema = z.object({
+  status: z.string(),
+  captured: z.number(),
+  message: z.string().nullable(),
+});
+
+/** Result of dismissing one conflict. */
+export const dismissSyncConflictSchema = z.object({
+  dismissed: z.boolean(),
+});
+
 /** Inferred response types used across the client. */
 export type TenantInfo = z.infer<typeof tenantInfoSchema>;
 export type StatusDefinition = z.infer<typeof statusDefinitionSchema>;
@@ -323,3 +379,8 @@ export type Run = z.infer<typeof runSchema>;
 export type RunList = z.infer<typeof runListSchema>;
 export type RunEvent = z.infer<typeof runEventSchema>;
 export type RunEventList = z.infer<typeof runEventListSchema>;
+export type SyncSettings = z.infer<typeof syncSettingsSchema>;
+export type SyncStatus = z.infer<typeof syncStatusSchema>;
+export type SyncConflict = z.infer<typeof syncConflictSchema>;
+export type SyncConflictList = z.infer<typeof syncConflictListSchema>;
+export type SyncRunResult = z.infer<typeof syncRunResultSchema>;
